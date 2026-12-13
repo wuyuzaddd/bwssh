@@ -279,30 +279,43 @@ public sealed class DeviceIdentityStore
 
         using var key = ECDsa.Create();
         key.ImportPkcs8PrivateKey(pending.PrivateKeyPkcs8, out _);
-        using var withKey = certificate.CopyWithPrivateKey(key);
-        certificate.Dispose();
-        var pfx = withKey.Export(X509ContentType.Pfx);
-
-        var identity = new CaDeviceIdentity
+        X509Certificate2 withKey;
+        try
         {
-            DeviceUuid = pending.DeviceUuid,
-            Hostname = pending.Hostname,
-            Platform = pending.Platform,
-            ClientType = response.ClientType,
-            SubjectUuid = pending.SubjectUuid,
-            SubjectAccount = pending.SubjectAccount,
-            ApprovalCapable = response.ApprovalCapable,
-            DeviceToken = response.DeviceToken,
-            TokenExpiresAt = response.TokenExpiresAt,
-            RegisteredAt = response.RegisteredAt,
-            CaChainPem = response.MtlsCaChainPem,
-            Pfx = pfx,
-        };
+            withKey = certificate.CopyWithPrivateKey(key);
+        }
+        catch (Exception ex) when (ex is ArgumentException or CryptographicException)
+        {
+            certificate.Dispose();
+            throw new CaProtocolException(
+                "The mTLS certificate returned by the CA does not match the enrollment private key.", ex);
+        }
+        using (withKey)
+        {
+            certificate.Dispose();
+            var pfx = withKey.Export(X509ContentType.Pfx);
 
-        WriteProtected(IdentityPath, IdentityRecord.From(identity, pending.OsVersion));
-        pending.Clear();
-        Delete(PendingPath);
-        return identity;
+            var identity = new CaDeviceIdentity
+            {
+                DeviceUuid = pending.DeviceUuid,
+                Hostname = pending.Hostname,
+                Platform = pending.Platform,
+                ClientType = response.ClientType,
+                SubjectUuid = pending.SubjectUuid,
+                SubjectAccount = pending.SubjectAccount,
+                ApprovalCapable = response.ApprovalCapable,
+                DeviceToken = response.DeviceToken,
+                TokenExpiresAt = response.TokenExpiresAt,
+                RegisteredAt = response.RegisteredAt,
+                CaChainPem = response.MtlsCaChainPem,
+                Pfx = pfx,
+            };
+
+            WriteProtected(IdentityPath, IdentityRecord.From(identity, pending.OsVersion));
+            pending.Clear();
+            Delete(PendingPath);
+            return identity;
+        }
     }
 
     public void DiscardPending()

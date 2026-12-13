@@ -197,4 +197,48 @@ public class AuditOutboxTests
         Assert.DoesNotContain("MIIE", rejection.Message);
         Assert.Contains(CaRedaction.Placeholder, rejection.Message);
     }
+
+    [Fact]
+    public void AppendKeepsExistingRecordsUntilBoundedCompaction()
+    {
+        using var dir = new CaTempDirectory();
+        using var outbox = AuditTestSupport.CreateOutbox(dir, protector: new TestSecretProtector());
+        outbox.Append(AuditTestSupport.Event(1));
+        var path = Path.Combine(outbox.DirectoryPath, CaAuditOutbox.PendingFile);
+        var first = File.ReadAllBytes(path);
+
+        outbox.Append(AuditTestSupport.Event(2));
+        var second = File.ReadAllBytes(path);
+
+        // The protected record is not re-encrypted and rewritten on every append.
+        Assert.True(second.AsSpan().StartsWith(first));
+        Assert.Equal(2, outbox.Stats().Pending);
+    }
+
+    [Fact]
+    public void DisposeIsIdempotentAndFurtherUseIsRejected()
+    {
+        using var dir = new CaTempDirectory();
+        var outbox = AuditTestSupport.CreateOutbox(dir, plainText: true);
+        outbox.Dispose();
+        outbox.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => outbox.Peek(1));
+    }
+
+    [Fact]
+    public async Task PipelineDisposeIsIdempotentAndStopsFlushing()
+    {
+        using var dir = new CaTempDirectory();
+        var pipeline = new CaAuditPipeline(new CaAuditPipelineOptions
+        {
+            Directory = AuditTestSupport.OutboxDirectory(dir),
+            Identity = AuditTestSupport.Identity(),
+            ClientFactory = () => throw new InvalidOperationException("no network in this test"),
+        });
+        pipeline.Dispose();
+        pipeline.Dispose();
+
+        Assert.Null(await pipeline.FlushAsync(TimeSpan.FromMilliseconds(10)));
+    }
 }

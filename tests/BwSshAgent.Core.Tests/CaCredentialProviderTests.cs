@@ -295,4 +295,83 @@ public class CaCredentialProviderTests
         Assert.Equal(0, harness.Ca.CertificateRequestCount);
         Assert.Empty(harness.Provider.PublicKeys);
     }
+
+    [Fact]
+    public async Task CancelledWaiterDoesNotLeaveACompletedIssuanceCached()
+    {
+        using var harness = await Harness.CreateAsync(new TestSecretProtector());
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.CertificateRequestEntered = entered;
+        harness.Ca.CertificateRequestGate = gate;
+
+        using var cts = new CancellationTokenSource();
+        var cancelled = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, cts.Token));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        cts.Cancel();
+        gate.Set();
+        await cancelled;
+
+        // The shared issuance keeps running after its only waiter went away.
+        await WaitUntilAsync(() => harness.Provider.PublicKeys.Count == 1);
+
+        harness.Provider.Lock();
+        harness.Provider.Unlock();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+
+        Assert.Equal(2, harness.Ca.CertificateRequestCount);
+        Assert.Single(harness.Provider.PublicKeys);
+    }
+
+    [Fact]
+    public async Task LockWhileIssuanceIsInFlightNeverInstallsACertificate()
+    {
+        using var harness = await Harness.CreateAsync(new TestSecretProtector());
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.CertificateRequestEntered = entered;
+        harness.Ca.CertificateRequestGate = gate;
+
+        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        harness.Provider.Lock();
+        gate.Set();
+        await pending;
+
+        Assert.Equal(CredentialState.Locked, harness.Provider.State);
+        Assert.Empty(harness.Provider.PublicKeys);
+        Assert.NotEqual(CaRunPhase.Issued, harness.Provider.Status.Phase);
+        Assert.Equal(0, harness.Provider.Broker.PendingKeyCount);
+
+        harness.Provider.Unlock();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        Assert.Equal(2, harness.Ca.CertificateRequestCount);
+        Assert.Single(harness.Provider.PublicKeys);
+    }
+
+    [Fact]
+    public async Task FailedIssuanceReleasesThePendingBrokerKey()
+    {
+        using var harness = await Harness.CreateAsync(new TestSecretProtector());
+        harness.Ca.StatusSequence(CaRequestStatus.Denied);
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+
+        Assert.Empty(harness.Provider.PublicKeys);
+        Assert.Equal(0, harness.Provider.Broker.PendingKeyCount);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                throw new TimeoutException("Condition was not reached in time.");
+            }
+            await Task.Delay(20);
+        }
+    }
 }

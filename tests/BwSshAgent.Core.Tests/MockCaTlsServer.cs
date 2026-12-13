@@ -35,6 +35,7 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
     private readonly X509Certificate2 _root;
     private readonly X509Certificate2 _serverCertificate;
     private readonly SslStreamCertificateContext _serverContext;
+    private readonly string? _serverKeyContainerPath;
     private readonly SshCertificateAuthority _sshCa;
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _enrollLoop;
@@ -96,6 +97,7 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             : X509KeyStorageFlags.EphemeralKeySet;
         _serverCertificate = X509CertificateLoader.LoadPkcs12(
             serverWithKey.Export(X509ContentType.Pfx), null, serverFlags);
+        _serverKeyContainerPath = FindWindowsKeyContainer(_serverCertificate);
         // Send the pinned root as part of the handshake so the client can build the custom-root chain.
         _serverContext = SslStreamCertificateContext.Create(
             _serverCertificate, new X509Certificate2Collection(_root), offline: true);
@@ -115,6 +117,9 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
     public string Directory { get; }
     public string BaseUrl => $"https://127.0.0.1:{_devicePort}/";
     public string EnrollmentBaseUrl => $"https://127.0.0.1:{_enrollPort}/";
+
+    /// <summary>Windows key-container file for the mock TLS leaf, or null off-Windows/ephemeral keys.</summary>
+    internal string? ServerKeyContainerPath => _serverKeyContainerPath;
     public string EnrollmentToken { get; } = "enroll-" + Guid.NewGuid().ToString("N");
     public byte[] RootPem => Encoding.UTF8.GetBytes(_root.ExportCertificatePem());
 
@@ -751,6 +756,36 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         }.ToJsonString(WireJson)),
         "application/problem+json");
 
+    private static string? FindWindowsKeyContainer(X509Certificate2 certificate)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+        try
+        {
+            using var key = certificate.GetECDsaPrivateKey();
+            if (key is not ECDsaCng cng)
+            {
+                return null;
+            }
+            var name = cng.Key.KeyName;
+            if (string.IsNullOrEmpty(name))
+            {
+                return null;
+            }
+            var directory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "Microsoft", "Crypto", "Keys");
+            return Path.Combine(directory, name);
+        }
+        catch (Exception ex) when (ex is CryptographicException or PlatformNotSupportedException or
+                                       InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (_disposed)
@@ -769,6 +804,21 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         {
         }
         _serverCertificate.Dispose();
+        // SChannel requires a non-ephemeral key on Windows; a non-persisted UserKeySet container is
+        // deleted with the certificate, and this explicit best-effort delete covers driver-era leftovers.
+        if (_serverKeyContainerPath != null)
+        {
+            try
+            {
+                if (File.Exists(_serverKeyContainerPath))
+                {
+                    File.Delete(_serverKeyContainerPath);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
         _root.Dispose();
         _sshCa.Dispose();
         _cts.Dispose();

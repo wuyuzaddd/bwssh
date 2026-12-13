@@ -15,6 +15,9 @@ namespace BwSshAgent.Core.Ca;
 public sealed class CaClient : IDisposable
 {
     private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(30);
+
+    /// <summary>Upper bound for any CA response body; larger replies are a protocol error.</summary>
+    internal const int MaxResponseBytes = 1 << 20;
     private readonly CaClientOptions _options;
     private readonly HttpClient _http;
     private readonly TimeProvider _time;
@@ -47,6 +50,7 @@ public sealed class CaClient : IDisposable
         {
             BaseAddress = baseUri,
             Timeout = options.RequestTimeout,
+            MaxResponseContentBufferSize = MaxResponseBytes,
         };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("bwssh-ca/1.0");
         _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
@@ -145,6 +149,11 @@ public sealed class CaClient : IDisposable
             receipt.Rejected.Count > batch.Events.Count)
         {
             throw new CaProtocolException("Audit batch receipt counters are invalid.");
+        }
+        if (receipt.Accepted + receipt.Duplicates + receipt.Rejected.Count != batch.Events.Count)
+        {
+            throw new CaProtocolException(
+                "Audit batch receipt does not account for every event in the batch.");
         }
         var ids = batch.Events.Select(e => e.EventId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var rejected in receipt.Rejected)
@@ -255,7 +264,7 @@ public sealed class CaClient : IDisposable
                     throw new CaProblemException(problem ?? Synthetic(status), status);
                 }
 
-                var body = await response.Content.ReadAsByteArrayAsync(ct);
+                var body = await ReadBoundedBodyAsync(response, operation, ct);
                 return new CaReply(status, body, etag);
             }
             catch (CaException)
@@ -458,11 +467,41 @@ public sealed class CaClient : IDisposable
         }
     }
 
+    private static async Task<byte[]> ReadBoundedBodyAsync(
+        HttpResponseMessage response,
+        string operation,
+        CancellationToken ct)
+    {
+        var length = response.Content.Headers.ContentLength;
+        if (length is { } declared && declared > MaxResponseBytes)
+        {
+            throw new CaProtocolException(
+                $"CA {operation} response is larger than the {MaxResponseBytes}-byte limit.");
+        }
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[16 * 1024];
+        while (true)
+        {
+            var read = await stream.ReadAsync(chunk, ct);
+            if (read == 0)
+            {
+                return buffer.ToArray();
+            }
+            if (buffer.Length + read > MaxResponseBytes)
+            {
+                throw new CaProtocolException(
+                    $"CA {operation} response is larger than the {MaxResponseBytes}-byte limit.");
+            }
+            buffer.Write(chunk, 0, read);
+        }
+    }
+
     private static async Task<CaProblem?> ReadProblemAsync(HttpResponseMessage response, CancellationToken ct)
     {
         try
         {
-            var body = await response.Content.ReadAsByteArrayAsync(ct);
+            var body = await ReadBoundedBodyAsync(response, "problem", ct);
             return CaProblemReader.TryParse(body);
         }
         catch (OperationCanceledException)

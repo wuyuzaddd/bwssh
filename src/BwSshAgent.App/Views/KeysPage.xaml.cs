@@ -146,8 +146,10 @@ public sealed partial class KeysPage : Page, IRefreshable
         if (ca.EnrollmentRequired)
         {
             CaBar.Severity = InfoBarSeverity.Warning;
-            CaBar.Title = L.T("设备尚未注册", "Device not enrolled");
-            CaBar.Message = L.T("请到“设置”填写 MDM manifest 路径并注册设备。", "Open Settings, set the MDM manifest path and enroll this device.");
+            CaBar.Title = L.T("需要重新注册设备", "Re-enrollment required");
+            CaBar.Message = ca.LastError ??
+                L.T("设备尚未注册或设备令牌已失效。请到“设置”重新注册设备。",
+                    "This device is not enrolled or its token is no longer valid. Re-enroll it in Settings.");
             CaBar.IsOpen = true;
             return;
         }

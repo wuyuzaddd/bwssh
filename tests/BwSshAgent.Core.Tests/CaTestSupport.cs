@@ -229,6 +229,9 @@ internal sealed class FakeCaServer : IDisposable
     public bool IncludeEtag { get; set; } = true;
     public bool ApprovalCapable { get; set; } = true;
     public string? EnrollmentDeviceUuidOverride { get; set; }
+    public bool MismatchDeviceCertificate { get; set; }
+    public ManualResetEventSlim? CertificateRequestEntered { get; set; }
+    public ManualResetEventSlim? CertificateRequestGate { get; set; }
     public (HttpStatusCode Status, string Code)? CertificateRequestProblem { get; set; }
     public int TransientCertificateFailures { get; set; }
     public (HttpStatusCode Status, string Code)? AuditProblem { get; set; }
@@ -294,7 +297,9 @@ internal sealed class FakeCaServer : IDisposable
             Curve = ECCurve.NamedCurves.nistP256,
             Q = new ECPoint { X = encoded[1..33], Y = encoded[33..65] },
         });
-        var request = new CertificateRequest("CN=bwssh-device", deviceKey, HashAlgorithmName.SHA256);
+        using var mismatchKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var certificateKey = MismatchDeviceCertificate ? mismatchKey : deviceKey;
+        var request = new CertificateRequest("CN=bwssh-device", certificateKey, HashAlgorithmName.SHA256);
         using var certificate = request.Create(
             _root, DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(12),
             RandomNumberGenerator.GetBytes(8));
@@ -337,6 +342,8 @@ internal sealed class FakeCaServer : IDisposable
         }
         if (path == "/v1/certificates")
         {
+            CertificateRequestEntered?.Set();
+            CertificateRequestGate?.Wait(TimeSpan.FromSeconds(10));
             return RequestCertificate(body);
         }
         if (path == "/v1/audit/events")

@@ -354,6 +354,21 @@ public class CaMockEndToEndTests
     }
 
     [Fact]
+    public async Task MockCaServerDisposesItsWindowsKeyContainer()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var dir = new CaTempDirectory();
+        var server = await MockCaTlsServer.StartAsync(dir);
+        var path = server.ServerKeyContainerPath;
+        Assert.NotNull(path);
+        await server.DisposeAsync();
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
     public async Task WrongPinnedBundleFailsClosedBeforeContactingTheCa()
     {
         await using var harness = await Harness.CreateAsync();

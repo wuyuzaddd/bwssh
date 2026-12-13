@@ -103,13 +103,12 @@ public sealed class OpenSshCertificate
             comment = null;
         }
 
-        var (plainType, expectedCertType) = certType switch
+        var plainType = certType switch
         {
-            UserCertificate => ("ssh-ed25519", UserCertificate),
-            EcdsaP256Certificate => ("ecdsa-sha2-nistp256", EcdsaP256Certificate),
+            UserCertificate => "ssh-ed25519",
+            EcdsaP256Certificate => "ecdsa-sha2-nistp256",
             _ => throw new CaProtocolException($"Unsupported certificate type '{certType}'."),
         };
-        _ = expectedCertType;
 
         byte[] blob;
         try

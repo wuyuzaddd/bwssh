@@ -277,4 +277,29 @@ public class AuditUploaderTests
         Assert.Equal(first.Batch.Signature.Signature, second.Batch.Signature.Signature);
         Assert.Equal(first.Batch.Signature.BatchHash, second.Batch.Signature.BatchHash);
     }
+
+    [Fact]
+    public async Task ReceiptThatDoesNotAccountForEveryEventKeepsTheBatchBuffered()
+    {
+        await using var harness = await Harness.CreateAsync();
+        harness.Append(2);
+        var handler = new AuditHttpHandler(request =>
+        {
+            var body = JsonNode.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!;
+            return Json(HttpStatusCode.Accepted, new JsonObject
+            {
+                ["batch_id"] = body["batch_id"]!.GetValue<string>(),
+                ["accepted"] = 1,
+                ["duplicates"] = 0,
+                ["rejected"] = new JsonArray(),
+            });
+        });
+
+        await Assert.ThrowsAsync<CaProtocolException>(
+            () => harness.Uploader(harness.Client(handler)).RunAsync(CancellationToken.None));
+
+        Assert.Single(handler.Requests);
+        Assert.Equal(2, harness.Outbox.Stats().Pending);
+        Assert.NotNull(harness.Outbox.Inflight());
+    }
 }
