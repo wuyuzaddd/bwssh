@@ -1,0 +1,205 @@
+using System.Net;
+using System.Text.Json.Nodes;
+using BwSshAgent.Core.Ca;
+using BwSshAgent.Core.Ssh;
+
+namespace BwSshAgent.Core.Tests;
+
+public class CaClientTests
+{
+    private static CaDeviceEnrollmentRequest EnrollmentRequest(string deviceUuid = CaTestData.DeviceUuid)
+    {
+        var key = DeviceCsr.Create("win-alice-01");
+        return new CaDeviceEnrollmentRequest
+        {
+            DeviceUuid = deviceUuid,
+            Hostname = "win-alice-01",
+            Platform = "WINDOWS",
+            ClientType = "WINDOWS_GUI",
+            SubjectUuid = CaTestData.SubjectUuid,
+            SubjectAccount = "alice@corp.example.com",
+            CsrPem = key.CsrPem,
+        };
+    }
+
+    private static CaCertificateRequestBody CertificateRequest() => new()
+    {
+        PublicKey = SshKeyFactory.GenerateEd25519().PublicKeyLine("test"),
+        TtlSeconds = 300,
+        Principals = ["alice"],
+        Audit = CaTestData.Audit(),
+    };
+
+    [Fact]
+    public async Task EnrollSendsBearerOneTimeTokenAndIdempotencyKey()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path);
+        using var client = ca.CreateClient();
+        const string idempotency = "0123456789abcdef0123456789abcdef";
+
+        var response = await client.EnrollAsync(EnrollmentRequest(), ca.EnrollmentToken, idempotency, default);
+
+        Assert.Equal(CaTestData.DeviceUuid, response.DeviceUuid);
+        Assert.True(response.ApprovalCapable);
+        var request = Assert.Single(ca.Requests);
+        Assert.Equal("/v1/devices/enroll", request.Path);
+        Assert.Equal("Bearer " + ca.EnrollmentToken, request.Headers["Authorization"]);
+        Assert.Equal(idempotency, request.Headers["Idempotency-Key"]);
+        var body = JsonNode.Parse(request.Body)!;
+        Assert.Equal("WINDOWS_GUI", body["client_type"]!.GetValue<string>());
+        Assert.Equal("WINDOWS", body["platform"]!.GetValue<string>());
+        Assert.Equal(CaTestData.SubjectUuid, body["subject_uuid"]!.GetValue<string>());
+        Assert.Contains("BEGIN CERTIFICATE REQUEST", body["csr_pem"]!.GetValue<string>());
+        Assert.Null(body["subject_type"]); // not part of the enrollment schema
+    }
+
+    [Fact]
+    public async Task EnrollRejectsMismatchedDeviceUuid()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path) { EnrollmentDeviceUuidOverride = Guid.NewGuid().ToString("D") };
+        using var client = ca.CreateClient();
+        await Assert.ThrowsAsync<CaProtocolException>(() =>
+            client.EnrollAsync(EnrollmentRequest(), ca.EnrollmentToken, "0123456789abcdef0123456789abcdef", default));
+    }
+
+    [Fact]
+    public async Task CertificateRequestAndPollUseTheDeviceToken()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path);
+        using var client = ca.CreateClient();
+        const string token = "device-token-aaaaaaaaaaaaaaaaaaaaaaaa";
+
+        var receipt = await client.RequestCertificateAsync(
+            CertificateRequest(), token, "0123456789abcdef0123456789abcdef", default);
+        Assert.Equal(CaRequestStatus.Pending, receipt.Status);
+        Assert.StartsWith("/v1/certificates/", receipt.PollUrl);
+
+        var poll = await client.PollCertificateAsync(receipt.RequestId, token, null, 5, default);
+        Assert.False(poll.NotModified);
+        Assert.Equal(CaRequestStatus.Issued, poll.Status!.Status);
+        Assert.NotNull(poll.Status.Certificate);
+        Assert.Contains("Bearer " + token,
+            ca.Requests.Single(r => r.Path == "/v1/certificates").Headers["Authorization"]);
+        Assert.Contains("wait_seconds=5",
+            ca.Requests.Last(r => r.Path.StartsWith("/v1/certificates/", StringComparison.Ordinal)).Path);
+    }
+
+    [Fact]
+    public async Task PollHandles304WithoutBody()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path) { ReturnNotModified = true };
+        using var client = ca.CreateClient();
+        var receipt = await client.RequestCertificateAsync(
+            CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default);
+
+        var first = await client.PollCertificateAsync(
+            receipt.RequestId, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", null, 0, default);
+        Assert.False(first.NotModified);
+        var second = await client.PollCertificateAsync(
+            receipt.RequestId, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", first.ETag, 0, default);
+        Assert.True(second.NotModified);
+    }
+
+    [Fact]
+    public async Task UnauthorizedFailsClosedWithoutRetrying()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path) { ForceUnauthorized = true };
+        using var client = ca.CreateClient();
+        var ex = await Assert.ThrowsAsync<CaAuthenticationException>(() =>
+            client.PollCertificateAsync(Guid.NewGuid().ToString("D"),
+                "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", null, 0, default));
+        Assert.Equal(HttpStatusCode.Unauthorized, ex.StatusCode);
+        Assert.True(ex.RequiresEnrollment);
+        Assert.Equal("UNAUTHENTICATED", ex.Problem!.Code);
+        Assert.Single(ca.Requests);
+    }
+
+    [Fact]
+    public async Task ForbiddenIsAlsoTerminal()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path) { ForceForbidden = true };
+        using var client = ca.CreateClient();
+        var ex = await Assert.ThrowsAsync<CaAuthenticationException>(() =>
+            client.RequestCertificateAsync(
+                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default));
+        Assert.Equal(HttpStatusCode.Forbidden, ex.StatusCode);
+        Assert.Single(ca.Requests);
+    }
+
+    [Fact]
+    public async Task ProblemDetailsAreParsed()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path)
+        {
+            CertificateRequestProblem = (HttpStatusCode.UnprocessableEntity, "TTL_OUT_OF_POLICY"),
+        };
+        using var client = ca.CreateClient();
+        var ex = await Assert.ThrowsAsync<CaProblemException>(() =>
+            client.RequestCertificateAsync(
+                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default));
+        Assert.Equal("TTL_OUT_OF_POLICY", ex.Code);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, ex.StatusCode);
+        Assert.Equal("req-1", ex.RequestId);
+        Assert.Single(ca.Requests);
+    }
+
+    [Fact]
+    public async Task Transient503IsRetriedWithTheSameIdempotencyKey()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path) { TransientCertificateFailures = 1 };
+        // MaxRetries defaults to 0 via CreateClient; construct one with a retry.
+        using var retryClient = new CaClient(new CaClientOptions
+        {
+            BaseUri = new Uri("https://ca.test"),
+            Trust = ca.TrustBundle(),
+            MaxRetries = 1,
+        }, ca.Handler);
+        const string idempotency = "0123456789abcdef0123456789abcdef";
+        var receipt = await retryClient.RequestCertificateAsync(
+            CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", idempotency, default);
+        Assert.Equal(CaRequestStatus.Pending, receipt.Status);
+        var attempts = ca.Requests.Where(r => r.Path == "/v1/certificates").ToList();
+        Assert.Equal(2, attempts.Count);
+        Assert.All(attempts, r => Assert.Equal(idempotency, r.Headers["Idempotency-Key"]));
+        Assert.Equal(2, ca.CertificateRequestCount); // the 503 and the retry both reached the CA
+    }
+
+    [Fact]
+    public async Task InvalidIdempotencyKeyIsRefusedBeforeAnyRequest()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path);
+        using var client = ca.CreateClient();
+        await Assert.ThrowsAsync<CaValidationException>(() =>
+            client.RequestCertificateAsync(
+                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "short", default));
+        Assert.Empty(ca.Requests);
+    }
+
+    [Fact]
+    public async Task RequestValidationRejectsUuidPrincipalsBeforeSending()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path);
+        using var client = ca.CreateClient();
+        var request = new CaCertificateRequestBody
+        {
+            PublicKey = SshKeyFactory.GenerateEd25519().PublicKeyLine("test"),
+            TtlSeconds = 300,
+            Principals = [CaTestData.DeviceUuid],
+            Audit = CaTestData.Audit(),
+        };
+        await Assert.ThrowsAsync<CaValidationException>(() =>
+            client.RequestCertificateAsync(
+                request, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default));
+        Assert.Empty(ca.Requests);
+    }
+}
