@@ -248,14 +248,6 @@ internal sealed class FakeCaServer : IDisposable
         return new CaClient(options, Handler);
     }
 
-    public CaClientOptions CreateOptions(CaDeviceIdentity identity) => new()
-    {
-        BaseUri = new Uri("https://ca.test"),
-        Trust = TrustBundle(),
-        ClientCertificate = identity.CreateClientCertificate(),
-        MaxRetries = 0,
-    };
-
     public CaClientOptions BaseOptions() => new()
     {
         BaseUri = new Uri("https://ca.test"),
@@ -263,7 +255,13 @@ internal sealed class FakeCaServer : IDisposable
         MaxRetries = 0,
     };
 
-    public Func<CaDeviceIdentity, CaClient> ClientFactory() => CaClients.CreateDeviceFactory(BaseOptions());
+    /// <summary>Provider factory that keeps the fake transport (a real TLS handler would hit DNS).</summary>
+    public Func<CaDeviceIdentity, CaClient> ClientFactory()
+    {
+        var options = BaseOptions();
+        return identity => new CaClient(
+            options.WithClientCertificate(identity.CreateClientCertificate()), Handler);
+    }
 
     public CaTrustBundle TrustBundle() =>
         CaTrustBundle.FromPem(Encoding.UTF8.GetBytes(_root.ExportCertificatePem()));

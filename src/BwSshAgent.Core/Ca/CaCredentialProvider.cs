@@ -133,7 +133,17 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         {
             return;
         }
-        var ssh = _contextResolver(client.Chain);
+        CaSshContext? ssh;
+        try
+        {
+            ssh = _contextResolver(client.Chain);
+        }
+        catch (Exception ex)
+        {
+            // Process inspection is best-effort; a failure must not break the agent request path.
+            RecordError($"SSH context could not be resolved ({ex.GetType().Name}).");
+            return;
+        }
         if (ssh == null)
         {
             return;

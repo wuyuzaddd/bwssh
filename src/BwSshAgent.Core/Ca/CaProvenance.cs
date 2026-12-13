@@ -26,6 +26,10 @@ public static class CaProvenance
         {
             throw new CaValidationException("Enrolled device hostname is not a valid hostname.");
         }
+        if (string.Equals(profile.SubjectUuid, deviceUuid, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CaValidationException("Subject_UUID must never be the device UUID.");
+        }
 
         var mode = ssh.ViaTransportHop ? ViaTransportHop : Direct;
         CaTransportHop? hop = null;

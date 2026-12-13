@@ -14,7 +14,7 @@ public class CaTargetsTests
         Assert.Equal(CaTestData.TargetUuid, target.Uuid);
         Assert.Equal("10.0.30.8", target.Ip);
         Assert.Equal("prod-db-01", target.Hostname);
-        Assert.Null(target.TransportHop);
+        Assert.NotNull(target.TransportHop); // mapped, but DIRECT requests must not emit it
     }
 
     [Fact]
@@ -154,6 +154,15 @@ public class CaProvenanceTests
         Assert.Equal("vscode", audit.AppContext);
         Assert.Null(audit.TransportHopUuid);
         Assert.Null(audit.SubjectOwnerUuid);
+    }
+
+    [Fact]
+    public void SubjectUuidMustNotBeTheDeviceUuid()
+    {
+        var profile = CaTestData.Profile() with { SubjectUuid = CaTestData.DeviceUuid };
+        Assert.Throws<CaValidationException>(() => CaProvenance.Build(
+            profile, CaTestData.DeviceUuid, "win-alice-01", "WINDOWS", CaTestData.DirectSsh(),
+            CaTestData.Targets().Resolve("prod-db-01", 22, false)));
     }
 
     [Fact]
