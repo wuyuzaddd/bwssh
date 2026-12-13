@@ -51,6 +51,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
   "tls_ca_bundle": "ca-bundle.pem",
   "tls_ca_bundle_sha256": "9f2c...64-hex...",
   "targets": "targets.json",
+  "targets_sha256": "4a7d...64-hex...",
   "enrollment_token_file": "enroll.token",
   "hostname": "win-alice-01.corp.example.com",
   "device_uuid": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
@@ -72,6 +73,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 | `tls_ca_bundle` | 是 | PEM，可含多张根证书；相对 manifest 目录 |
 | `tls_ca_bundle_sha256` | 是 | 对 bundle **原始字节**计算的 SHA-256，64 位十六进制；不接受 TOFU |
 | `targets` | 是 | targets.json 路径 |
+| `targets_sha256` | 否（建议必填） | 对 targets.json **原始字节**计算的 SHA-256；填写后不匹配即失败关闭，防止目标映射被替换 |
 | `enrollment_token_file` | 二选一 | 一次性 token 文件；读取后立即删除 |
 | `enrollment_token_env` | 二选一 | 从环境变量读取一次性 token；两者不能同时配置 |
 | `device_uuid` | 否 | MDM 预分配设备 UUID；不填则本机首次注册时生成并持久化 |
@@ -112,8 +114,33 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 
 ### 文件权限
 
+- manifest、targets.json 必须是受信主体可读但**不可被普通用户写入**的文件：
+  - Windows：文件 ACL 不允许 `Everyone`/`Authenticated Users`/`Users`/`Anonymous` 拥有写权限（`Write`/`Modify`/`FullControl` 等）。允许管理员或 SYSTEM 拥有并下发文件，因此 `C:\ProgramData\bwssh\` 这类管理员目录是正常部署方式；客户端会校验 ACL，而不是要求文件所有者等于当前登录用户。
+  - Linux/macOS：不允许 group/other 写位（`chmod 644` 或更严格）；token/bundle 仍要求 `0600`。
 - Windows：读取前会把 manifest 引用的 token 文件和 bundle 的 ACL 收紧到当前账号；token 仅当前用户可读。
 - Linux/macOS（测试与排查时）：token/bundle 必须是 `0600`，否则直接失败关闭。
+- 建议在 manifest 中同时配置 `targets_sha256`，把 targets.json 的内容也固定下来。
+
+### 注册 token 格式
+
+支持两种形式：
+
+1. **不透明 token**：单个字符串（32–8192 个非空白可见字符），不含内部结构。
+2. **JSON token descriptor**：MDM 需要同时绑定 Subject 时使用：
+
+   ```json
+   {
+     "token": "opaque-token-value-at-least-32-chars",
+     "subject_uuid": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+     "expires_at": "2026-12-13T12:00:00Z"
+   }
+   ```
+
+   - `subject_uuid` 可选；提供时必须与 manifest `profile.subject_uuid` 一致，否则本地直接拒绝，不发起注册。
+   - `expires_at` 可选；已过期时本地直接拒绝。
+   - descriptor 只做本地一致性和过期检查；CA 仍会独立验证 token 本身。
+   - 两种格式都是一次性的：读取后立即删除文件/清空环境变量，不落日志、不写入设置。
+   - 客户端不支持 token 刷新、撤销或重复使用；401/403 或过期后只能由 MDM 重新下发。
 
 ### 注册 token
 

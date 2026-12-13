@@ -223,4 +223,40 @@ public class CaClientTests
                 request, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default));
         Assert.Empty(ca.Requests);
     }
+
+    [Fact]
+    public async Task OversizedResponseIsAProtocolError()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path);
+        using var client = new CaClient(new CaClientOptions
+        {
+            BaseUri = new Uri("https://ca.test"),
+            Trust = ca.TrustBundle(),
+            MaxRetries = 0,
+        }, new AuditHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(new byte[CaClient.MaxResponseBytes + 1]),
+        }));
+
+        await Assert.ThrowsAsync<CaProtocolException>(() =>
+            client.RequestCertificateAsync(
+                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa",
+                "0123456789abcdef0123456789abcdef", default));
+    }
+
+    [Fact]
+    public async Task EnrollmentCertificateThatDoesNotMatchTheCsrIsAProtocolError()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path) { MismatchDeviceCertificate = true };
+        var store = new DeviceIdentityStore(Path.Combine(dir.Path, "store"), new TestSecretProtector());
+        using var client = ca.CreateClient();
+
+        await Assert.ThrowsAsync<CaProtocolException>(() =>
+            new CaEnrollmentService(client, store).EnrollAsync(
+                CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), default));
+
+        Assert.False(store.HasIdentity);
+    }
 }

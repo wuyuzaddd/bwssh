@@ -172,6 +172,11 @@ public sealed class CaAuditUploader
             {
                 throw;
             }
+            if (ex is CaProtocolException)
+            {
+                // Malformed receipt: the server may have stored the batch, so keep the marker and events.
+                throw;
+            }
             var failure = Classify(ex);
             switch (failure)
             {
@@ -256,6 +261,10 @@ public sealed class CaAuditUploader
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
+                if (ex is CaProtocolException)
+                {
+                    throw;
+                }
                 last = ex;
                 var failure = Classify(ex);
                 if (failure is CaAuditFailure.Unauthorized or CaAuditFailure.TooLarge or

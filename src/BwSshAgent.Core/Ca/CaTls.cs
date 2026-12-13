@@ -29,8 +29,9 @@ public sealed class CaTrustBundle : IDisposable
 
     public IReadOnlyList<X509Certificate2> Roots => _roots;
 
-    /// <summary>SHA-256 of each trusted root's SubjectPublicKeyInfo, for out-of-band pin rotation.</summary>
-    public IReadOnlyList<string> RootSpkiSha256 => [.. _rootPins];
+    /// <summary>SHA-256 of each trusted root's SubjectPublicKeyInfo, sorted, for out-of-band pin rotation.</summary>
+    public IReadOnlyList<string> RootSpkiSha256 =>
+        [.. _rootPins.OrderBy(pin => pin, StringComparer.Ordinal)];
 
     public static CaTrustBundle FromPemFile(string path, string expectedSha256Hex)
     {

@@ -51,6 +51,7 @@ Path fields resolve relative to the manifest directory.
   "tls_ca_bundle": "ca-bundle.pem",
   "tls_ca_bundle_sha256": "9f2c...64-hex...",
   "targets": "targets.json",
+  "targets_sha256": "4a7d...64-hex...",
   "enrollment_token_file": "enroll.token",
   "hostname": "win-alice-01.corp.example.com",
   "device_uuid": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
@@ -72,6 +73,7 @@ Path fields resolve relative to the manifest directory.
 | `tls_ca_bundle` | yes | PEM with one or more roots; relative to the manifest |
 | `tls_ca_bundle_sha256` | yes | SHA-256 over the **raw bundle bytes**, 64 lowercase/uppercase hex; no TOFU |
 | `targets` | yes | Path to targets.json |
+| `targets_sha256` | no (recommended) | SHA-256 over the **raw targets.json bytes**; when present a mismatch fails closed so the target map cannot be swapped |
 | `enrollment_token_file` | one of | One-time token file; deleted after it is read |
 | `enrollment_token_env` | one of | Read the one-time token from an environment variable; mutually exclusive with the file |
 | `device_uuid` | no | MDM-assigned device UUID; generated and persisted on first enrollment when omitted |
@@ -112,8 +114,33 @@ Path fields resolve relative to the manifest directory.
 
 ### File permissions
 
+- manifest and targets.json must be readable by the client but **not writable by ordinary users**:
+  - Windows: the file DACL must not grant write access (`Write`/`Modify`/`FullControl` and similar) to `Everyone`, `Authenticated Users`, `Users` or `Anonymous`. An administrator or SYSTEM may own and provision the file, so an admin-owned `C:\ProgramData\bwssh\` deployment is expected; the client validates the ACL instead of requiring the file owner to be the logged-in user.
+  - Linux/macOS: no group/other write bits (`chmod 644` or stricter); token/bundle files still require `0600`.
 - Windows: the token file and bundle referenced by the manifest have their ACL tightened to the current account before reading.
 - Linux/macOS (tests and troubleshooting): token/bundle files must be `0600` or startup fails closed.
+- Set `targets_sha256` in the manifest to pin the targets.json contents as well.
+
+### Enrollment token formats
+
+Two forms are accepted:
+
+1. **Opaque token**: a single string (32–8192 non-whitespace visible characters) with no internal structure.
+2. **JSON token descriptor**, for MDM that also binds a Subject:
+
+   ```json
+   {
+     "token": "opaque-token-value-at-least-32-chars",
+     "subject_uuid": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+     "expires_at": "2026-12-13T12:00:00Z"
+   }
+   ```
+
+   - `subject_uuid` is optional; when present it must equal the manifest `profile.subject_uuid` or the client refuses locally before any request.
+   - `expires_at` is optional; an already-expired descriptor is refused locally.
+   - The descriptor is only a local consistency/expiry check; the CA still validates the token itself.
+   - Both forms are single-use: the file is deleted or the environment variable cleared immediately after reading, and the value is never logged or written to settings.
+   - The client does not support token refresh, revocation or reuse; after a 401/403 or expiry, MDM must provision a new token.
 
 ### Enrollment token
 

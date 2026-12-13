@@ -83,6 +83,109 @@ public static class CaSecretFile
         }
     }
 
+    /// <summary>
+    /// Reads a configuration file (manifest, targets.json) that MDM may place in an admin-owned location.
+    /// The file is trusted only when no untrusted principal can write it: on Windows the DACL is checked
+    /// for write access by Everyone, Authenticated Users, Users and Anonymous; on Unix group/other write
+    /// bits are rejected. Unlike <see cref="ReadOwnerOnly"/> this does not require the app user to own the
+    /// file, so an admin-provisioned ProgramData file remains valid. An optional SHA-256 pin is enforced
+    /// over the exact bytes read (no TOFU).
+    /// </summary>
+    public static byte[] ReadTrustedConfiguration(string path, string? expectedSha256Hex = null)
+    {
+        if (!File.Exists(path))
+        {
+            throw new CaConfigurationException($"MDM file '{path}' does not exist.");
+        }
+        EnsureNotWritableByUntrusted(path);
+        var info = new FileInfo(path);
+        if (info.Length > MaxSecretBytes)
+        {
+            throw new CaConfigurationException($"MDM file '{path}' is unexpectedly large.");
+        }
+        byte[] bytes;
+        try
+        {
+            bytes = File.ReadAllBytes(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CaConfigurationException($"Cannot read MDM file '{path}'.", ex);
+        }
+        if (!string.IsNullOrEmpty(expectedSha256Hex))
+        {
+            if (!CaHex.IsSha256Hex(expectedSha256Hex))
+            {
+                throw new CaConfigurationException(
+                    $"The pinned digest for MDM file '{path}' must be 64 hex characters.");
+            }
+            if (!CaHex.FixedTimeEqualsHex(expectedSha256Hex, SHA256.HashData(bytes)))
+            {
+                throw new CaConfigurationException(
+                    $"MDM file '{path}' does not match the digest pinned in the manifest.");
+            }
+        }
+        return bytes;
+    }
+
+    private static void EnsureNotWritableByUntrusted(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            VerifyNoBroadWriteAccess(new FileInfo(path));
+            return;
+        }
+        var mode = File.GetUnixFileMode(path);
+        const UnixFileMode forbidden = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
+        if ((mode & forbidden) != 0)
+        {
+            throw new CaConfigurationException(
+                $"MDM file '{path}' is writable by group/other (chmod 644 or stricter with no write bit).");
+        }
+    }
+
+    private static void VerifyNoBroadWriteAccess(FileInfo info)
+    {
+        const FileSystemRights writeRights =
+            FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.CreateFiles |
+            FileSystemRights.CreateDirectories | FileSystemRights.WriteAttributes |
+            FileSystemRights.WriteExtendedAttributes | FileSystemRights.Delete |
+            FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
+            FileSystemRights.TakeOwnership | FileSystemRights.Modify | FileSystemRights.FullControl;
+        try
+        {
+            var security = info.GetAccessControl();
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(
+                         includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier)))
+            {
+                if (rule.AccessControlType != AccessControlType.Allow ||
+                    rule.IdentityReference is not SecurityIdentifier sid ||
+                    (rule.FileSystemRights & writeRights) == 0)
+                {
+                    continue;
+                }
+                if (sid.IsWellKnown(WellKnownSidType.WorldSid) ||
+                    sid.IsWellKnown(WellKnownSidType.AuthenticatedUserSid) ||
+                    sid.IsWellKnown(WellKnownSidType.BuiltinUsersSid) ||
+                    sid.IsWellKnown(WellKnownSidType.AnonymousSid))
+                {
+                    throw new CaConfigurationException(
+                        $"MDM file '{info.FullName}' is writable by an untrusted Windows group.");
+                }
+            }
+        }
+        catch (CaConfigurationException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                       PlatformNotSupportedException or InvalidOperationException)
+        {
+            throw new CaConfigurationException(
+                $"Cannot verify the Windows ACL for MDM file '{info.FullName}'.", ex);
+        }
+    }
+
     public static void DeleteOwnerOnly(string? path)
     {
         if (string.IsNullOrEmpty(path))

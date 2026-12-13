@@ -168,7 +168,14 @@ public sealed class CaAuditPipeline : IDisposable
         }
         finally
         {
-            _uploadGate.Release();
+            try
+            {
+                _uploadGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose() won the race; the pipeline is going away, nothing to release.
+            }
         }
     }
 
@@ -194,5 +201,6 @@ public sealed class CaAuditPipeline : IDisposable
         _disposed = true;
         _signer.Dispose();
         _outbox.Dispose();
+        _uploadGate.Dispose();
     }
 }

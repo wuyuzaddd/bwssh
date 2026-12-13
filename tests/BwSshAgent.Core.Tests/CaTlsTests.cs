@@ -51,6 +51,9 @@ public class CaTlsTests
         using var trust = Pinned(Encoding.UTF8.GetBytes(firstPem + "\n" + secondPem));
         Assert.Equal(2, trust.Roots.Count);
         Assert.Equal(2, trust.RootSpkiSha256.Count);
+        Assert.Equal(
+            trust.RootSpkiSha256.OrderBy(pin => pin, StringComparer.Ordinal),
+            trust.RootSpkiSha256);
         Assert.True(trust.ValidateServerCertificate(leaf, SslPolicyErrors.RemoteCertificateChainErrors));
     }
 

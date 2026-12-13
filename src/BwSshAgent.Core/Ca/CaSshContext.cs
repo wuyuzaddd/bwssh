@@ -40,7 +40,6 @@ public static class CaProcessContext
         ["pwsh.exe"] = "powershell",
         ["powershell.exe"] = "powershell",
         ["cmd.exe"] = "cmd",
-        ["explorer.exe"] = "explorer",
         ["git.exe"] = "git",
         ["gradle.exe"] = "gradle",
         ["mvn.cmd"] = "maven",
@@ -55,6 +54,14 @@ public static class CaProcessContext
     private static readonly HashSet<string> Shells = new(StringComparer.OrdinalIgnoreCase)
     {
         "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "wsl.exe", "windowsterminal.exe", "wt.exe",
+        // Explorer hosts terminals and shells but is never the application a user started ssh from.
+        "explorer.exe",
+    };
+
+    /// <summary>Terminal hosts preferred over the inner shell when no non-shell parent exists.</summary>
+    private static readonly HashSet<string> TerminalHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "windowsterminal.exe", "wt.exe",
     };
 
     /// <summary>Relay tools that sit between the application and ssh; they are not the app context.</summary>
@@ -237,6 +244,7 @@ public static class CaProcessContext
 
     internal static (string AppContext, string Source) InferAppContext(IReadOnlyList<ProcessNode> chain)
     {
+        string? terminalFallback = null;
         string? shellFallback = null;
         foreach (var node in chain)
         {
@@ -251,8 +259,21 @@ public static class CaProcessContext
                 {
                     return (app, SourceProcessTree);
                 }
-                shellFallback ??= app;
+                if (TerminalHosts.Contains(name))
+                {
+                    terminalFallback ??= app;
+                }
+                else
+                {
+                    shellFallback ??= app;
+                }
             }
+        }
+        // A shell launched from Explorer reports the shell (cmd/powershell) or, when present, the real
+        // terminal host; Explorer itself is never reported as the application.
+        if (terminalFallback != null)
+        {
+            return (terminalFallback, SourceProcessTree);
         }
         if (shellFallback != null)
         {

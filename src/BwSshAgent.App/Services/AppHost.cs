@@ -21,7 +21,7 @@ public sealed class AppHost
 {
     private readonly InstanceControlPipe _controlPipe;
     private MainWindow? _mainWindow;
-    private Timer? _minuteTimer;
+    private Timer? _periodicTimer;
     private CredentialBackend _backend;
     private string? _modeError;
     private CaRuntime? _caRuntime;
@@ -190,7 +190,7 @@ public sealed class AppHost
         }
 
         _ = CheckForUpdatesAsync();
-        _minuteTimer = new Timer(_ => Dispatcher.TryEnqueue(OnTimer), null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30));
+        _periodicTimer = new Timer(_ => Dispatcher.TryEnqueue(OnTimer), null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30));
         if (_backend == CredentialBackend.Bitwarden && Session.State != VaultState.LoggedOut)
         {
             _ = SyncNowAsync();
@@ -477,7 +477,7 @@ public sealed class AppHost
         }
         _exiting = true;
         Log.Info("Exiting");
-        _minuteTimer?.Dispose();
+        _periodicTimer?.Dispose();
         _mainWindow?.Close();
         if (_caProvider != null)
         {

@@ -90,6 +90,22 @@ public class CaTargetsTests
         Assert.Equal(60, CaPolicy.ClampTtl(1));
         Assert.Equal(900, CaPolicy.ClampTtl(900));
     }
+
+    [Fact]
+    public void Ipv6MatchesAreNormalizedLikeSshDestinations()
+    {
+        const string uuid = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+        var set = CaTargetSet.Load($$"""
+        {"version":1,"targets":[{"target_uuid":"{{uuid}}","hostname":"v6-host","ip":"2001:db8::1",
+          "match":["[2001:DB8::1]","[2001:db8::1]:2222"]}]}
+        """);
+
+        Assert.Equal(uuid, set.Resolve("2001:db8::1", null, false).Uuid);
+        Assert.Equal(uuid, set.Resolve("[2001:DB8::1]", null, false).Uuid);
+        Assert.Equal(uuid, set.Resolve("2001:db8::1", 2222, false).Uuid);
+        Assert.Equal(uuid, set.ResolveDestination("[2001:DB8::1]:2222", false).Uuid);
+        Assert.Equal("2001:db8::1", CaTargetSet.NormalizeHost("[2001:DB8::1]"));
+    }
 }
 
 public class CaProcessContextTests
@@ -134,6 +150,47 @@ public class CaProcessContextTests
     public void ChainWithoutSshHasNoContext()
     {
         Assert.Null(CaProcessContext.TryResolve([new ProcessNode(1, "cmd.exe", null, 1, "cmd")]));
+    }
+
+    [Fact]
+    public void ExplorerLaunchedShellIsTheAppContextNotExplorer()
+    {
+        var context = CaProcessContext.TryResolve(
+        [
+            new ProcessNode(3, "ssh.exe", null, 3, "ssh.exe alice@prod-db-01"),
+            new ProcessNode(2, "cmd.exe", null, 2, "cmd"),
+            new ProcessNode(1, "explorer.exe", null, 1, "explorer"),
+        ]);
+        Assert.NotNull(context);
+        Assert.Equal("cmd", context!.AppContext);
+        Assert.Equal("PROCESS_TREE", context.AppContextSource);
+    }
+
+    [Fact]
+    public void WindowsTerminalChainPrefersTheTerminalOverTheInnerShell()
+    {
+        var context = CaProcessContext.TryResolve(
+        [
+            new ProcessNode(4, "ssh.exe", null, 4, "ssh.exe alice@prod-db-01"),
+            new ProcessNode(3, "pwsh.exe", null, 3, "pwsh"),
+            new ProcessNode(2, "WindowsTerminal.exe", null, 2, "WindowsTerminal"),
+            new ProcessNode(1, "explorer.exe", null, 1, "explorer"),
+        ]);
+        Assert.NotNull(context);
+        Assert.Equal("windows-terminal", context!.AppContext);
+    }
+
+    [Fact]
+    public void ExplorerAloneIsNeverReportedAsTheApplication()
+    {
+        var context = CaProcessContext.TryResolve(
+        [
+            new ProcessNode(2, "ssh.exe", null, 2, "ssh.exe alice@prod-db-01"),
+            new ProcessNode(1, "explorer.exe", null, 1, "explorer"),
+        ]);
+        Assert.NotNull(context);
+        Assert.Equal("unknown", context!.AppContext);
+        Assert.Equal("UNAVAILABLE", context.AppContextSource);
     }
 
     [Fact]

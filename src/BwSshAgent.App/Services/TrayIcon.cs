@@ -81,8 +81,10 @@ public sealed class TrayIcon : IDisposable
         }
         else if (_host.IsCaMode)
         {
-            status = _host.Ca is { EnrollmentRequired: true }
-                ? L.T("CA 未注册", "CA not enrolled")
+            status = _host.Ca is { EnrollmentRequired: true } ca
+                ? ca.LastError != null
+                    ? L.T("CA 需要重新注册", "CA re-enrollment required")
+                    : L.T("CA 未注册", "CA not enrolled")
                 : unlocked
                     ? L.T($"CA 已启用 · {_host.Credentials.PublicKeys.Count} 张证书", $"CA enabled · {_host.Credentials.PublicKeys.Count} certificate(s)")
                     : L.T("CA 已锁定", "CA locked");

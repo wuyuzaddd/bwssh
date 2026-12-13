@@ -96,7 +96,9 @@ public sealed partial class SettingsPage : Page, IRefreshable
         }
         if (ca.EnrollmentRequired)
         {
-            return L.T("设备尚未注册。确认 manifest 路径后点击“注册设备”。", "This device is not enrolled yet. Check the manifest path and enroll the device.");
+            return ca.LastError ??
+                L.T("设备尚未注册或设备令牌已失效，需要重新注册。确认 manifest 路径后点击“注册设备”。",
+                    "This device is not enrolled or its token is no longer valid; re-enrollment is required. Check the manifest path and enroll the device.");
         }
         var approval = ca.ApprovalCapable ? L.T(" · 支持审批", " · approval capable") : "";
         return L.T(

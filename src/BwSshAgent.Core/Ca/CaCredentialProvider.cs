@@ -45,6 +45,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private CaDeviceIdentity? _identity;
     private CaClient? _client;
     private CaAuditPipeline? _audit;
+    private long _epoch;
     private bool _locked;
     private bool _needsEnrollment;
     private bool _disposed;
@@ -109,6 +110,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 
     /// <summary>Local audit outbox in use, or null when the device key cannot sign batches.</summary>
     public CaAuditOutbox? AuditOutbox => _audit?.Outbox;
+
+    /// <summary>Exposes the in-memory broker so tests can assert that failed issuance releases keys.</summary>
+    internal EphemeralKeyBroker Broker => _broker;
 
     /// <summary>Drains buffered audit events, bounded by <paramref name="timeout"/>.</summary>
     public Task<CaAuditUploadResult?> FlushAuditAsync(TimeSpan timeout, CancellationToken ct = default) =>
@@ -220,22 +224,42 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 
         var lazy = _inflight.GetOrAdd(
             cacheKey,
-            _ => new Lazy<Task<EphemeralIdentity?>>(() => IssueWithTimeoutAsync(ssh, target, principals, cacheKey)));
+            _ => CreateInflight(cacheKey, ssh, target, principals));
         try
         {
             await lazy.Value.WaitAsync(ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // The agent request went away; the shared issuance continues in the background.
+            // The agent request went away; the shared issuance continues in the background and its
+            // continuation removes the cache entry when it completes.
         }
-        finally
+    }
+
+    /// <summary>
+    /// Starts one shared issuance and schedules its removal from <see cref="_inflight"/> when it finishes.
+    /// The entry is removed by key comparison so a newer issuance for the same key is never evicted.
+    /// </summary>
+    private Lazy<Task<EphemeralIdentity?>> CreateInflight(
+        string cacheKey,
+        CaSshContext ssh,
+        CaTarget target,
+        IReadOnlyList<string> principals)
+    {
+        var epoch = Volatile.Read(ref _epoch);
+        Lazy<Task<EphemeralIdentity?>>? lazy = null;
+        lazy = new Lazy<Task<EphemeralIdentity?>>(() =>
         {
-            if (lazy.IsValueCreated && lazy.Value.IsCompleted)
-            {
-                _inflight.TryRemove(new KeyValuePair<string, Lazy<Task<EphemeralIdentity?>>>(cacheKey, lazy));
-            }
-        }
+            var task = IssueWithTimeoutAsync(ssh, target, principals, epoch);
+            _ = task.ContinueWith(
+                _ => _inflight.TryRemove(
+                    new KeyValuePair<string, Lazy<Task<EphemeralIdentity?>>>(cacheKey, lazy!)),
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            return task;
+        });
+        return lazy;
     }
 
     /// <summary>Clears the locked state (the app-level unlock action calls this).</summary>
@@ -266,6 +290,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         CaDeviceIdentity? identity;
         lock (_gate)
         {
+            _epoch++;
+            _inflight.Clear();
             identity = _store.LoadIdentity();
             _broker.DestroyAll();
             DisposeClient();
@@ -295,6 +321,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 return;
             }
             _locked = true;
+            _epoch++;
+            _inflight.Clear();
             _broker.DestroyAll();
             DisposeClient();
         }
@@ -355,6 +383,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         lock (_gate)
         {
             _disposed = true;
+            _epoch++;
+            _inflight.Clear();
             _broker.Dispose();
             DisposeClient();
             _audit?.Dispose();
@@ -367,42 +397,54 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         CaSshContext ssh,
         CaTarget target,
         IReadOnlyList<string> principals,
-        string cacheKey)
+        long epoch)
     {
         using var cts = new CancellationTokenSource(_pollTimeout);
-        SetStatus(CaRunPhase.Issuing,
-            L.T($"正在向 CA 申请 {target.Hostname} 的证书，请稍候…",
-                $"Requesting a certificate for {target.Hostname} from the CA…"));
+        if (!IsStale(epoch))
+        {
+            SetStatus(CaRunPhase.Issuing,
+                L.T($"正在向 CA 申请 {target.Hostname} 的证书，请稍候…",
+                    $"Requesting a certificate for {target.Hostname} from the CA…"));
+        }
         try
         {
-            return await IssueAsync(ssh, target, principals, cacheKey, cts.Token);
+            return await IssueAsync(ssh, target, principals, epoch, cts.Token);
         }
         catch (OperationCanceledException)
         {
-            RecordError(L.T($"为 {target.Hostname} 申请证书超时。", $"Certificate issuance timed out for target {target.Hostname}."));
+            if (!IsStale(epoch))
+            {
+                RecordError(L.T($"为 {target.Hostname} 申请证书超时。", $"Certificate issuance timed out for target {target.Hostname}."));
+            }
             return null;
         }
         catch (CaAuthenticationException ex)
         {
-            OnAuthenticationRejected(ex.Message);
+            OnAuthenticationRejected(ex.Message, epoch);
             return null;
         }
         catch (CaIssuanceException ex)
         {
-            RecordError(
-                L.T($"为 {target.Hostname} 的证书请求以 {ex.StatusCode} 结束。",
-                    $"Certificate request for {target.Hostname} ended with {ex.StatusCode}."),
-                ex.StatusCode switch
-                {
-                    CaRequestStatus.Denied => CaRunPhase.Denied,
-                    CaRequestStatus.Expired => CaRunPhase.Expired,
-                    _ => CaRunPhase.Failed,
-                });
+            if (!IsStale(epoch))
+            {
+                RecordError(
+                    L.T($"为 {target.Hostname} 的证书请求以 {ex.StatusCode} 结束。",
+                        $"Certificate request for {target.Hostname} ended with {ex.StatusCode}."),
+                    ex.StatusCode switch
+                    {
+                        CaRequestStatus.Denied => CaRunPhase.Denied,
+                        CaRequestStatus.Expired => CaRunPhase.Expired,
+                        _ => CaRunPhase.Failed,
+                    });
+            }
             return null;
         }
         catch (CaException ex)
         {
-            RecordError(L.T($"为 {target.Hostname} 申请证书失败：", $"Certificate issuance for {target.Hostname} failed: ") + ex.Message);
+            if (!IsStale(epoch))
+            {
+                RecordError(L.T($"为 {target.Hostname} 申请证书失败：", $"Certificate issuance for {target.Hostname} failed: ") + ex.Message);
+            }
             return null;
         }
     }
@@ -411,14 +453,18 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         CaSshContext ssh,
         CaTarget target,
         IReadOnlyList<string> principals,
-        string cacheKey,
+        long epoch,
         CancellationToken ct)
     {
+        if (IsStale(epoch))
+        {
+            return null;
+        }
         var identity = _identity ?? throw new CaAuthenticationException(
             "Device is not enrolled.", System.Net.HttpStatusCode.Unauthorized, null);
         if (identity.TokenExpired(_time.GetUtcNow()))
         {
-            OnAuthenticationRejected("The device token has expired; MDM must re-enroll this device.");
+            OnAuthenticationRejected("The device token has expired; MDM must re-enroll this device.", epoch);
             return null;
         }
 
@@ -477,6 +523,18 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             var installedIdentity = _broker.Install(key, issued.Certificate, metadata, ttl);
             installed = true;
 
+            // Lock/Reload may have destroyed broker material between Begin() and here. Never publish a
+            // certificate that a concurrent Lock() has already invalidated.
+            lock (_gate)
+            {
+                if (_disposed || _locked || IsStale(epoch))
+                {
+                    _broker.Destroy(installedIdentity.KeyId);
+                    throw new CaProtocolException(
+                        "The provider was locked or reset while the certificate was being issued.");
+                }
+            }
+
             if (!string.Equals(installedIdentity.Certificate.KeyId, issued.KeyId, StringComparison.Ordinal))
             {
                 _broker.Destroy(installedIdentity.KeyId);
@@ -515,7 +573,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         {
             if (!installed)
             {
-                key.Dispose();
+                // Install() already removes a key it rejected; this covers every earlier failure too and
+                // keeps the broker's pending-key dictionary bounded across repeated failed issuance.
+                _broker.Destroy(key.KeyId);
             }
         }
     }
@@ -671,10 +731,16 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
     }
 
-    private void OnAuthenticationRejected(string message)
+    private void OnAuthenticationRejected(string message, long? epoch = null)
     {
         lock (_gate)
         {
+            if (epoch is { } expected && IsStale(expected))
+            {
+                return;
+            }
+            _epoch++;
+            _inflight.Clear();
             _needsEnrollment = true;
             _broker.DestroyAll();
             DisposeClient();
@@ -684,6 +750,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         SetStatus(CaRunPhase.EnrollmentRequired, _lastError);
         LockedOrLoggedOut?.Invoke();
     }
+
+    private bool IsStale(long epoch) => Volatile.Read(ref _epoch) != epoch;
 
     private void RecordError(string message, CaRunPhase phase = CaRunPhase.Failed)
     {

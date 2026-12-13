@@ -58,7 +58,13 @@ public sealed class CaRuntime : IDisposable
         CaTargetSet targets;
         try
         {
-            targets = CaTargetSet.LoadFile(manifest.TargetsPath);
+            var targetsBytes = CaSecretFile.ReadTrustedConfiguration(
+                manifest.TargetsPath, manifest.TargetsSha256);
+            targets = CaTargetSet.Load(targetsBytes, manifest.TargetsPath);
+        }
+        catch (CaConfigurationException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {

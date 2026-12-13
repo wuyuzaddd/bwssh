@@ -22,7 +22,6 @@ internal enum Resolution
     ApprovedAfterUnlock,
     AutoRemembered,
     AutoGrant,
-    ProviderAuthorized,
     Denied,
     TimedOut,
     Cancelled,
@@ -173,7 +172,8 @@ public sealed class AgentService : IAgentHandler
         if (!_provider.RequiresLocalApproval)
         {
             // CA mode: the CA already decided (and issued the certificate), so there is nothing to ask here.
-            resolution = Resolution.ProviderAuthorized;
+            // This is the same no-local-prompt path as an auto grant; only the audit text differs.
+            resolution = Resolution.AutoGrant;
         }
         else if (_provider.State == CredentialState.Unlocked && TryAutoApprove(pending, settings) is { } auto)
         {
@@ -401,8 +401,9 @@ public sealed class AgentService : IAgentHandler
             Resolution.ApprovedForProcess => L.T($"已批准（授权该程序 {settings.GrantMinutes} 分钟）", $"Approved (process allowed for {settings.GrantMinutes} min)"),
             Resolution.ApprovedAfterUnlock => L.T("解锁并批准", "Unlocked and approved"),
             Resolution.AutoRemembered => settings.PromptMode == PromptMode.Never ? L.T("自动批准（从不询问）", "Auto-approved (never ask)") : L.T("自动批准（锁定前记住）", "Auto-approved (remembered until lock)"),
-            Resolution.AutoGrant => L.T("自动批准（程序授权期内）", "Auto-approved (process allowed)"),
-            Resolution.ProviderAuthorized => L.T("CA 证书已签发（无需本地批准）", "CA certificate issued (no local approval)"),
+            Resolution.AutoGrant => _provider.RequiresLocalApproval
+                ? L.T("自动批准（程序授权期内）", "Auto-approved (process allowed)")
+                : L.T("CA 证书已签发（无需本地批准）", "CA certificate issued (no local approval)"),
             Resolution.Denied => L.T("已拒绝", "Denied"),
             Resolution.TimedOut => L.T("超时未响应，已拒绝", "Timed out, denied"),
             _ => L.T("已取消", "Cancelled"),

@@ -18,14 +18,16 @@ public sealed class EphemeralKey : IDisposable
 {
     private readonly byte[] _seedCopy;
 
-    internal EphemeralKey(string keyId, Ed25519SshKey key, byte[] seedCopy)
+    internal EphemeralKey(string keyId, Ed25519SshKey key, byte[] seedCopy, long generation)
     {
         KeyId = keyId;
         Key = key;
         _seedCopy = seedCopy;
+        Generation = generation;
     }
 
     public string KeyId { get; }
+    internal long Generation { get; }
     internal Ed25519SshKey Key { get; }
     public string PublicKeyLine => Key.PublicKeyLine("");
     public byte[] PublicBlob => Key.PublicBlob;
@@ -80,6 +82,7 @@ public sealed class EphemeralKeyBroker : IDisposable
     private readonly Dictionary<string, EphemeralKey> _keys = new(StringComparer.Ordinal);
     private readonly Func<string?> _deviceUuid;
     private readonly TimeProvider _time;
+    private long _generation;
     private bool _disposed;
 
     public EphemeralKeyBroker(Func<string?> deviceUuid, TimeProvider? timeProvider = null)
@@ -134,7 +137,7 @@ public sealed class EphemeralKeyBroker : IDisposable
                 var publicKey = new Ed25519PrivateKeyParameters(seed, 0).GeneratePublicKey().GetEncoded();
                 var key = new Ed25519SshKey(seed, publicKey);
                 var id = keyId ?? Guid.NewGuid().ToString("N");
-                var handle = new EphemeralKey(id, key, seed.ToArray());
+                var handle = new EphemeralKey(id, key, seed.ToArray(), _generation);
                 _keys[id] = handle;
                 return handle;
             }
@@ -164,6 +167,11 @@ public sealed class EphemeralKeyBroker : IDisposable
                 if (_disposed)
                 {
                     throw new CaProtocolException("The ephemeral key broker is disposed.");
+                }
+                if (key.Generation != _generation)
+                {
+                    throw new CaProtocolException(
+                        "The ephemeral key was created before the provider was locked or reset.");
                 }
                 if (!_keys.TryGetValue(key.KeyId, out var known) || !ReferenceEquals(known, key))
                 {
@@ -271,6 +279,7 @@ public sealed class EphemeralKeyBroker : IDisposable
     {
         lock (_gate)
         {
+            _generation++;
             foreach (var identity in _identities.Values)
             {
                 identity.Key.Dispose();
@@ -281,6 +290,18 @@ public sealed class EphemeralKeyBroker : IDisposable
             }
             _identities.Clear();
             _keys.Clear();
+        }
+    }
+
+    /// <summary>Number of generated keys that have not been bound to a certificate yet.</summary>
+    internal int PendingKeyCount
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _keys.Count;
+            }
         }
     }
 
@@ -320,6 +341,7 @@ public sealed class EphemeralKeyBroker : IDisposable
         lock (_gate)
         {
             _disposed = true;
+            _generation++;
             foreach (var identity in _identities.Values)
             {
                 identity.Key.Dispose();

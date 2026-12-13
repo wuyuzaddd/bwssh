@@ -59,9 +59,9 @@ public sealed class CaAuditOutboxOptions
 public sealed class CaAuditEventTooLargeException(string message) : CaException(message);
 
 /// <summary>
-/// Crash-safe local audit buffer. Every mutation rewrites the JSONL atomically under an exclusive
-/// lock file. On Windows records are DPAPI-protected; elsewhere the directory is 0700 and files 0600.
-/// Records are deduplicated by EventID and capped by count, bytes and retention.
+/// Crash-safe local audit buffer. Appends are written through to the JSONL file under an exclusive lock;
+/// count/byte/retention limits trigger a bounded atomic compaction. On Windows records are DPAPI-protected;
+/// elsewhere the directory is 0700 and files 0600. Records are deduplicated by EventID.
 /// </summary>
 public sealed class CaAuditOutbox : IDisposable
 {
@@ -150,6 +150,7 @@ public sealed class CaAuditOutbox : IDisposable
             var lines = ReadLines(PendingFile, _maxBytes + CaAuditEventRules.MaxEventBytes);
             var (kept, seen, dropped, corrupt) = ReadExisting(lines);
             var cutoff = _time.GetUtcNow().ToUniversalTime() - _retention;
+            var appended = new List<string>();
             foreach (var e in incoming)
             {
                 var at = e.RecordedAt == default ? e.EventTime : e.RecordedAt;
@@ -169,16 +170,28 @@ public sealed class CaAuditOutbox : IDisposable
                     throw new CaAuditEventTooLargeException(
                         $"Audit event {e.EventId} exceeds the {CaAuditEventRules.MaxEventBytes}-byte record limit.");
                 }
-                kept.Add(line);
+                appended.Add(line);
                 added++;
             }
+
             if (corrupt.Count > 0)
             {
                 AppendRejectedLocked(corrupt);
             }
-            if (added > 0 || dropped > 0 || corrupt.Count > 0)
+
+            var totalBytes = kept.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
+            totalBytes += appended.Sum(line => (long)Encoding.UTF8.GetByteCount(line) + 1);
+            var needsCompaction = dropped > 0 || corrupt.Count > 0 ||
+                                  kept.Count + appended.Count > _maxEvents ||
+                                  totalBytes > _maxBytes;
+            if (needsCompaction)
             {
+                kept.AddRange(appended);
                 WriteLines(PendingFile, EnforceLimits(kept));
+            }
+            else if (appended.Count > 0)
+            {
+                AppendLines(PendingFile, appended);
             }
         });
         return added;
@@ -431,11 +444,10 @@ public sealed class CaAuditOutbox : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
+            _disposed = true;
         }
-        _disposed = true;
     }
 
     private (List<string> Kept, HashSet<string> Seen, int Dropped, List<CaAuditRejection> Corrupt) ReadExisting(
@@ -699,6 +711,40 @@ public sealed class CaAuditOutbox : IDisposable
             }
         }
         return lines;
+    }
+
+    private void AppendLines(string name, IReadOnlyList<string> lines)
+    {
+        var path = Path.Combine(_directory, name);
+        var builder = new StringBuilder();
+        foreach (var line in lines)
+        {
+            builder.Append(line).Append('\n');
+        }
+        try
+        {
+            var needsNewline = false;
+            if (File.Exists(path))
+            {
+                using var probe = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                if (probe.Length > 0)
+                {
+                    probe.Seek(-1, SeekOrigin.End);
+                    needsNewline = probe.ReadByte() != '\n';
+                }
+            }
+            using var stream = new FileStream(
+                path, FileMode.Append, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.WriteThrough);
+            var prefix = needsNewline ? "\n" : "";
+            var bytes = Encoding.UTF8.GetBytes(prefix + builder.ToString());
+            stream.Write(bytes);
+            stream.Flush(flushToDisk: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CaConfigurationException($"Cannot append to audit file '{name}'.", ex);
+        }
+        ProtectFile(path);
     }
 
     private void WriteLines(string name, IReadOnlyList<string> lines)

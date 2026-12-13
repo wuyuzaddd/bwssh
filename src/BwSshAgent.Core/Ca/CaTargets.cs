@@ -87,7 +87,7 @@ public sealed class CaTargetSet
     public int Count => Targets.Count;
 
     public static CaTargetSet LoadFile(string path) =>
-        Load(File.ReadAllBytes(path), path);
+        Load(CaSecretFile.ReadTrustedConfiguration(path), path);
 
     public static CaTargetSet Load(string json, string? sourcePath = null) =>
         Load(System.Text.Encoding.UTF8.GetBytes(json), sourcePath);
@@ -150,7 +150,7 @@ public sealed class CaTargetSet
                 }
                 else
                 {
-                    set._byHost[match] = target;
+                    set._byHost[host] = target;
                 }
             }
         }
@@ -167,16 +167,17 @@ public sealed class CaTargetSet
         {
             throw new CaTargetUnknownException("");
         }
+        var normalized = NormalizeHost(host);
         CaTarget? target = null;
-        if (port is { } p && _byHostPort.TryGetValue(host + ":" + p, out var byPort))
+        if (port is { } p && _byHostPort.TryGetValue(normalized + ":" + p, out var byPort))
         {
             target = byPort;
         }
-        else if (port is null or 22 && _byHostPort.TryGetValue(host + ":22", out var byDefaultPort))
+        else if (port is null or 22 && _byHostPort.TryGetValue(normalized + ":22", out var byDefaultPort))
         {
             target = byDefaultPort;
         }
-        target ??= _byHost.TryGetValue(host, out var byHost) ? byHost : null;
+        target ??= _byHost.TryGetValue(normalized, out var byHost) ? byHost : null;
         if (target == null)
         {
             throw new CaTargetUnknownException(host);
@@ -201,17 +202,50 @@ public sealed class CaTargetSet
     private static (string Host, int? Port) SplitMatch(string match)
     {
         var value = match.Trim();
-        if (IPAddress.TryParse(value, out var ip) && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+        // Bracketed IPv6 with an optional port: [2001:db8::1] or [2001:db8::1]:2222.
+        if (value.StartsWith('['))
         {
-            return (value, null);
+            var close = value.IndexOf(']');
+            if (close > 0)
+            {
+                var host = NormalizeHost(value[1..close]);
+                if (close + 1 < value.Length && value[close + 1] == ':' &&
+                    int.TryParse(value[(close + 2)..], out var bracketedPort) &&
+                    bracketedPort is > 0 and <= 65535)
+                {
+                    return (host, bracketedPort);
+                }
+                return (host, null);
+            }
+        }
+        if (IPAddress.TryParse(value, out var ip))
+        {
+            return (NormalizeHost(ip.ToString()), null);
         }
         var colon = value.LastIndexOf(':');
         if (colon > 0 && int.TryParse(value[(colon + 1)..], out var port) && port is > 0 and <= 65535 &&
             !value[..colon].Contains(':'))
         {
-            return (value[..colon], port);
+            return (NormalizeHost(value[..colon]), port);
         }
-        return (value, null);
+        return (NormalizeHost(value), null);
+    }
+
+    /// <summary>Canonicalizes a host match/destination: strips IPv6 brackets and lower-cases IPv6/name.</summary>
+    internal static string NormalizeHost(string value)
+    {
+        var host = value.Trim();
+        if (host.Length >= 2 && host[0] == '[' && host[^1] == ']')
+        {
+            host = host[1..^1];
+        }
+        if (IPAddress.TryParse(host, out var ip))
+        {
+            return ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+                ? ip.ToString().ToLowerInvariant()
+                : ip.ToString();
+        }
+        return host.ToLowerInvariant();
     }
 
     private static CaTarget Validate(CaTargetEntry entry)

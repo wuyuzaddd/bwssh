@@ -129,6 +129,7 @@ public sealed record CaMdmManifest
     public required string TrustBundlePath { get; init; }
     public string? TrustBundleSha256 { get; init; }
     public required string TargetsPath { get; init; }
+    public string? TargetsSha256 { get; init; }
     public string? EnrollmentTokenFile { get; init; }
     public string? EnrollmentTokenEnvironmentVariable { get; init; }
     public string? DeviceUuid { get; init; }
@@ -140,7 +141,11 @@ public sealed record CaMdmManifest
         string json;
         try
         {
-            json = File.ReadAllText(path);
+            json = System.Text.Encoding.UTF8.GetString(CaSecretFile.ReadTrustedConfiguration(path));
+        }
+        catch (CaConfigurationException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -183,6 +188,11 @@ public sealed record CaMdmManifest
         {
             throw new CaConfigurationException("MDM manifest targets is required.");
         }
+        if (!string.IsNullOrWhiteSpace(dto.TargetsSha256) && !CaHex.IsSha256Hex(dto.TargetsSha256))
+        {
+            throw new CaConfigurationException(
+                "MDM manifest targets_sha256 must be 64 hex characters when present.");
+        }
         if (!string.IsNullOrWhiteSpace(dto.EnrollmentTokenFile) &&
             !string.IsNullOrWhiteSpace(dto.EnrollmentTokenEnvironment))
         {
@@ -210,6 +220,7 @@ public sealed record CaMdmManifest
             TrustBundlePath = Path.GetFullPath(Path.Combine(root, dto.TlsCaBundle)),
             TrustBundleSha256 = dto.TlsCaBundleSha256?.ToLowerInvariant(),
             TargetsPath = Path.GetFullPath(Path.Combine(root, dto.Targets)),
+            TargetsSha256 = dto.TargetsSha256?.ToLowerInvariant(),
             EnrollmentTokenFile = string.IsNullOrWhiteSpace(dto.EnrollmentTokenFile)
                 ? null
                 : Path.GetFullPath(Path.Combine(root, dto.EnrollmentTokenFile)),
@@ -237,6 +248,9 @@ public sealed record CaMdmManifest
 
         [JsonPropertyName("targets")]
         public string? Targets { get; init; }
+
+        [JsonPropertyName("targets_sha256")]
+        public string? TargetsSha256 { get; init; }
 
         [JsonPropertyName("enrollment_token_file")]
         public string? EnrollmentTokenFile { get; init; }

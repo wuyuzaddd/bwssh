@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using BwSshAgent.Core.Approval;
 using BwSshAgent.Core.Audit;
 using BwSshAgent.Core.Ca;
@@ -297,7 +299,7 @@ public class CaRuntimeTests
         public required string ManifestPath { get; init; }
         public required string TokenPath { get; init; }
 
-        public static Fixture Create(string? digestOverride = null, bool includeToken = true)
+        public static Fixture Create(string? digestOverride = null, bool includeToken = true, string? targetsDigest = null)
         {
             var dir = new CaTempDirectory();
             var ca = new FakeCaServer(dir.Path);
@@ -312,6 +314,11 @@ public class CaRuntimeTests
                 WriteOwnerOnly(tokenPath, System.Text.Encoding.UTF8.GetBytes(ca.EnrollmentToken));
             }
             var digest = digestOverride ?? Convert.ToHexString(SHA256.HashData(trustPem)).ToLowerInvariant();
+            var targetsDigestLine = targetsDigest == null
+                ? ""
+                : $"""
+                  "targets_sha256": "{targetsDigest}",
+                  """;
             var manifestPath = Path.Combine(dir.Path, "manifest.json");
             File.WriteAllText(manifestPath, $$"""
             {
@@ -319,6 +326,7 @@ public class CaRuntimeTests
               "tls_ca_bundle": "ca.pem",
               "tls_ca_bundle_sha256": "{{digest}}",
               "targets": "targets.json",
+              {{targetsDigestLine}}
               "enrollment_token_file": "enroll.token",
               "hostname": "win-alice-01",
               "profile": {
@@ -414,5 +422,67 @@ public class CaRuntimeTests
         File.Delete(Path.Combine(fixture.Dir.Path, "ca.pem"));
         Assert.Throws<CaConfigurationException>(() =>
             CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector()));
+    }
+
+    [Fact]
+    public void TargetsDigestPinnedInTheManifestIsEnforced()
+    {
+        using var fixture = Fixture.Create(targetsDigest: new string('0', 64));
+        var ex = Assert.Throws<CaConfigurationException>(() =>
+            CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"),
+                fixture.Ca.Handler, new TestSecretProtector()));
+        Assert.Contains("digest", ex.Message, StringComparison.OrdinalIgnoreCase);
+
+        var actual = Convert.ToHexString(SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(CaTestData.TargetsJson))).ToLowerInvariant();
+        using var valid = Fixture.Create(targetsDigest: actual);
+        using var runtime = CaRuntime.Load(valid.ManifestPath, Path.Combine(valid.Dir.Path, "data"),
+            valid.Ca.Handler, new TestSecretProtector());
+        Assert.Equal(CaTestData.TargetUuid, runtime.Targets.Targets.Single().Uuid);
+    }
+
+    [Fact]
+    public void GroupOrWorldWritableManifestAndTargetsAreRejected()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var targetsPath = Path.Combine(fixture.Dir.Path, "targets.json");
+        File.SetUnixFileMode(targetsPath,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherWrite);
+        Assert.Throws<CaConfigurationException>(() => CaTargetSet.LoadFile(targetsPath));
+
+        File.SetUnixFileMode(targetsPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        File.SetUnixFileMode(fixture.ManifestPath,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupWrite);
+        Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(fixture.ManifestPath));
+    }
+
+    [Fact]
+    public void WindowsManifestAndTargetsWritableByUsersAreRejected()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var targetsPath = Path.Combine(fixture.Dir.Path, "targets.json");
+        AddUsersWriteAce(targetsPath);
+        Assert.Throws<CaConfigurationException>(() => CaTargetSet.LoadFile(targetsPath));
+
+        AddUsersWriteAce(fixture.ManifestPath);
+        Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(fixture.ManifestPath));
+    }
+
+    private static void AddUsersWriteAce(string path)
+    {
+        var info = new FileInfo(path);
+        var security = info.GetAccessControl();
+        var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+        security.AddAccessRule(new FileSystemAccessRule(
+            users, FileSystemRights.WriteData, AccessControlType.Allow));
+        info.SetAccessControl(security);
     }
 }
