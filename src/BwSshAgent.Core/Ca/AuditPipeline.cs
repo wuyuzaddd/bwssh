@@ -42,6 +42,7 @@ public sealed class CaAuditPipeline : IDisposable
     private readonly Action? _unauthorized;
     private readonly Func<TimeSpan, CancellationToken, Task>? _sleep;
     private readonly SemaphoreSlim _uploadGate = new(1, 1);
+    private readonly Lock _gate = new();
     private bool _disposed;
 
     public CaAuditPipeline(CaAuditPipelineOptions options)
@@ -78,6 +79,13 @@ public sealed class CaAuditPipeline : IDisposable
     {
         try
         {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+            }
             var added = _outbox.Append(e);
             return added == 1;
         }
@@ -90,14 +98,45 @@ public sealed class CaAuditPipeline : IDisposable
     }
 
     /// <summary>
+    /// Local outbox snapshot. Returns null once disposed; observing a pipeline after <see cref="Dispose"/>
+    /// is part of the no-throw contract.
+    /// </summary>
+    public CaAuditOutboxStats? Stats()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return null;
+            }
+        }
+        try
+        {
+            return _outbox.Stats();
+        }
+        catch (ObjectDisposedException)
+        {
+            return null;
+        }
+        catch (CaException ex)
+        {
+            _diagnostics?.Invoke("Audit stats failed: " + CaRedaction.Redact(ex.Message));
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Drains pending batches. Concurrent callers wait for the bounded timeout and then skip; this makes
     /// lock/exit flushes best-effort without blocking the UI indefinitely.
     /// </summary>
     public async Task<CaAuditUploadResult?> FlushAsync(TimeSpan timeout, CancellationToken ct = default)
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return null;
+            if (_disposed)
+            {
+                return null;
+            }
         }
         try
         {
@@ -105,6 +144,10 @@ public sealed class CaAuditPipeline : IDisposable
             {
                 return new CaAuditUploadResult(0, 0, 0, 0, 0, false);
             }
+        }
+        catch (ObjectDisposedException)
+        {
+            return null;
         }
         catch (CaException)
         {
@@ -123,9 +166,12 @@ public sealed class CaAuditPipeline : IDisposable
         }
         try
         {
-            if (_disposed)
+            lock (_gate)
             {
-                return null;
+                if (_disposed)
+                {
+                    return null;
+                }
             }
             var uploader = new CaAuditUploader(new CaAuditUploaderOptions
             {
@@ -182,9 +228,20 @@ public sealed class CaAuditPipeline : IDisposable
 
     public int Cleanup()
     {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return 0;
+            }
+        }
         try
         {
             return _outbox.Cleanup();
+        }
+        catch (ObjectDisposedException)
+        {
+            return 0;
         }
         catch (CaException ex)
         {
@@ -195,13 +252,18 @@ public sealed class CaAuditPipeline : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gate)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
         }
-        _disposed = true;
         _signer.Dispose();
         _outbox.Dispose();
-        _uploadGate.Dispose();
+        // The semaphore is intentionally not disposed: disposing it while a FlushAsync caller is
+        // queued can leave that waiter parked forever (its timeout timer is owned by the semaphore).
+        // It holds no unmanaged wait handle here, so letting it be collected is safe.
     }
 }

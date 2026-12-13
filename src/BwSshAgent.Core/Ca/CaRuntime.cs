@@ -55,17 +55,9 @@ public sealed class CaRuntime : IDisposable
             throw new CaConfigurationException("CA mode needs an MDM manifest path.");
         }
         var manifest = CaMdmManifest.LoadFile(manifestPath);
-        CaTargetSet targets;
-        try
-        {
-            var targetsBytes = CaSecretFile.ReadTrustedConfiguration(
-                manifest.TargetsPath, manifest.TargetsSha256);
-            targets = CaTargetSet.Load(targetsBytes, manifest.TargetsPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            throw new CaConfigurationException("Cannot read the MDM targets file.", ex);
-        }
+        var targetsBytes = CaSecretFile.ReadTrustedConfiguration(
+            manifest.TargetsPath, manifest.TargetsSha256);
+        var targets = CaTargetSet.Load(targetsBytes, manifest.TargetsPath);
         var trust = CaTrustBundle.FromPemFile(
             manifest.TrustBundlePath,
             manifest.TrustBundleSha256

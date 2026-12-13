@@ -198,9 +198,9 @@ public sealed class AgentService : IAgentHandler
             signature = _provider.Sign(key.CipherId, request.Data, request.Flags);
             if (signature == null)
             {
-                failure = _provider.RequiresLocalApproval
-                    ? L.T("签名失败（密码库已锁定或密钥不可用）", "Signing failed (vault locked or key unavailable)")
-                    : L.T("签名失败（证书已失效或不可用）", "Signing failed (certificate expired or unavailable)");
+                failure = _provider.UsesCaCertificates
+                    ? L.T("签名失败（证书已失效或不可用）", "Signing failed (certificate expired or unavailable)")
+                    : L.T("签名失败（密码库已锁定或密钥不可用）", "Signing failed (vault locked or key unavailable)");
             }
         }
         catch (Exception ex) when (ex is SshSignException or System.Security.Cryptography.CryptographicException)
@@ -403,9 +403,9 @@ public sealed class AgentService : IAgentHandler
             Resolution.ApprovedForProcess => L.T($"已批准（授权该程序 {settings.GrantMinutes} 分钟）", $"Approved (process allowed for {settings.GrantMinutes} min)"),
             Resolution.ApprovedAfterUnlock => L.T("解锁并批准", "Unlocked and approved"),
             Resolution.AutoRemembered => settings.PromptMode == PromptMode.Never ? L.T("自动批准（从不询问）", "Auto-approved (never ask)") : L.T("自动批准（锁定前记住）", "Auto-approved (remembered until lock)"),
-            Resolution.AutoGrant => _provider.RequiresLocalApproval
-                ? L.T("自动批准（程序授权期内）", "Auto-approved (process allowed)")
-                : L.T("CA 证书已签发（无需本地批准）", "CA certificate issued (no local approval)"),
+            Resolution.AutoGrant => _provider.UsesCaCertificates
+                ? L.T("CA 证书已签发（无需本地批准）", "CA certificate issued (no local approval)")
+                : L.T("自动批准（程序授权期内）", "Auto-approved (process allowed)"),
             Resolution.Denied => L.T("已拒绝", "Denied"),
             Resolution.TimedOut => L.T("超时未响应，已拒绝", "Timed out, denied"),
             _ => L.T("已取消", "Cancelled"),

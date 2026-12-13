@@ -202,6 +202,7 @@ public class AgentServiceProviderTests
         public CredentialState State { get; set; } = CredentialState.Unlocked;
         public bool HasEverUnlocked { get; set; } = true;
         public bool RequiresLocalApproval { get; set; } = true;
+        public bool UsesCaCertificates { get; set; }
         public int PrepareCalls { get; private set; }
         public Exception? PrepareException { get; set; }
         public IReadOnlyList<PublicKeyEntry> PublicKeys => [Entry];
@@ -276,7 +277,12 @@ public class AgentServiceProviderTests
     public async Task CaModeSigningFailureDoesNotClaimTheBitwardenVaultIsLocked()
     {
         TestEnv.ResetAppData();
-        var provider = new FakeProvider { RequiresLocalApproval = false, ReturnNullSignature = true };
+        var provider = new FakeProvider
+        {
+            RequiresLocalApproval = false,
+            UsesCaCertificates = true,
+            ReturnNullSignature = true,
+        };
         var settings = new AppSettings { PromptMode = PromptMode.Never };
         var audit = new AuditLog();
         AuditEntry? entry = null;
@@ -294,6 +300,35 @@ public class AgentServiceProviderTests
         Assert.NotNull(entry);
         Assert.Contains("证书", entry!.Decision);
         Assert.DoesNotContain("密码库", entry.Decision);
+    }
+
+    [Fact]
+    public async Task NonLocalApprovalAloneDoesNotSelectTheCaSigningCopy()
+    {
+        TestEnv.ResetAppData();
+        var provider = new FakeProvider
+        {
+            RequiresLocalApproval = false,
+            UsesCaCertificates = false,
+            ReturnNullSignature = true,
+        };
+        var settings = new AppSettings { PromptMode = PromptMode.Never };
+        var audit = new AuditLog();
+        AuditEntry? entry = null;
+        audit.EntryAdded += e => entry = e;
+        var agent = new AgentService(provider, () => settings, audit);
+        var client = new AgentClient { Pid = 100, Chain = TestEnv.FakeChain() };
+        var request = new SignRequest
+        {
+            KeyBlob = provider.Entry.Blob,
+            Data = RandomNumberGenerator.GetBytes(16),
+        };
+
+        Assert.Null(await agent.SignAsync(client, request, default));
+
+        Assert.NotNull(entry);
+        Assert.Contains("密码库", entry!.Decision);
+        Assert.DoesNotContain("证书已失效", entry.Decision);
     }
 
     [Fact]

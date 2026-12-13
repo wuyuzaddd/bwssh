@@ -494,6 +494,56 @@ public class CaRuntimeTests
     }
 
     [Fact]
+    public void WindowsProgramDataInheritedAclIsAcceptedForTrustedConfiguration()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if (string.IsNullOrWhiteSpace(programData) || !Directory.Exists(programData))
+        {
+            return;
+        }
+        var directory = Path.Combine(programData, "bwssh-t82-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "manifest.json");
+            File.WriteAllText(path, "{}");
+            // Harden the file itself so this test isolates the real ProgramData parent/ancestor ACL:
+            // inherited CreateDirectories/AppendData must not be mistaken for a replacement right.
+            var info = new FileInfo(path);
+            var security = info.GetAccessControl();
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            foreach (FileSystemAccessRule rule in security.GetAccessRules(
+                         includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier)))
+            {
+                security.RemoveAccessRule(rule);
+            }
+            security.AddAccessRule(new FileSystemAccessRule(
+                WindowsIdentity.GetCurrent().User!,
+                FileSystemRights.Read,
+                AccessControlType.Allow));
+            info.SetAccessControl(security);
+
+            var bytes = CaSecretFile.ReadTrustedConfiguration(path);
+
+            Assert.Equal("{}", System.Text.Encoding.UTF8.GetString(bytes));
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    [Fact]
     public void GroupOrWorldWritableParentDirectoryIsRejected()
     {
         if (OperatingSystem.IsWindows())
@@ -512,6 +562,78 @@ public class CaRuntimeTests
         {
             File.SetUnixFileMode(fixture.Dir.Path, original);
         }
+    }
+
+    [Fact]
+    public void GroupOrWorldWritableAncestorDirectoryIsRejected()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var outer = Path.Combine(fixture.Dir.Path, "outer");
+        var inner = Path.Combine(outer, "inner");
+        Directory.CreateDirectory(inner);
+        var manifestPath = Path.Combine(inner, "manifest.json");
+        File.Copy(fixture.ManifestPath, manifestPath);
+        var original = File.GetUnixFileMode(outer);
+        try
+        {
+            File.SetUnixFileMode(outer, original | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite);
+            Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(manifestPath));
+        }
+        finally
+        {
+            File.SetUnixFileMode(outer, original);
+        }
+    }
+
+    [Fact]
+    public void StickyWorldWritableAncestorDirectoryIsAccepted()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var outer = Path.Combine(fixture.Dir.Path, "sticky");
+        var inner = Path.Combine(outer, "inner");
+        Directory.CreateDirectory(inner);
+        var manifestPath = Path.Combine(inner, "manifest.json");
+        File.Copy(fixture.ManifestPath, manifestPath);
+        var original = File.GetUnixFileMode(outer);
+        try
+        {
+            File.SetUnixFileMode(outer,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute |
+                UnixFileMode.StickyBit);
+            Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(manifestPath));
+        }
+        finally
+        {
+            File.SetUnixFileMode(outer, original);
+        }
+    }
+
+    [Fact]
+    public void WindowsAncestorDirectoryWithCreateFilesIsRejected()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var outer = Path.Combine(fixture.Dir.Path, "outer");
+        var inner = Path.Combine(outer, "inner");
+        Directory.CreateDirectory(inner);
+        var manifestPath = Path.Combine(inner, "manifest.json");
+        File.Copy(fixture.ManifestPath, manifestPath);
+        AddUsersWriteAce(outer);
+
+        Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(manifestPath));
     }
 
     [Fact]

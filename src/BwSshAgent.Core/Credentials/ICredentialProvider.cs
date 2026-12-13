@@ -30,6 +30,12 @@ public interface ICredentialProvider
     /// </summary>
     bool RequiresLocalApproval { get; }
 
+    /// <summary>
+    /// True when signing is authorized by a CA-issued certificate. This is a capability signal for
+    /// wording and behaviour; it is deliberately independent of <see cref="RequiresLocalApproval"/>.
+    /// </summary>
+    bool UsesCaCertificates => false;
+
     PublicKeyEntry? FindPublicKey(ReadOnlySpan<byte> blob);
 
     /// <summary>Returns the signature blob, or null when the key is unavailable or the provider is locked.</summary>

@@ -144,6 +144,27 @@ public class DeviceIdentityStoreTests
     }
 
     [Fact]
+    public void BomPrefixedJsonTokenDescriptorIsParsedAndConsumed()
+    {
+        using var dir = new CaTempDirectory();
+        var path = Path.Combine(dir.Path, "enroll.token");
+        var value = "token-" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        var subject = Guid.NewGuid().ToString("D");
+        var descriptor = System.Text.Json.JsonSerializer.Serialize(new { token = value, subject_uuid = subject });
+        File.WriteAllText(path, "\uFEFF" + descriptor);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+
+        var token = CaEnrollmentTokenSource.FromFile(path).Consume();
+
+        Assert.Equal(value, token.Value);
+        Assert.Equal(subject, token.SubjectUuid);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
     public void TokenEnvironmentVariableIsSingleUse()
     {
         var name = "BWSSH_CA_TOKEN_" + Guid.NewGuid().ToString("N");

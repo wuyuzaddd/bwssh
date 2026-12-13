@@ -139,6 +139,9 @@ public class CaAuditLifecycleTests
         var events = harness.Ca.AuditBatches.SelectMany(b => b.Events).ToList();
         Assert.DoesNotContain(events, e => e.EventType == CaAuditEventTypes.CertificateIssued);
         Assert.Contains(events, e => e.EventType == CaAuditEventTypes.RequestReceived);
+        var cancelled = Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestCancelled);
+        Assert.Contains("lock", cancelled.DecisionReason, StringComparison.OrdinalIgnoreCase);
+        AuditSchema.ValidateEvent(cancelled);
     }
 
     [Fact]
@@ -203,6 +206,43 @@ public class CaAuditLifecycleTests
         Assert.Contains(harness.Ca.AuditBatches.SelectMany(b => b.Events),
             e => e.EventId == pending.EventId);
         Assert.Equal(0, harness.Provider.AuditOutbox.Stats().Pending);
+    }
+
+    [Fact]
+    public async Task ProviderDisposeIsSafeAgainstConcurrentFlushCleanupAndOutboxReads()
+    {
+        using var harness = await Harness.CreateAsync();
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(6));
+        var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        var work = Enumerable.Range(0, 24).Select(i => Task.Run(async () =>
+        {
+            try
+            {
+                switch (i % 3)
+                {
+                    case 0:
+                        await harness.Provider.FlushAuditAsync(TimeSpan.FromMilliseconds(5));
+                        break;
+                    case 1:
+                        _ = harness.Provider.CleanupAudit();
+                        break;
+                    default:
+                        _ = harness.Provider.AuditOutbox;
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                failures.Enqueue(ex);
+            }
+        })).ToList();
+        work.Add(Task.Run(harness.Provider.Dispose));
+        await Task.WhenAll(work);
+
+        Assert.Null(await harness.Provider.FlushAuditAsync(TimeSpan.FromMilliseconds(5)));
+        Assert.Equal(0, harness.Provider.CleanupAudit());
+        Assert.Null(harness.Provider.AuditOutbox);
+        Assert.Empty(failures);
     }
 
     [Fact]
