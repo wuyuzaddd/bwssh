@@ -32,31 +32,35 @@ public sealed class CaTrustBundle : IDisposable
     /// <summary>SHA-256 of each trusted root's SubjectPublicKeyInfo, for out-of-band pin rotation.</summary>
     public IReadOnlyList<string> RootSpkiSha256 => [.. _rootPins];
 
-    public static CaTrustBundle FromPemFile(string path, string? expectedSha256Hex = null) =>
-        FromPem(CaSecretFile.ReadOwnerOnly(path), expectedSha256Hex);
+    public static CaTrustBundle FromPemFile(string path, string expectedSha256Hex)
+    {
+        if (string.IsNullOrEmpty(expectedSha256Hex))
+        {
+            throw new CaConfigurationException("The pinned CA bundle digest is required (no TOFU).");
+        }
+        return FromPem(CaSecretFile.ReadOwnerOnly(path), expectedSha256Hex);
+    }
 
     /// <summary>
     /// Parses the PEM bundle and enforces the MDM-supplied digest. The bundle is mandatory; an empty
     /// bundle or a digest mismatch fails closed instead of silently trusting anything.
     /// </summary>
-    public static CaTrustBundle FromPem(ReadOnlySpan<byte> pem, string? expectedSha256Hex = null)
+    public static CaTrustBundle FromPem(ReadOnlySpan<byte> pem, string expectedSha256Hex)
     {
         if (pem.Length == 0)
         {
             throw new CaConfigurationException("The pinned TLS CA bundle is empty.");
         }
+        if (!CaHex.IsSha256Hex(expectedSha256Hex))
+        {
+            throw new CaConfigurationException(
+                "A pinned CA bundle digest (64 hex characters) is required (no TOFU).");
+        }
         var hash = SHA256.HashData(pem);
         var actual = Convert.ToHexString(hash).ToLowerInvariant();
-        if (!string.IsNullOrEmpty(expectedSha256Hex))
+        if (!CaHex.FixedTimeEqualsHex(expectedSha256Hex, hash))
         {
-            if (!CaHex.IsSha256Hex(expectedSha256Hex))
-            {
-                throw new CaConfigurationException("Pinned CA bundle digest must be 64 hex characters.");
-            }
-            if (!CaHex.FixedTimeEqualsHex(expectedSha256Hex, hash))
-            {
-                throw new CaConfigurationException("Pinned TLS CA bundle digest does not match the MDM value.");
-            }
+            throw new CaConfigurationException("Pinned TLS CA bundle digest does not match the MDM value.");
         }
 
         var roots = new List<X509Certificate2>();

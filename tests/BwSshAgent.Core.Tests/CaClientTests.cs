@@ -173,6 +173,27 @@ public class CaClientTests
     }
 
     [Fact]
+    public async Task DiagnosticsNeverContainTokens()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path) { TransientCertificateFailures = 1 };
+        var diagnostics = new List<string>();
+        using var client = new CaClient(new CaClientOptions
+        {
+            BaseUri = new Uri("https://ca.test"),
+            Trust = ca.TrustBundle(),
+            MaxRetries = 1,
+            Diagnostics = diagnostics.Add,
+        }, ca.Handler);
+        const string deviceToken = "device-token-secret-aaaaaaaaaaaaaaaa";
+        await client.RequestCertificateAsync(
+            CertificateRequest(), deviceToken, "0123456789abcdef0123456789abcdef", default);
+        Assert.NotEmpty(diagnostics);
+        Assert.All(diagnostics, message => Assert.DoesNotContain(deviceToken, message));
+        Assert.All(diagnostics, message => Assert.DoesNotContain(ca.EnrollmentToken, message));
+    }
+
+    [Fact]
     public async Task InvalidIdempotencyKeyIsRefusedBeforeAnyRequest()
     {
         using var dir = new CaTempDirectory();

@@ -263,8 +263,11 @@ internal sealed class FakeCaServer : IDisposable
             options.WithClientCertificate(identity.CreateClientCertificate()), Handler);
     }
 
-    public CaTrustBundle TrustBundle() =>
-        CaTrustBundle.FromPem(Encoding.UTF8.GetBytes(_root.ExportCertificatePem()));
+    public CaTrustBundle TrustBundle()
+    {
+        var pem = Encoding.UTF8.GetBytes(_root.ExportCertificatePem());
+        return CaTrustBundle.FromPem(pem, Convert.ToHexString(SHA256.HashData(pem)).ToLowerInvariant());
+    }
 
     public CaDeviceEnrollmentResponse BuildEnrollment(CaPendingEnrollment pending)
     {

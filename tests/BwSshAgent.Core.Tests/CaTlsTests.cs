@@ -8,6 +8,9 @@ namespace BwSshAgent.Core.Tests;
 
 public class CaTlsTests
 {
+    private static CaTrustBundle Pinned(byte[] pem) =>
+        CaTrustBundle.FromPem(pem, Convert.ToHexString(SHA256.HashData(pem)).ToLowerInvariant());
+
     private static (X509Certificate2 Root, X509Certificate2 Leaf, string RootPem) CreateChain(string name)
     {
         using var rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -45,7 +48,7 @@ public class CaTlsTests
     {
         var (_, leaf, firstPem) = CreateChain("first.example.com");
         var (_, _, secondPem) = CreateChain("second.example.com");
-        using var trust = CaTrustBundle.FromPem(Encoding.UTF8.GetBytes(firstPem + "\n" + secondPem));
+        using var trust = Pinned(Encoding.UTF8.GetBytes(firstPem + "\n" + secondPem));
         Assert.Equal(2, trust.Roots.Count);
         Assert.Equal(2, trust.RootSpkiSha256.Count);
         Assert.True(trust.ValidateServerCertificate(leaf, SslPolicyErrors.RemoteCertificateChainErrors));
@@ -58,15 +61,16 @@ public class CaTlsTests
         var pem = Encoding.UTF8.GetBytes(rootPem);
 
         Assert.Throws<CaConfigurationException>(() => CaTrustBundle.FromPem(pem, new string('0', 64)));
-        Assert.Throws<CaConfigurationException>(() => CaTrustBundle.FromPem(ReadOnlySpan<byte>.Empty));
-        Assert.Throws<CaConfigurationException>(() => CaTrustBundle.FromPem(Encoding.UTF8.GetBytes("not pem")));
+        Assert.Throws<CaConfigurationException>(() => CaTrustBundle.FromPem(pem, ""));
+        Assert.Throws<CaConfigurationException>(() => CaTrustBundle.FromPem(ReadOnlySpan<byte>.Empty, new string('0', 64)));
+        Assert.Throws<CaConfigurationException>(() => Pinned(Encoding.UTF8.GetBytes("not pem")));
 
         using var otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var otherRequest = new CertificateRequest("CN=Other CA", otherKey, HashAlgorithmName.SHA256);
         otherRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
         using var otherRoot = otherRequest.CreateSelfSigned(
             DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
-        using var otherTrust = CaTrustBundle.FromPem(Encoding.UTF8.GetBytes(otherRoot.ExportCertificatePem()));
+        using var otherTrust = Pinned(Encoding.UTF8.GetBytes(otherRoot.ExportCertificatePem()));
         Assert.False(otherTrust.ValidateServerCertificate(leaf, SslPolicyErrors.RemoteCertificateChainErrors));
     }
 
@@ -74,7 +78,7 @@ public class CaTlsTests
     public void ProductionHandlerAlwaysUsesThePinnedValidator()
     {
         var (_, _, rootPem) = CreateChain("ca.corp.example.com");
-        using var trust = CaTrustBundle.FromPem(Encoding.UTF8.GetBytes(rootPem));
+        using var trust = Pinned(Encoding.UTF8.GetBytes(rootPem));
         using var handler = CaTlsHandlerFactory.Create(new CaClientOptions
         {
             BaseUri = new Uri("https://ca.corp.example.com"),
@@ -92,7 +96,7 @@ public class CaTlsTests
     public async Task ClientRequiresHttpsBaseUrl()
     {
         var (_, _, rootPem) = CreateChain("ca.corp.example.com");
-        using var trust = CaTrustBundle.FromPem(Encoding.UTF8.GetBytes(rootPem));
+        using var trust = Pinned(Encoding.UTF8.GetBytes(rootPem));
         await Task.CompletedTask;
         Assert.Throws<CaConfigurationException>(() => new CaClient(new CaClientOptions
         {
@@ -104,5 +108,7 @@ public class CaTlsTests
             BaseUri = new Uri("https://user:pass@ca.corp.example.com"),
             Trust = trust,
         }));
+        Assert.Throws<CaConfigurationException>(() =>
+            CaTrustBundle.FromPemFile(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")), ""));
     }
 }
