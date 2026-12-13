@@ -215,6 +215,10 @@ internal sealed class FakeCaServer : IDisposable
         Handler = new HandlerImpl(this);
     }
 
+    public string RootPem => _root.ExportCertificatePem();
+
+    public byte[] TrustPem() => Encoding.UTF8.GetBytes(RootPem);
+
     public string EnrollmentToken { get; } = "enroll-" + Guid.NewGuid().ToString("N");
     public HttpMessageHandler Handler { get; }
     public bool ForceUnauthorized { get; set; }

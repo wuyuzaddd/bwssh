@@ -35,6 +35,8 @@ public sealed class BitwardenCredentialProvider : ICredentialProvider
 
     public IReadOnlyList<PublicKeyEntry> PublicKeys => _session.PublicKeys;
 
+    public bool RequiresLocalApproval => true;
+
     public PublicKeyEntry? FindPublicKey(ReadOnlySpan<byte> blob) => _session.FindPublicKey(blob);
 
     public byte[]? Sign(string keyId, ReadOnlySpan<byte> data, uint flags) => _session.Sign(keyId, data, flags);

@@ -14,6 +14,7 @@
                     <Button Content="{l:T Zh='重新登录', En='Sign in again'}" Click="OnRelogin" />
                 </InfoBar.ActionButton>
             </InfoBar>
+            <InfoBar x:Name="CaBar" IsOpen="False" IsClosable="False" />
             <InfoBar x:Name="PipeBar" Severity="Error" IsOpen="False" IsClosable="False" Title="{l:T Zh='SSH agent 管道被占用', En='SSH agent pipe is in use'}" />
             <InfoBar x:Name="SyncErrorBar" Severity="Warning" IsOpen="False" IsClosable="True" Title="{l:T Zh='同步失败', En='Sync failed'}" />
             <InfoBar x:Name="DecryptBar" Severity="Warning" IsOpen="False" IsClosable="True" Title="{l:T Zh='部分条目无法加载', En='Some items could not be loaded'}" />
@@ -36,6 +37,12 @@
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <FontIcon Glyph="&#xE895;" FontSize="14" />
                                 <TextBlock Text="{l:T Zh='同步', En='Sync'}" />
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="UnlockButton" Visibility="Collapsed" Style="{StaticResource AccentButtonStyle}" Click="OnUnlockCa">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE785;" FontSize="14" />
+                                <TextBlock Text="{l:T Zh='重新启用 CA 签名', En='Re-enable CA signing'}" />
                             </StackPanel>
                         </Button>
                         <Button Click="OnLock">
@@ -91,7 +98,7 @@
                                 </StackPanel>
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                     <Button Content="{l:T Zh='复制公钥', En='Copy public key'}" Tag="{x:Bind PublicKeyLine}" Click="OnCopy" />
-                                    <Button Tag="{x:Bind CipherId}" ToolTipService.ToolTip="{l:T Zh='更多', En='More'}">
+                                    <Button Tag="{x:Bind CipherId}" Visibility="{x:Bind MenuVisibility}" ToolTipService.ToolTip="{l:T Zh='更多', En='More'}">
                                         <FontIcon Glyph="&#xE712;" FontSize="14" />
                                         <Button.Flyout>
                                             <MenuFlyout>

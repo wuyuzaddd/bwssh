@@ -1,5 +1,6 @@
 using BwSshAgent.App.Services;
 using BwSshAgent.Core;
+using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
 using Microsoft.UI.Xaml;
@@ -25,6 +26,9 @@ public sealed partial class SettingsPage : Page, IRefreshable
         _window = (MainWindow)e.Parameter;
         _loading = true;
         var s = Host.Settings;
+        ModeBox.SelectedIndex = s.Mode == AppMode.CA ? 1 : 0;
+        CaManifestBox.Text = s.CaManifestPath;
+        CaPanel.Visibility = s.Mode == AppMode.CA ? Visibility.Visible : Visibility.Collapsed;
         PromptModeBox.SelectedIndex = (int)s.PromptMode;
         ApprovalUiBox.SelectedIndex = (int)s.ApprovalUi;
         GrantBox.Value = s.GrantMinutes;
@@ -63,9 +67,113 @@ public sealed partial class SettingsPage : Page, IRefreshable
             session.Pin.IsPersistent ? L.T("PIN 在重启后仍可使用。", "The PIN keeps working after a restart.") : L.T("每次启动后需要先用主密码或 Windows Hello 解锁一次，之后才能用 PIN。", "After each start, unlock once with your master password or Windows Hello before the PIN works.");
         ToastStatusText.Text = Host.Toasts.ToastStatus;
         var account = session.Account;
-        AccountText.Text = account == null ? L.T("未登录", "Signed out") : $"{account.Email} · {account.Environment.DisplayName}" +
-            (account.ApiClientId != null ? L.T(" · API Key 登录", " · API key sign-in") : "");
+        AccountText.Text = Host.Settings.Mode == AppMode.CA
+            ? L.T("CA 模式不使用 Bitwarden 账户。", "CA mode does not use a Bitwarden account.")
+            : account == null ? L.T("未登录", "Signed out") : $"{account.Email} · {account.Environment.DisplayName}" +
+                (account.ApiClientId != null ? L.T(" · API Key 登录", " · API key sign-in") : "");
+        LogoutButton.IsEnabled = Host.Settings.Mode != AppMode.CA;
+        CaStatusText.Text = DescribeCaStatus();
         _loading = false;
+    }
+
+    private string DescribeCaStatus()
+    {
+        if (!Host.Settings.ModeValid)
+        {
+            return Host.ModeError ?? L.T("未知的运行模式。", "Unknown run mode.");
+        }
+        if (Host.Settings.Mode != AppMode.CA)
+        {
+            return "";
+        }
+        if (Host.ModeError != null)
+        {
+            return Host.ModeError;
+        }
+        if (Host.Ca is not { } ca)
+        {
+            return L.T("CA 后端未加载；修改配置路径后需要重启 bwssh 才会生效。", "The CA backend is not loaded; changing the manifest path takes effect after restarting bwssh.");
+        }
+        if (ca.EnrollmentRequired)
+        {
+            return L.T("设备尚未注册。确认 manifest 路径后点击“注册设备”。", "This device is not enrolled yet. Check the manifest path and enroll the device.");
+        }
+        var approval = ca.ApprovalCapable ? L.T(" · 支持审批", " · approval capable") : "";
+        return L.T(
+            $"已注册 · 设备 {ca.DeviceUuid} · 当前证书 {ca.PublicKeys.Count} 张{approval}",
+            $"Enrolled · device {ca.DeviceUuid} · {ca.PublicKeys.Count} certificate(s){approval}");
+    }
+
+    private void OnModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || ModeBox.SelectedIndex < 0)
+        {
+            return;
+        }
+        var mode = ModeBox.SelectedIndex == 1 ? AppMode.CA : AppMode.Bitwarden;
+        CaPanel.Visibility = mode == AppMode.CA ? Visibility.Visible : Visibility.Collapsed;
+        if (Host.Settings.Mode == mode)
+        {
+            return;
+        }
+        Host.Settings.Mode = mode;
+        Host.SaveSettings();
+        ShowMessage(InfoBarSeverity.Informational, L.T("已保存运行模式", "Run mode saved"),
+            L.T("重启 bwssh 后生效。", "Restart bwssh to apply it."));
+        Refresh();
+    }
+
+    private void OnSaveCaPath(object sender, RoutedEventArgs e)
+    {
+        Host.Settings.CaManifestPath = CaManifestBox.Text.Trim();
+        Save();
+        ShowMessage(InfoBarSeverity.Success, L.T("已保存", "Saved"),
+            L.T("如果填写或修改了路径，请重启 bwssh 后让 CA 模式重新加载。",
+                "If you entered or changed the path, restart bwssh so CA mode reloads it."));
+        Refresh();
+    }
+
+    private async void OnEnrollCa(object sender, RoutedEventArgs e)
+    {
+        Host.Settings.CaManifestPath = CaManifestBox.Text.Trim();
+        Save();
+        if (Host.Settings.CaManifestPath.Length == 0)
+        {
+            ShowMessage(InfoBarSeverity.Error, L.T("缺少 manifest 路径", "Manifest path required"),
+                L.T("请填写 MDM manifest 的完整路径。", "Enter the full path of the MDM manifest."));
+            return;
+        }
+        if (Host.Ca is { EnrollmentRequired: false } &&
+            !await Dialogs.ConfirmAsync(XamlRoot,
+                L.T("重新注册设备？", "Re-enroll this device?"),
+                L.T("重新注册会替换当前设备身份，并消耗一个新的注册令牌。",
+                    "Re-enrolling replaces the current device identity and consumes a new one-time token."),
+                L.T("重新注册", "Re-enroll")))
+        {
+            return;
+        }
+        EnrollBusy.IsActive = true;
+        EnrollButton.IsEnabled = false;
+        try
+        {
+            var identity = await Host.EnrollCaAsync(CancellationToken.None);
+            var suffix = Host.Backend == CredentialBackend.Ca
+                ? ""
+                : L.T("。重启 bwssh 后生效。", ". Restart bwssh to apply it.");
+            ShowMessage(InfoBarSeverity.Success, L.T("注册成功", "Enrolled"),
+                L.T($"设备 UUID：{identity.DeviceUuid}", $"Device UUID: {identity.DeviceUuid}") + suffix);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("CA enrollment failed: " + ex.Message);
+            ShowMessage(InfoBarSeverity.Error, L.T("注册失败", "Enrollment failed"), ex.Message);
+        }
+        finally
+        {
+            EnrollBusy.IsActive = false;
+            EnrollButton.IsEnabled = true;
+            Refresh();
+        }
     }
 
     private void Save()

@@ -85,6 +85,17 @@ public class AppModeSettingsTests
         Assert.Contains("\"Mode\": \"CA\"", saved);
         Assert.DoesNotContain("FutureMode", saved);
     }
+
+    [Fact]
+    public void CaManifestPathRoundTrips()
+    {
+        WriteSettings("""{"Mode":"CA","CaManifestPath":"C:\\mdm\\manifest.json"}""");
+        var settings = AppSettings.Load();
+        Assert.Equal(@"C:\mdm\manifest.json", settings.CaManifestPath);
+
+        settings.Save();
+        Assert.Equal(@"C:\mdm\manifest.json", AppSettings.Load().CaManifestPath);
+    }
 }
 
 /// <summary>Bitwarden adapter must expose the VaultSession behavior AgentService relied on, unchanged.</summary>
@@ -190,6 +201,9 @@ public class AgentServiceProviderTests
         public PublicKeyEntry Entry { get; }
         public CredentialState State { get; set; } = CredentialState.Unlocked;
         public bool HasEverUnlocked { get; set; } = true;
+        public bool RequiresLocalApproval { get; set; } = true;
+        public int PrepareCalls { get; private set; }
+        public Exception? PrepareException { get; set; }
         public IReadOnlyList<PublicKeyEntry> PublicKeys => [Entry];
 
         public PublicKeyEntry? FindPublicKey(ReadOnlySpan<byte> blob) =>
@@ -198,7 +212,11 @@ public class AgentServiceProviderTests
         public byte[]? Sign(string keyId, ReadOnlySpan<byte> data, uint flags) =>
             State == CredentialState.Unlocked && keyId == Entry.CipherId ? _key.Sign(data, flags) : null;
 
-        public Task PrepareAsync(AgentClient client, CancellationToken ct) => Task.CompletedTask;
+        public Task PrepareAsync(AgentClient client, CancellationToken ct)
+        {
+            PrepareCalls++;
+            return PrepareException == null ? Task.CompletedTask : Task.FromException(PrepareException);
+        }
 
         public Task<bool> WaitForReadyAsync(TimeSpan timeout, CancellationToken ct) =>
             Task.FromResult(State == CredentialState.Unlocked);
@@ -247,5 +265,32 @@ public class AgentServiceProviderTests
         Assert.Empty(await agent.ListAsync(client, default));
         var request = new SignRequest { KeyBlob = provider.Entry.Blob, Data = RandomNumberGenerator.GetBytes(16) };
         Assert.Null(await agent.SignAsync(client, request, default));
+        Assert.Equal(0, provider.PrepareCalls); // a logged-out backend must not run pre-auth work
+    }
+
+    [Fact]
+    public async Task ListRunsProviderPreparationBeforeReadingKeys()
+    {
+        var provider = new FakeProvider();
+        var settings = new AppSettings { PromptMode = PromptMode.Never };
+        var agent = new AgentService(provider, () => settings, new AuditLog());
+        var client = new AgentClient { Pid = 100, Chain = TestEnv.FakeChain() };
+
+        await agent.ListAsync(client, default);
+
+        Assert.Equal(1, provider.PrepareCalls);
+    }
+
+    [Fact]
+    public async Task PreparationFailureDoesNotBreakListing()
+    {
+        var provider = new FakeProvider { PrepareException = new InvalidOperationException("ca down") };
+        var settings = new AppSettings { PromptMode = PromptMode.Never };
+        var agent = new AgentService(provider, () => settings, new AuditLog());
+        var client = new AgentClient { Pid = 100, Chain = TestEnv.FakeChain() };
+
+        var identities = await agent.ListAsync(client, default);
+
+        Assert.Equal(provider.Entry.Name, Assert.Single(identities).Comment);
     }
 }

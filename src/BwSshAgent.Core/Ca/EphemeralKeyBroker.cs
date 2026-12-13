@@ -65,6 +65,7 @@ public sealed class EphemeralIdentity
         KeyType = Certificate.CertificateType,
         BlobBase64 = Convert.ToBase64String(Certificate.Blob),
         Fingerprint = Certificate.Fingerprint,
+        CertificateValidBefore = Certificate.ValidBefore,
     };
 }
 

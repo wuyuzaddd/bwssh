@@ -4,11 +4,13 @@ using BwSshAgent.Core.Updates;
 using BwSshAgent.Core;
 using BwSshAgent.Core.Approval;
 using BwSshAgent.Core.Audit;
+using BwSshAgent.Core.Ca;
 using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Native;
 using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
 using BwSshAgent.Core.Ssh;
+using BwSshAgent.Core.Storage;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 
@@ -20,6 +22,10 @@ public sealed class AppHost
     private readonly InstanceControlPipe _controlPipe;
     private MainWindow? _mainWindow;
     private Timer? _minuteTimer;
+    private CredentialBackend _backend;
+    private string? _modeError;
+    private CaRuntime? _caRuntime;
+    private CaCredentialProvider? _caProvider;
     private DateTimeOffset _lastSyncAttempt = DateTimeOffset.MinValue;
     private bool _exiting;
 
@@ -29,16 +35,62 @@ public sealed class AppHost
         Desktop = SessionDesktop.Current();
         Settings = AppSettings.Load();
         Session = new VaultSession();
-        Credentials = new BitwardenCredentialProvider(Session);
         Accounts = new AccountManager(Session);
         Audit = new AuditLog();
+
+        var selection = CredentialBackendSelection.Resolve(Settings);
+        _backend = selection.Backend;
+        _modeError = selection.Error;
+        Credentials = CreateCredentials();
+
         Agent = new AgentService(Credentials, () => Settings, Audit);
         Pipe = new AgentPipeServer(Agent, Settings.PipeName);
         OnDemand = new OnDemandLaunch();
         Toasts = new ToastPresenter(this);
         Tray = new TrayIcon(this);
         _controlPipe = new InstanceControlPipe(HandleControlRequest);
+
+        if (!Settings.ModeValid)
+        {
+            Log.Error($"Unknown credential mode '{Settings.ModeRaw}'; signing is disabled.");
+        }
+        else if (_modeError != null)
+        {
+            Log.Error("CA mode is misconfigured; signing is disabled: " + _modeError);
+        }
     }
+
+    /// <summary>Builds the configured backend, or the fail-closed backend with a UI-visible reason.</summary>
+    private ICredentialProvider CreateCredentials()
+    {
+        if (_backend == CredentialBackend.Bitwarden)
+        {
+            return new BitwardenCredentialProvider(Session);
+        }
+        if (_backend != CredentialBackend.Ca)
+        {
+            return DisabledCredentialProvider.Instance;
+        }
+        try
+        {
+            _caRuntime = CaRuntime.Load(Settings.CaManifestPath, Path.Combine(AppPaths.Root, "ca"));
+            _caProvider = _caRuntime.CreateProvider(Log.Warn, clientVersion: AppVersion);
+            return _caProvider;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Loading the CA configuration failed", ex);
+            _modeError = L.T("CA 配置无效：", "Invalid CA configuration: ") + ex.Message;
+            _backend = CredentialBackend.Disabled;
+            _caRuntime?.Dispose();
+            _caRuntime = null;
+            _caProvider = null;
+            return DisabledCredentialProvider.Instance;
+        }
+    }
+
+    private static string AppVersion =>
+        typeof(AppHost).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
 
     public static AppHost? Current { get; private set; }
 
@@ -47,8 +99,21 @@ public sealed class AppHost
     public AppSettings Settings { get; }
     public VaultSession Session { get; }
 
-    /// <summary>Credential backend AgentService signs with; T2 replaces this with a CA provider when Mode=CA.</summary>
+    /// <summary>Credential backend AgentService signs with; fail-closed when the mode is invalid.</summary>
     public ICredentialProvider Credentials { get; }
+
+    /// <summary>Backend selected at startup. A mode change takes effect after a restart.</summary>
+    public CredentialBackend Backend => _backend;
+
+    public bool IsCaMode => _backend == CredentialBackend.Ca;
+
+    /// <summary>Non-null when the configured mode is unknown or its CA configuration is invalid.</summary>
+    public string? ModeError => _modeError;
+
+    public CaRuntime? CaRuntime => _caRuntime;
+
+    public CaCredentialProvider? Ca => _caProvider;
+
     public AccountManager Accounts { get; }
     public AuditLog Audit { get; }
     public AgentService Agent { get; }
@@ -87,13 +152,26 @@ public sealed class AppHost
         Session.Unlocked += OnUnlocked;
         Session.Pin.Changed += RaiseStateChanged;
         Session.Hello.Changed += RaiseStateChanged;
+        Credentials.Unlocked += RaiseStateChanged;
+        Credentials.LockedOrLoggedOut += RaiseStateChanged;
+        if (_caProvider != null)
+        {
+            _caProvider.StatusChanged += RaiseStateChanged;
+        }
         Accounts.SyncStateChanged += RaiseStateChanged;
         Agent.GrantsChanged += RaiseStateChanged;
         Pipe.StateChanged += RaiseStateChanged;
         Tray.SessionLocked += () => LockIf(Settings.LockOnSystemLock, L.T("系统锁屏", "system lock"));
         Tray.Suspending += () => LockIf(Settings.LockOnSleep, L.T("系统睡眠", "system sleep"));
 
-        Pipe.Start();
+        if (_backend == CredentialBackend.Disabled)
+        {
+            Log.Warn("Signing backend is disabled; the SSH agent pipe will not start.");
+        }
+        else
+        {
+            Pipe.Start();
+        }
         try
         {
             AutoStart.RefreshPath();
@@ -113,7 +191,7 @@ public sealed class AppHost
 
         _ = CheckForUpdatesAsync();
         _minuteTimer = new Timer(_ => Dispatcher.TryEnqueue(OnTimer), null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30));
-        if (Session.State != VaultState.LoggedOut)
+        if (_backend == CredentialBackend.Bitwarden && Session.State != VaultState.LoggedOut)
         {
             _ = SyncNowAsync();
         }
@@ -167,8 +245,7 @@ public sealed class AppHost
     {
         try
         {
-            var version = typeof(AppHost).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
-            var update = await ReleaseChecker.CheckAsync(version);
+            var update = await ReleaseChecker.CheckAsync(AppVersion);
             if (update == null) { return; }
             Dispatcher.TryEnqueue(() =>
             {
@@ -275,19 +352,80 @@ public sealed class AppHost
         return await Accounts.SyncAsync();
     }
 
-    public void Lock(string reason) => Session.Lock(reason);
+    public void Lock(string reason)
+    {
+        if (_backend == CredentialBackend.Ca)
+        {
+            // Locking a CA session destroys every in-memory key and certificate; signing fails closed.
+            _caProvider?.Lock();
+            RaiseStateChanged();
+            return;
+        }
+        Session.Lock(reason);
+    }
+
+    /// <summary>Re-enables CA signing after a manual, idle or system lock. No-op outside CA mode.</summary>
+    public bool UnlockCa()
+    {
+        if (_backend != CredentialBackend.Ca || _caProvider == null)
+        {
+            return false;
+        }
+        _caProvider.Unlock();
+        RaiseStateChanged();
+        return _caProvider.State == CredentialState.Unlocked;
+    }
+
+    /// <summary>
+    /// Runs device enrollment for the configured MDM manifest and reloads the in-memory identity.
+    /// The call is network-bound, so it is moved off the UI thread.
+    /// </summary>
+    public async Task<CaDeviceIdentity> EnrollCaAsync(CancellationToken ct)
+    {
+        var path = Settings.CaManifestPath.Trim();
+        if (path.Length == 0)
+        {
+            throw new CaConfigurationException(
+                L.T("请先填写 MDM manifest 路径。", "Set the MDM manifest path first."));
+        }
+
+        var runtime = _caRuntime ?? CaRuntime.Load(path, Path.Combine(AppPaths.Root, "ca"));
+        var ownsRuntime = _caRuntime == null;
+        try
+        {
+            var identity = await Task.Run(() => runtime.EnrollAsync(ct), ct).ConfigureAwait(true);
+            if (_caProvider != null && !_caProvider.ReloadIdentity())
+            {
+                throw new CaConfigurationException(
+                    L.T("注册已返回，但本机无法读取新的设备身份。", "Enrollment returned, but the new device identity could not be read."));
+            }
+            RaiseStateChanged();
+            return identity;
+        }
+        finally
+        {
+            if (ownsRuntime)
+            {
+                runtime.Dispose();
+            }
+        }
+    }
 
     private void LockIf(bool enabled, string reason)
     {
         if (enabled)
         {
-            Session.Lock(reason);
+            Lock(reason);
         }
     }
 
     private void OnUnlocked()
     {
         RaiseStateChanged();
+        if (_backend != CredentialBackend.Bitwarden)
+        {
+            return;
+        }
         if (DateTimeOffset.Now - _lastSyncAttempt > TimeSpan.FromMinutes(1))
         {
             Dispatcher.TryEnqueue(() => _ = SyncNowAsync());
@@ -296,13 +434,16 @@ public sealed class AppHost
 
     private void OnTimer()
     {
-        if (Settings.LockAfterIdleMinutes > 0 && Session.State == VaultState.Unlocked &&
+        if (Settings.LockAfterIdleMinutes > 0 && Credentials.State == CredentialState.Unlocked &&
             IdleTime() >= TimeSpan.FromMinutes(Settings.LockAfterIdleMinutes))
         {
-            Session.Lock(L.T($"空闲 {Settings.LockAfterIdleMinutes} 分钟", $"idle for {Settings.LockAfterIdleMinutes} min"));
+            Lock(L.T($"空闲 {Settings.LockAfterIdleMinutes} 分钟", $"idle for {Settings.LockAfterIdleMinutes} min"));
         }
 
-        if (Settings.SyncIntervalMinutes > 0 && Session.State != VaultState.LoggedOut && !Accounts.Syncing &&
+        _caProvider?.ExpireDue();
+
+        if (_backend == CredentialBackend.Bitwarden && Settings.SyncIntervalMinutes > 0 &&
+            Session.State != VaultState.LoggedOut && !Accounts.Syncing &&
             DateTimeOffset.Now - _lastSyncAttempt >= TimeSpan.FromMinutes(Settings.SyncIntervalMinutes))
         {
             _ = SyncNowAsync();
@@ -339,6 +480,7 @@ public sealed class AppHost
         _minuteTimer?.Dispose();
         _mainWindow?.Close();
         Session.Lock(L.T("退出", "Exit"));
+        _caProvider?.Lock();
         try
         {
             await _controlPipe.StopAsync().WaitAsync(TimeSpan.FromSeconds(1));
@@ -353,6 +495,8 @@ public sealed class AppHost
         catch (Exception)
         {
         }
+        _caProvider?.Dispose();
+        _caRuntime?.Dispose();
         Toasts.Unregister();
         Tray.Dispose();
         Application.Current.Exit();

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="BwSshAgent.App.Views.ConfigurationErrorPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:l="using:BwSshAgent.App">
+    <Grid Padding="32">
+        <StackPanel MaxWidth="640" Spacing="14" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <FontIcon Glyph="&#xE7BA;" FontSize="40" HorizontalAlignment="Center" />
+            <TextBlock Text="{l:T Zh='bwssh 配置有误', En='bwssh is misconfigured'}"
+                       Style="{StaticResource TitleTextBlockStyle}" HorizontalAlignment="Center" />
+            <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="True" IsClosable="False" />
+            <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       Text="{l:T Zh='为了避免意外回退到 Bitwarden 或用错误的目标签发证书，bwssh 已停止为 SSH 提供身份。修正配置后重启 bwssh。', En='To avoid an accidental Bitwarden fallback or issuing certificates for the wrong target, bwssh stopped serving SSH identities. Fix the configuration and restart bwssh.'}" />
+            <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                <Button Content="{l:T Zh='退出 bwssh', En='Exit bwssh'}" Click="OnExit" />
+            </StackPanel>
+            <TextBlock x:Name="VersionText" HorizontalAlignment="Center"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+        </StackPanel>
+    </Grid>
+</Page>

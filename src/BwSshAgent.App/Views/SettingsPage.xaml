@@ -9,6 +9,29 @@
             <TextBlock Text="{l:T Zh='设置', En='Settings'}" Style="{StaticResource TitleTextBlockStyle}" />
             <InfoBar x:Name="MessageBar" IsOpen="False" IsClosable="True" />
 
+            <TextBlock Text="{l:T Zh='运行模式', En='Run mode'}" Style="{StaticResource BodyStrongTextBlockStyle}" />
+            <Border Style="{StaticResource CardStyle}">
+                <StackPanel Spacing="12">
+                    <RadioButtons x:Name="ModeBox" Header="{l:T Zh='SSH 身份来源', En='SSH identity source'}" SelectionChanged="OnModeChanged">
+                        <RadioButton Content="{l:T Zh='Bitwarden 密码库（长期密钥）', En='Bitwarden vault (long-lived keys)'}" />
+                        <RadioButton Content="{l:T Zh='CA 短时证书（MDM 管理）', En='CA short-lived certificates (MDM)'}" />
+                    </RadioButtons>
+                    <StackPanel x:Name="CaPanel" Spacing="10" Visibility="Collapsed">
+                        <TextBox x:Name="CaManifestBox" Header="{l:T Zh='MDM manifest 路径', En='MDM manifest path'}" />
+                        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                            <Button Content="{l:T Zh='保存路径', En='Save path'}" Click="OnSaveCaPath" />
+                            <Button x:Name="EnrollButton" Content="{l:T Zh='注册 / 重新注册设备', En='Enroll / re-enroll device'}" Click="OnEnrollCa" />
+                            <ProgressRing x:Name="EnrollBusy" IsActive="False" Width="20" Height="20" />
+                        </StackPanel>
+                        <TextBlock x:Name="CaStatusText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
+                                   Text="{l:T Zh='CA 证书只保存在内存中，锁屏、空闲锁定或“立即锁定”会立即销毁；下一次 SSH 连接会自动重新申请。注册令牌由 MDM 以一次性文件或环境变量提供。', En='CA certificates live in memory only; screen lock, idle lock or Lock now destroy them immediately and the next SSH connection requests a new one. MDM provides the one-time enrollment token as a file or environment variable.'}" />
+                    </StackPanel>
+                    <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
+                               Text="{l:T Zh='切换模式后需要重启 bwssh 才会生效。', En='A mode change takes effect after restarting bwssh.'}" />
+                </StackPanel>
+            </Border>
+
             <TextBlock Text="{l:T Zh='签名批准', En='Signing approval'}" Style="{StaticResource BodyStrongTextBlockStyle}" />
             <Border Style="{StaticResource CardStyle}">
                 <StackPanel Spacing="14">
@@ -78,7 +101,7 @@
                 <StackPanel Spacing="10">
                     <TextBlock x:Name="AccountText" TextWrapping="Wrap" />
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                        <Button Content="{l:T Zh='退出登录', En='Sign out'}" Click="OnLogout" />
+                        <Button x:Name="LogoutButton" Content="{l:T Zh='退出登录', En='Sign out'}" Click="OnLogout" />
                         <Button Content="{l:T Zh='退出程序', En='Exit bwssh'}" Click="OnExit" />
                     </StackPanel>
                     <TextBlock x:Name="VersionText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
