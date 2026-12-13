@@ -333,9 +333,10 @@ public class CaCredentialProviderTests
         await WaitUntilAsync(() => harness.Provider.PublicKeys.Count == 1);
         await WaitUntilAsync(() => harness.Provider.InflightCount == 0);
 
-        // Expiry makes the next Prepare issue again without relying on Lock()/Clear() to drop the
-        // cached in-flight task; the continuation must have removed its own entry.
-        harness.Time.Advance(TimeSpan.FromMinutes(10));
+        // Dropping the issued identity simulates expiry/cleanup. The next Prepare must issue again
+        // without relying on Lock()/Clear() to drop the cached in-flight task; the continuation must
+        // have removed its own entry.
+        harness.Provider.Broker.Destroy(Assert.Single(harness.Provider.PublicKeys).CipherId);
         Assert.Empty(harness.Provider.PublicKeys);
         await harness.Provider.PrepareAsync(harness.AgentClient, default);
 
