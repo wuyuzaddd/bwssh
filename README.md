@@ -171,6 +171,17 @@ Agent 执行 `git push`、`ssh` 等命令时，同样会触发审批通知。通
 - 关闭主窗口后，bwssh 仍在托盘或菜单栏运行。想完全退出，请在托盘或菜单栏菜单里选择“退出”；下次 SSH 连接时会再次自动启动。
 - `git push` / `git pull` 需要使用 SSH 远程地址；HTTPS 地址不会用到 SSH agent。
 
+## CA 模式（企业）
+
+bwssh 也可以作为企业 CA 的 SSH 证书客户端：MDM 下发 manifest、固定 TLS 根证书指纹和一次性注册 token，bwssh 注册设备后按目标申请 5 分钟左右的短时证书，由 CA 侧完成审批与审计。
+
+- 临时 Ed25519 私钥只在内存中；mTLS 设备私钥与 device token 仅以 DPAPI 密文落盘。
+- 证书的 Principal、Key ID、Comment 都不含设备 UUID。
+- 签发/拒绝/超时等事件写入本地审计发件箱，签名后批量上传 CA。
+- 默认的 Bitwarden 模式完全不变；CA 模式仅在 Windows 版提供。
+
+配置 manifest、`targets.json`、证书生命周期、审计上传和故障排查，见 [CA 模式配置与运维](docs/ca-mode.md)。完整的文档索引见 [docs](docs/README.md)。
+
 ## 注意事项
 
 - **Windows 管道冲突**：`\\.\pipe\openssh-ssh-agent` 同时只能被一个程序占用。

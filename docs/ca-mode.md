@@ -1,0 +1,272 @@
+# CA 模式配置与运维（Windows）
+
+[English](ca-mode.en.md)
+
+CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
+
+1. 用 MDM 预置的一次性 token 注册设备，取得 mTLS 设备证书和短时 device token；
+2. 首次连接（或证书即将过期）时，为本次目标生成一把**只在内存中的 Ed25519 临时密钥**；
+3. 向企业 CA 申请 60–3600 秒的短时用户证书；
+4. 由 SSH agent 把证书交给 `ssh`，并用临时私钥完成认证签名；
+5. 把签发/拒绝/超时等事件写入本地审计发件箱，签名后批量上传 CA。
+
+契约版本：CA API / 审计事件 **v1.3.0**（`ssh-ca-center`）。当前 CA 模式由 Windows 桌面应用提供；macOS 版仍走 Bitwarden。
+
+> 范围说明：S9 的自动化端到端测试到 **agent 完成签名** 为止（CI 不启动真实 `sshd`），真实 SSH 登录请按文末的[手动验收](#手动-ssh-验收)执行。
+
+## 1. 配置总览
+
+| 位置 | 内容 |
+| --- | --- |
+| `%LOCALAPPDATA%\BwSshAgent\settings.json` | `Mode` = `CA`，`CaManifestPath` = manifest 路径 |
+| manifest（MDM 下发） | CA 地址、固定信任的 TLS CA bundle 及其 SHA-256、targets.json、注册 token 来源、Subject 配置 |
+| `targets.json`（MDM 下发） | SSH 目标 → `Target_UUID` / IP / Principal / 跳板机映射 |
+| `%LOCALAPPDATA%\BwSshAgent\ca\ca-identity.dat` | DPAPI（CurrentUser）保护的身份 blob：mTLS PFX、device token、设备 UUID |
+| `%LOCALAPPDATA%\BwSshAgent\ca\audit-outbox\` | 审计发件箱（Windows 上 DPAPI 保护的 JSONL/JSON） |
+
+`settings.json` 示例：
+
+```json
+{
+  "Mode": "CA",
+  "CaManifestPath": "C:\\ProgramData\\bwssh\\manifest.json"
+}
+```
+
+也可以在应用内“设置 → 凭据来源”选择 CA，填写 manifest 路径后点“注册 / 重新注册设备”。模式拼写错误时 bwssh **不会**回退到 Bitwarden，而是禁用签名并显示配置错误页。
+
+### 启动与失败关闭
+
+- CA 模式从不要求 Bitwarden 登录。
+- manifest 缺失、路径非法、bundle 指纹不匹配、targets 无法解析时，启动直接进入配置错误页，不签发任何证书。
+- 没有设备身份、token 过期，或 CA 返回 401/403 时，界面提示“需要注册”；此时所有签名请求失败关闭（`ssh-add -L` 为空）。
+
+## 2. manifest 格式
+
+路径字段相对于 manifest 所在目录解析。示例：
+
+```json
+{
+  "ca_base_url": "https://ca.corp.example.com",
+  "tls_ca_bundle": "ca-bundle.pem",
+  "tls_ca_bundle_sha256": "9f2c...64-hex...",
+  "targets": "targets.json",
+  "enrollment_token_file": "enroll.token",
+  "hostname": "win-alice-01.corp.example.com",
+  "device_uuid": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+  "profile": {
+    "subject_uuid": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+    "subject_account": "alice@corp.example.com",
+    "subject_type": "HUMAN",
+    "initiator_ip": "10.10.20.15",
+    "initiator_account": "CORP\\alice",
+    "approver_device_uuid": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+    "ttl_seconds": 300
+  }
+}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `ca_base_url` | 是 | 必须是 `https://`，不能内嵌用户名/密码 |
+| `tls_ca_bundle` | 是 | PEM，可含多张根证书；相对 manifest 目录 |
+| `tls_ca_bundle_sha256` | 是 | 对 bundle **原始字节**计算的 SHA-256，64 位十六进制；不接受 TOFU |
+| `targets` | 是 | targets.json 路径 |
+| `enrollment_token_file` | 二选一 | 一次性 token 文件；读取后立即删除 |
+| `enrollment_token_env` | 二选一 | 从环境变量读取一次性 token；两者不能同时配置 |
+| `device_uuid` | 否 | MDM 预分配设备 UUID；不填则本机首次注册时生成并持久化 |
+| `hostname` | 否 | 注册用主机名；默认 `Environment.MachineName` |
+| `profile` | 是 | 审计 Subject 配置，见下表 |
+
+`profile` 字段：
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `subject_uuid` | 是 | 审计中的真实用户/服务 UUID，**不能等于设备 UUID** |
+| `subject_account` | 是 | 例如 `alice@corp.example.com` |
+| `subject_type` | 是 | `HUMAN` 或 `SERVICE` |
+| `subject_owner_uuid` | SERVICE 必填 | HUMAN 必须不填 |
+| `initiator_ip` | 是 | 本机在工作区网络中的 IP（用于审计 `Initiator_IP`） |
+| `initiator_account` | 否 | 本机账号名 |
+| `approver_device_uuid` | 否 | 审批设备 UUID（仅审计） |
+| `ttl_seconds` | 否 | 申请 TTL，默认 300；实现会裁剪到 60–3600 |
+| `principals` | 否 | 无 SSH 用户名且目标未配 Principal 时的默认 Principal |
+
+### TLS 信任与固定指纹
+
+- 客户端只信任 `tls_ca_bundle` 中的根证书，使用自定义根做链校验，不回退到 Windows 机器证书库。
+- bundle 的 SHA-256 必须与 MDM 下发值逐字节一致（换行、BOM、编码不同都会失败）。
+- 签发前请用十六进制小写保存指纹：
+
+  PowerShell：
+
+  ```powershell
+  (Get-FileHash -Algorithm SHA256 .\ca-bundle.pem).Hash.ToLowerInvariant()
+  ```
+
+  Linux/macOS：
+
+  ```sh
+  sha256sum ca-bundle.pem
+  ```
+
+### 文件权限
+
+- Windows：读取前会把 manifest 引用的 token 文件和 bundle 的 ACL 收紧到当前账号；token 仅当前用户可读。
+- Linux/macOS（测试与排查时）：token/bundle 必须是 `0600`，否则直接失败关闭。
+
+### 注册 token
+
+- 由 MDM/CMDB 预置，**一次性**。读取后无论注册成功与否都会删除 token 文件并清空内存中的值。
+- CA 返回 401/403 表示 token 已用、过期或绑定错误；需要 MDM 重新下发 token 后再注册，客户端不会自动重试或刷新。
+- device token 有独立有效期；过期后 `EnrollmentRequired` 为真，必须重新注册。
+
+## 3. targets.json 格式
+
+CA 模式不会猜测目标 UUID 或 IP；没有匹配项时 SSH 直接失败并提示目标未映射。
+
+```json
+{
+  "version": 1,
+  "targets": [
+    {
+      "target_uuid": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+      "hostname": "prod-db-01.corp.example.com",
+      "ip": "10.0.30.8",
+      "match": ["prod-db-01", "prod-db-01.corp.example.com", "10.0.30.8"],
+      "principals": ["deploy"],
+      "principal_map": { "alice": "deploy" },
+      "transport_hop": {
+        "uuid": "1a2b3c4d-6e5f-4a3b-9c8d-7e6f5a4b3c2d",
+        "hostname": "bastion-a.corp.example.com",
+        "ip": "10.0.40.5",
+        "match": ["bastion-a", "jump.corp.example.com"]
+      }
+    }
+  ]
+}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `version` | 是 | 目前只支持 `1` |
+| `target_uuid` | 是 | 规范 UUID，必须与 CMDB/CA 一致；禁止自动生成 |
+| `hostname` | 是 | 审计与证书用目标主机名（RFC 1123） |
+| `ip` | 是 | 审计用目标 IP |
+| `match` | 否 | `ssh` 命令行可用的主机名/IP/别名；支持 `host:port`；默认 `[hostname, ip]` |
+| `principals` | 否 | 未取得 SSH 用户名时的默认 Principal 列表 |
+| `principal_map` | 否 | SSH 用户名 → 证书 Principal，例如 `alice → deploy` |
+| `transport_hop` | 否 | `ssh -J` 跳板机映射；有 `-J` 时必须配置 |
+| `transport_hop.uuid/hostname/ip` | 是（配置跳板时） | 审计 `TransportHop_*` |
+| `transport_hop.match` | 否 | `-J` 参数可用的主机名/IP，默认 `[hostname, ip]` |
+
+匹配规则：
+
+- `match` 大小写不敏感；同一主机名重复映射到不同 `target_uuid` 会直接报配置错误。
+- `port` 可写成 `prod-db-01:2222`；默认端口 22。
+- `ssh -J` 的跳板主机必须命中 `transport_hop.match`，否则拒绝签发（不会伪造审计字段）。
+- Principal 必须是目标账号名，不能是 UUID；证书的 Principal、Key ID、Comment 都不会包含设备 UUID。
+
+## 4. 证书生命周期
+
+1. `ssh` 请求身份列表（`ListAsync`）时，bwssh 从进程链解析目标（支持 `user@host[:port]`、`ssh://`、`-J`）。
+2. 目标解析到 `targets.json` 后，生成新的 Ed25519 临时密钥（内存），`POST /v1/certificates` 并轮询 `GET /v1/certificates/{request_id}`（支持 ETag / 304 / 长轮询）。
+3. 只有 `ISSUED` 才安装证书；`DENIED` / `EXPIRED` / `CANCELLED` / `FAILED` 都会结束本次申请并在界面显示状态，不安装任何证书。
+4. 同一目标、同一连接模式、同一 Principal 集合且证书剩余有效期 > 60 秒时复用，不重复申请。
+5. 证书到期前 30 秒不再用于签名；下次连接自动重新申请。
+6. 手动/空闲/锁屏锁定会立即销毁所有临时私钥和证书，`ssh-add -L` 变空，签名返回失败。
+7. 设备 token 过期或 CA 返回 401/403：销毁全部临时密钥并进入“需要注册”状态，等待 MDM 重新注册。
+
+申请的 TTL 会被裁剪到契约窗口（60–3600 秒）；CA 可以返回更严格的有效期。bwssh 会校验返回证书的 key id、指纹、有效期和 Principal 与响应一致，不一致则丢弃。
+
+## 5. 审计发件箱与上传
+
+- 位置：`%LOCALAPPDATA%\BwSshAgent\ca\audit-outbox\`（`pending.jsonl`、`rejected.jsonl`、`inflight.json`）。Windows 上记录使用 DPAPI 保护；不会写入 token、私钥或证书 blob。
+- 记录事件：`REQUEST_RECEIVED`、`CERTIFICATE_ISSUED`、`ISSUANCE_FAILED`、`REQUEST_EXPIRED`、`REQUEST_CANCELLED`（字段遵循 `audit-event.schema.json`，SchemaVersion `1.0`）。
+- 上限：5000 条事件 / 4 MiB / 保留 7 天；超限时按时间丢弃最旧事件，损坏记录进入 `rejected.jsonl`（上限 1000 条）。
+- 每个批次：
+  - `batch_id` 同时作为 `Idempotency-Key`；
+  - 使用注册设备的 ECDSA P-256 私钥，对 RFC 8785 规范化后的 `{batch_id, device_uuid, sent_at, events}` 签名；
+  - `signature.key_id` = 设备 UUID，算法 `ECDSA_P256`，`batch_hash` = 规范化字节的 SHA-256；
+  - 重试沿用同一 `batch_id`，失败后重启不会产生两个不同内容但同 ID 的批次。
+- 上传时机：首次连接签发前、每次记录事件后、锁定、退出、每分钟清理。传输失败按指数退避（最多 3 次）；413 会拆分批次后重传。
+- CA 侧按 `batch_id` / `event_id` 幂等入库；成功后本地删除对应事件。
+
+## 6. 故障排查
+
+| 现象 | 可能原因 | 处理 |
+| --- | --- | --- |
+| 界面提示“需要注册”，`ssh-add -L` 为空 | 没有身份、device token 过期、CA 401/403、token 已用 | 让 MDM 重新下发一次性 token；在“设置”中重新注册；不要复用旧 token |
+| 启动进入“配置错误”页 | `Mode` 拼写错误、manifest 路径为空、manifest/targets 不存在或 JSON 非法 | 修正 `settings.json` 的 `Mode`/`CaManifestPath`；查看应用日志中的具体错误 |
+| 报 `Pinned TLS CA bundle digest does not match` | bundle 内容或指纹被改动（CRLF/BOM/证书轮换） | 重新下发 bundle，并用原始字节重新计算 SHA-256 后同步 manifest |
+| 报 bundle 不是 owner-only / 无法读取 | 文件权限过宽或路径不可读 | Windows 收紧 ACL；Unix `chmod 600`；确认 manifest 路径 |
+| 报 `SSH destination ... is not mapped` | 目标不在 targets.json，或使用了未配置的 `-J` | 在 MDM 中补 `match` / `transport_hop`；确认 `host:port` 写法 |
+| 报 `does not match the MDM transport hop` | `-J` 与 `transport_hop.match` 不一致 | 修正 targets.json 或使用配置中的跳板机别名 |
+| 报 `No SSH user and no MDM principal` | 命令没有用户名且目标没有 `principals` | 使用 `user@host` 或补 targets.json `principals` / `principal_map` |
+| 审计积压（`pending.jsonl` 持续增长） | CA 不可达、401/403、持续 5xx | 先恢复网络/重新注册；413 会自动拆分；不要删除 `ca-identity.dat`，否则丢失签名身份 |
+| 证书被拒绝/过期 | CA 审批未通过、策略拒绝、超过申请截止 | 查看应用状态与 CA 审计；`DENIED` / `EXPIRED` 不会安装证书，重试会重新申请 |
+| 锁屏后签名失败 | 主动锁定销毁临时密钥 | 解锁后重新连接；CA 模式不会缓存私钥 |
+
+诊断建议：
+
+- 应用日志：`%LOCALAPPDATA%\BwSshAgent\app.log`（不会包含 token/私钥）。
+- 复现一次连接后查看 CA 侧的 enroll / certificate / audit 记录。
+- 客户端可用 `ssh-add -L` 确认当前证书；`ssh-keygen -L -f <cert.pub>` 查看 Principal、有效期、Key ID。
+- 若要重新开始注册：停止 bwssh，删除 `%LOCALAPPDATA%\BwSshAgent\ca`（含旧 token 与审计发件箱），再让 MDM 下发新 token。审计未上传的事件会丢失，除非先完成上传。
+
+## 7. 安全说明
+
+- **没有 TOFU**：TLS 只信任 MDM 固定的 bundle，且 bundle 由 SHA-256 固定；主机名不匹配立即失败。
+- **临时私钥不落盘**：Ed25519 私钥只在进程内存中；锁定、过期、退出时清零/销毁；不会写入日志、审计、证书或缓存。
+- **设备私钥受 DPAPI 保护**：mTLS PFX、device token、设备 UUID 一起存放在 `ca-identity.dat`，只有当前 Windows 用户可解密；文件本身是密文，不包含 PEM/JSON 明文。
+- **证书最小化**：短时（默认 5 分钟）、仅目标 Principal；不含设备 UUID；不能用于其他目标（CA 侧策略 + TTL）。
+- **审计防篡改**：批次由设备注册密钥签名；`key_id` 绑定设备 UUID；本地仅缓存、不提供用户查询接口。
+- **失败关闭**：pin 不匹配、targets 不认识、token 过期、401/403、证书校验不一致时都不签名。
+- **网络**：只允许 HTTPS，禁止重定向、Cookie、压缩和凭据内嵌；401/403 不重试。
+
+## 8. 自动化测试范围与手动 SSH 验收
+
+### 自动化（CI）
+
+`tests/BwSshAgent.Core.Tests/CaMockEndToEndTests.cs` 在 Windows x64/arm64 CI 中运行：
+
+- 启动 loopback `SslStream` HTTPS mock CA，使用自签名根 + 客户端固定 bundle 指纹；
+- 注册（无客户端证书）→ 证书申请/轮询（mTLS + Bearer）→ 安装证书 → `AgentService` 签名 → 审计批次上传；
+- mock CA 用**注册时的公钥**独立验证审计签名与 RFC 8785 规范字节，并校验 JSON Schema；
+- 用真实 `ssh-keygen -s` 签发证书、`ssh-keygen -L` 检查类型/Principal/有效期/Key ID；
+- 断言证书与 agent identity 的 Principal/Key ID/Comment 不含设备 UUID；
+- 扫描客户端数据目录与日志：无临时私钥、无证书 blob、无 device token 明文，身份文件为 DPAPI/不透明密文；
+- 错误指纹的 bundle 在建立 TLS 前失败，且不会发出注册请求。
+
+CI 不启动真实 `sshd`，因此“服务器接受证书并完成登录”属于手动验收。
+
+### 手动 SSH 验收
+
+在一台测试服务器上（可由 CA 管理员操作）：
+
+1. 把 CA 的用户证书公钥放进服务器文件，例如 `/etc/ssh/ca_user_keys.pub`。
+
+   ```text
+   # sshd_config
+   PubkeyAuthentication yes
+   TrustedUserCAKeys /etc/ssh/ca_user_keys.pub
+   ```
+
+2. 重载 `sshd`（`sudo systemctl reload sshd`）。
+3. 在已注册的 Windows 客户端连接：`ssh alice@prod-db-01`。
+4. 用 `ssh -vv alice@prod-db-01` 确认日志中出现
+   `Server accepts key: ... ssh-ed25519-cert-v01@openssh.com`，且登录成功。
+5. 用 `ssh-add -L` 取得证书，执行 `ssh-keygen -L -f cert.pub`，核对：
+   - `Type:` 为 `ssh-ed25519-cert-v01@openssh.com`；
+   - `Principals:` 只有目标账号（例如 `deploy`）；
+   - `Valid:` 在 TTL 窗口内；
+   - `Key ID:` / `Comment:` 不含设备 UUID。
+6. 等待证书过期（或把 manifest 的 TTL 调到 60 秒），再次连接：应自动申请新证书并成功。
+7. 在 bwssh 中锁定（托盘/菜单栏“锁定”或空闲自动锁定），确认 `ssh-add -L` 为空、`ssh` 无法用旧证书登录；解锁后重新连接可恢复。
+8. 在 CA 审计中确认出现对应的 `REQUEST_RECEIVED` / `CERTIFICATE_ISSUED`，且签名可通过 CA 校验。
+
+CA 侧吊销、审批与策略由 CA 服务负责；bwssh 不缓存长期证书，也不实现本地吊销列表。
+
+## 9. 非 CA 模式
+
+默认仍是 Bitwarden 模式，行为、密钥管理、审批、审计与之前完全一致。CA 模式的代码只在 `Mode=CA` 时构造；切换模式不需要迁移现有密码库数据。非 CA 回归由完整测试套件覆盖（`CredentialBackendTests` 及既有 Vault/Agent 测试）。
