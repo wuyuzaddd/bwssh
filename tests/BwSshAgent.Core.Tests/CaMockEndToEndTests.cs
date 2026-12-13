@@ -87,10 +87,23 @@ public class CaMockEndToEndTests
             };
 
             CaDeviceIdentity identity;
-            using (var enrollmentClient = new CaClient(options))
+            using (var enrollmentClient = new CaClient(new CaClientOptions
+                   {
+                       BaseUri = new Uri(server.EnrollmentBaseUrl),
+                       Trust = trust,
+                       MaxRetries = 0,
+                   }))
             {
-                identity = await new CaEnrollmentService(enrollmentClient, store).EnrollAsync(
-                    CaTestData.Spec(), new CaEnrollmentToken(server.EnrollmentToken, null, null), default);
+                try
+                {
+                    identity = await new CaEnrollmentService(enrollmentClient, store).EnrollAsync(
+                        CaTestData.Spec(), new CaEnrollmentToken(server.EnrollmentToken, null, null), default);
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException(
+                        "Enrollment failed; mock CA errors: " + string.Join(" | ", server.ServerErrors), ex);
+                }
             }
 
             var diagnostics = new List<string>();
@@ -148,7 +161,8 @@ public class CaMockEndToEndTests
         // 1. Enroll -> mTLS certificate + device token, over the pinned loopback TLS endpoint.
         Assert.NotEmpty(harness.Identity.DeviceToken);
         Assert.Equal(harness.Identity.DeviceUuid, harness.Server.DeviceUuid);
-        var enrollRequest = Assert.Single(harness.Server.Requests.Where(r => r.PathAndQuery == "/v1/devices/enroll"));
+        var enrollRequest = Assert.Single(
+            harness.Server.Requests, r => r.PathAndQuery == "/v1/devices/enroll");
         Assert.False(enrollRequest.ClientCertificatePresented);
 
         // 2. Agent ListAsync triggers issuance; the real AgentService hands SSH the certificate blob.
@@ -204,6 +218,7 @@ public class CaMockEndToEndTests
             [CaAuditEventTypes.RequestReceived, CaAuditEventTypes.CertificateIssued],
             events.Select(e => e.EventType));
         Assert.Empty(harness.Server.AuditVerificationErrors);
+        Assert.Empty(harness.Server.ServerErrors);
         Assert.NotEmpty(harness.Server.AuditRawBatches);
         foreach (var batch in harness.Server.AuditBatches)
         {
@@ -353,7 +368,7 @@ public class CaMockEndToEndTests
         var store = new DeviceIdentityStore(Path.Combine(harness.Dir.Path, "other"), new TestSecretProtector());
         var options = new CaClientOptions
         {
-            BaseUri = new Uri(harness.Server.BaseUrl),
+            BaseUri = new Uri(harness.Server.EnrollmentBaseUrl),
             Trust = wrongTrust,
             MaxRetries = 0,
         };

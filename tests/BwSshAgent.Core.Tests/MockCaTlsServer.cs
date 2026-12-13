@@ -30,25 +30,29 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
 {
     private static readonly JsonSerializerOptions WireJson = new() { WriteIndented = false };
 
-    private readonly TcpListener _listener;
+    private readonly TcpListener _enrollListener;
+    private readonly TcpListener _deviceListener;
     private readonly X509Certificate2 _root;
     private readonly X509Certificate2 _serverCertificate;
     private readonly SslStreamCertificateContext _serverContext;
     private readonly SshCertificateAuthority _sshCa;
     private readonly CancellationTokenSource _cts = new();
-    private readonly Task _acceptLoop;
+    private readonly Task _enrollLoop;
+    private readonly Task _deviceLoop;
     private readonly Lock _gate = new();
     private readonly List<MockCaRequest> _requests = [];
     private readonly List<CaAuditEventBatch> _auditBatches = [];
     private readonly List<string> _auditRawBatches = [];
     private readonly List<string> _auditVerificationErrors = [];
+    private readonly List<string> _serverErrors = [];
     private ECParameters? _devicePublicKey;
     private string _deviceUuid = "";
     private string _deviceToken = "";
     private string _requestId = "";
     private string? _issuedCertificate;
     private string? _certificateRequestPublicKey;
-    private int _listenerPort;
+    private readonly int _enrollPort;
+    private readonly int _devicePort;
     private bool _disposed;
 
     private MockCaTlsServer(string directory)
@@ -90,14 +94,21 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         _serverContext = SslStreamCertificateContext.Create(
             _serverCertificate, new X509Certificate2Collection(_root), offline: true);
 
-        _listener = new TcpListener(IPAddress.Loopback, 0);
-        _listener.Start();
-        _listenerPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
-        _acceptLoop = AcceptLoopAsync(_cts.Token);
+        // SChannel's server-side client-certificate request is mandatory, so enrollment (which has no
+        // certificate yet) gets its own loopback endpoint. The device endpoint requires mTLS.
+        _enrollListener = new TcpListener(IPAddress.Loopback, 0);
+        _enrollListener.Start();
+        _enrollPort = ((IPEndPoint)_enrollListener.LocalEndpoint).Port;
+        _deviceListener = new TcpListener(IPAddress.Loopback, 0);
+        _deviceListener.Start();
+        _devicePort = ((IPEndPoint)_deviceListener.LocalEndpoint).Port;
+        _enrollLoop = AcceptLoopAsync(_enrollListener, requireClientCertificate: false, _cts.Token);
+        _deviceLoop = AcceptLoopAsync(_deviceListener, requireClientCertificate: true, _cts.Token);
     }
 
     public string Directory { get; }
-    public string BaseUrl => $"https://127.0.0.1:{_listenerPort}/";
+    public string BaseUrl => $"https://127.0.0.1:{_devicePort}/";
+    public string EnrollmentBaseUrl => $"https://127.0.0.1:{_enrollPort}/";
     public string EnrollmentToken { get; } = "enroll-" + Guid.NewGuid().ToString("N");
     public byte[] RootPem => Encoding.UTF8.GetBytes(_root.ExportCertificatePem());
 
@@ -145,6 +156,17 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         }
     }
 
+    public IReadOnlyList<string> ServerErrors
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _serverErrors];
+            }
+        }
+    }
+
     public string DeviceUuid
     {
         get
@@ -184,14 +206,17 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
     public static string? Header(IReadOnlyDictionary<string, string> headers, string name) =>
         headers.TryGetValue(name, out var value) ? value : null;
 
-    private async Task AcceptLoopAsync(CancellationToken ct)
+    private async Task AcceptLoopAsync(
+        TcpListener listener,
+        bool requireClientCertificate,
+        CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             TcpClient client;
             try
             {
-                client = await _listener.AcceptTcpClientAsync(ct);
+                client = await listener.AcceptTcpClientAsync(ct);
             }
             catch (OperationCanceledException)
             {
@@ -205,11 +230,12 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             {
                 return;
             }
-            _ = Task.Run(() => ServeAsync(client, ct), CancellationToken.None);
+            _ = Task.Run(
+                () => ServeAsync(client, requireClientCertificate, ct), CancellationToken.None);
         }
     }
 
-    private async Task ServeAsync(TcpClient client, CancellationToken ct)
+    private async Task ServeAsync(TcpClient client, bool requireClientCertificate, CancellationToken ct)
     {
         using (client)
         {
@@ -217,14 +243,12 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             {
                 client.NoDelay = true;
                 await using var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false,
-                    // Accept the handshake without a client certificate: enrollment has none. Every
-                    // non-enrollment route enforces and validates the mTLS certificate below.
                     (_, _, _, _) => true);
                 await ssl.AuthenticateAsServerAsync(
                     new SslServerAuthenticationOptions
                     {
                         ServerCertificateContext = _serverContext,
-                        ClientCertificateRequired = true,
+                        ClientCertificateRequired = requireClientCertificate,
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                         CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
                     },
@@ -245,17 +269,11 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             catch (OperationCanceledException)
             {
             }
-            catch (AuthenticationException)
-            {
-            }
-            catch (IOException)
-            {
-            }
             catch (Exception ex)
             {
                 lock (_gate)
                 {
-                    _auditVerificationErrors.Add("server: " + ex.GetType().Name + ": " + ex.Message);
+                    _serverErrors.Add(ex.GetType().Name + ": " + ex.Message);
                 }
             }
         }
@@ -735,10 +753,11 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         }
         _disposed = true;
         await _cts.CancelAsync();
-        _listener.Stop();
+        _enrollListener.Stop();
+        _deviceListener.Stop();
         try
         {
-            await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(_enrollLoop, _deviceLoop).WaitAsync(TimeSpan.FromSeconds(5));
         }
         catch (Exception)
         {
