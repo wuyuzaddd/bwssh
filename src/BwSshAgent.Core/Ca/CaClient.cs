@@ -109,6 +109,55 @@ public sealed class CaClient : IDisposable
         return receipt;
     }
 
+    /// <summary>POST /v1/audit/events with a signed batch; 202 returns the stored receipt.</summary>
+    public async Task<CaAuditBatchReceipt> UploadAuditBatchAsync(
+        CaAuditEventBatch batch,
+        string deviceToken,
+        string idempotencyKey,
+        CancellationToken ct)
+    {
+        if (batch.Events.Count is < 1 or > CaAuditUploader.MaxBatchEvents)
+        {
+            throw new CaValidationException(
+                $"An audit batch must contain 1-{CaAuditUploader.MaxBatchEvents} events.");
+        }
+        if (!CaAuditEventRules.IsUuid(batch.BatchId) || !CaAuditEventRules.IsUuid(batch.DeviceUuid))
+        {
+            throw new CaValidationException("Audit batch_id and device_uuid must be canonical UUIDs.");
+        }
+        if (batch.Signature.KeyId != batch.DeviceUuid)
+        {
+            throw new CaValidationException("Audit batch signature key_id must equal device_uuid.");
+        }
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(batch, CaAuditJson.Options);
+        var reply = await SendAsync(
+            () => JsonRequest(HttpMethod.Post, "v1/audit/events", bytes,
+                Authorization(deviceToken), Idempotency(idempotencyKey)),
+            "audit upload",
+            ct);
+
+        var receipt = Deserialize<CaAuditBatchReceipt>(reply, "audit batch receipt");
+        if (!string.Equals(receipt.BatchId, batch.BatchId, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CaProtocolException("Audit batch receipt batch_id does not match the request.");
+        }
+        if (receipt.Accepted < 0 || receipt.Duplicates < 0 || receipt.Rejected is null ||
+            receipt.Rejected.Count > batch.Events.Count)
+        {
+            throw new CaProtocolException("Audit batch receipt counters are invalid.");
+        }
+        var ids = batch.Events.Select(e => e.EventId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var rejected in receipt.Rejected)
+        {
+            if (!ids.Contains(rejected.EventId) || string.IsNullOrEmpty(rejected.Code) ||
+                rejected.Message is null || rejected.Message.Length > CaAuditEventRules.MaxRejectionMessage)
+            {
+                throw new CaProtocolException("Audit batch receipt contains an invalid rejection.");
+            }
+        }
+        return receipt;
+    }
+
     /// <summary>GET /v1/certificates/{id} with optional long-poll and If-None-Match.</summary>
     public async Task<CaPollResult> PollCertificateAsync(
         string requestId,

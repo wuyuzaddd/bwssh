@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AuditEventBatch",
+  "description": "Request body for POST /v1/audit/events. The device batches locally buffered audit events and signs the batch; CA stores them in WORM storage. Duplicate (batch_id, event_id) pairs are idempotent.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["batch_id", "device_uuid", "sent_at", "events", "signature"],
+  "properties": {
+    "batch_id": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "device_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "sent_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "events": {
+      "type": "array",
+      "items": { "$ref": "./audit-event.schema.json" },
+      "minItems": 1,
+      "maxItems": 500
+    },
+    "signature": {
+      "type": "object",
+      "title": "BatchSignature",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "signature", "signed_at", "batch_hash"],
+      "properties": {
+        "algorithm": { "type": "string", "enum": ["ED25519", "ECDSA_P256"] },
+        "key_id": { "type": "string", "maxLength": 128 },
+        "signature": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "minLength": 16,
+          "maxLength": 16384
+        },
+        "signed_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "batch_hash": {
+          "type": "string",
+          "description": "Lowercase hex SHA-256 over the RFC 8785 canonical JSON of {batch_id, device_uuid, sent_at, events}, excluding this signature object. event order is preserved and timestamps are UTC RFC3339Nano. The signature covers the canonical bytes, not this hex value.",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "AuditBatchReceipt": {
+      "type": "object",
+      "title": "AuditBatchReceipt",
+      "additionalProperties": false,
+      "required": ["batch_id", "accepted", "duplicates", "rejected"],
+      "properties": {
+        "batch_id": { "$ref": "./common.schema.json#/$defs/Uuid" },
+        "accepted": { "type": "integer", "minimum": 0 },
+        "duplicates": { "type": "integer", "minimum": 0 },
+        "rejected": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["event_id", "code", "message"],
+            "properties": {
+              "event_id": { "$ref": "./common.schema.json#/$defs/Uuid" },
+              "code": {
+                "type": "string",
+                "enum": ["VALIDATION_FAILED", "DUPLICATE", "STORE_UNAVAILABLE"]
+              },
+              "message": { "type": "string", "maxLength": 512 }
+            }
+          },
+          "maxItems": 500
+        }
+      }
+    }
+  }
+}

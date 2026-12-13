@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Native;
 using BwSshAgent.Core.Security;
@@ -39,8 +40,11 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private readonly ConcurrentDictionary<string, Lazy<Task<EphemeralIdentity?>>> _inflight = new();
     private readonly Lock _gate = new();
     private readonly string? _clientVersion;
+    private readonly ISecretProtector? _auditProtector;
+    private readonly bool _auditPlainText;
     private CaDeviceIdentity? _identity;
     private CaClient? _client;
+    private CaAuditPipeline? _audit;
     private bool _locked;
     private bool _needsEnrollment;
     private bool _disposed;
@@ -56,7 +60,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         TimeProvider? timeProvider = null,
         Action<string>? diagnostics = null,
         TimeSpan? pollTimeout = null,
-        string? clientVersion = null)
+        string? clientVersion = null,
+        ISecretProtector? auditProtector = null,
+        bool auditPlainText = false)
     {
         _profile = profile;
         _targets = targets;
@@ -67,8 +73,11 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         _diagnostics = diagnostics;
         _pollTimeout = pollTimeout ?? TimeSpan.FromMinutes(5);
         _clientVersion = clientVersion;
+        _auditProtector = auditProtector;
+        _auditPlainText = auditPlainText;
         _identity = store.LoadIdentity();
         _broker = new EphemeralKeyBroker(() => _identity?.DeviceUuid, _time);
+        _audit = CreateAudit(_identity);
     }
 
     public event Action? Unlocked;
@@ -97,6 +106,16 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     public string? LastError => _lastError;
 
     public string? DeviceUuid => _identity?.DeviceUuid;
+
+    /// <summary>Local audit outbox in use, or null when the device key cannot sign batches.</summary>
+    public CaAuditOutbox? AuditOutbox => _audit?.Outbox;
+
+    /// <summary>Drains buffered audit events, bounded by <paramref name="timeout"/>.</summary>
+    public Task<CaAuditUploadResult?> FlushAuditAsync(TimeSpan timeout, CancellationToken ct = default) =>
+        _audit?.FlushAsync(timeout, ct) ?? Task.FromResult<CaAuditUploadResult?>(null);
+
+    /// <summary>Drops expired buffered events and trims the local rejection log.</summary>
+    public int CleanupAudit() => _audit?.Cleanup() ?? 0;
 
     /// <summary>Server-decided approval capability from the enroll response.</summary>
     public bool ApprovalCapable => _identity?.ApprovalCapable ?? false;
@@ -158,6 +177,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         {
             return;
         }
+        _ = FlushAuditAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
         CaSshContext? ssh;
         try
         {
@@ -249,6 +269,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             identity = _store.LoadIdentity();
             _broker.DestroyAll();
             DisposeClient();
+            _audit?.Dispose();
+            _audit = CreateAudit(identity);
             _identity = identity;
             _needsEnrollment = identity == null;
             if (identity == null)
@@ -278,6 +300,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
         SetStatus(CaRunPhase.Idle, null);
         LockedOrLoggedOut?.Invoke();
+        _ = FlushAuditAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
     }
 
     public async Task<bool> WaitForReadyAsync(TimeSpan timeout, CancellationToken ct)
@@ -322,6 +345,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 L.T("证书已过期，将在下一次 SSH 连接时自动重新签发。",
                     "The certificate expired; the next SSH connection will request a new one."));
         }
+        CleanupAudit();
+        _ = FlushAuditAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
         return expired;
     }
 
@@ -332,6 +357,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             _disposed = true;
             _broker.Dispose();
             DisposeClient();
+            _audit?.Dispose();
+            _audit = null;
             _identity?.Clear();
         }
     }
@@ -415,7 +442,25 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             var idempotencyKey = Guid.NewGuid().ToString("N");
             var receipt = await client.RequestCertificateAsync(
                 request, identity.DeviceToken, idempotencyKey, ct);
-            var status = await PollUntilDoneAsync(client, receipt, identity.DeviceToken, ct);
+            // The connection-triggered request is now acknowledged by the CA: record its real request_id.
+            RecordAudit(() => CaAuditEventFactory.RequestReceived(
+                audit, receipt.RequestId, principals, ttl, _time.GetUtcNow()));
+            CaCertificateStatus status;
+            try
+            {
+                status = await PollUntilDoneAsync(client, receipt, identity.DeviceToken, ct);
+            }
+            catch (CaIssuanceException ex)
+            {
+                RecordTerminal(audit, receipt.RequestId, principals, ttl, ex);
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                RecordAudit(() => CaAuditEventFactory.IssuanceTimedOut(
+                    audit, receipt.RequestId, principals, ttl, _time.GetUtcNow()));
+                throw;
+            }
 
             var issued = status.Certificate
                          ?? throw new CaProtocolException("ISSUED status has no certificate.");
@@ -458,6 +503,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             }
             _lastError = null;
             _diagnostics?.Invoke($"CA issued a certificate for target {target.Hostname}.");
+            RecordAudit(() => CaAuditEventFactory.CertificateIssued(
+                audit, receipt.RequestId, issued, ttl, _time.GetUtcNow()));
             SetStatus(CaRunPhase.Issued,
                 L.T($"已为 {target.Hostname} 签发证书，有效期至 {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}。",
                     $"Issued a certificate for {target.Hostname}, valid until {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}."),
@@ -470,6 +517,81 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             {
                 key.Dispose();
             }
+        }
+    }
+
+    private void RecordAudit(Func<CaAuditEvent> build)
+    {
+        var pipeline = _audit;
+        if (pipeline == null)
+        {
+            return;
+        }
+        try
+        {
+            if (pipeline.Record(build()))
+            {
+                _ = FlushAuditAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
+            }
+        }
+        catch (Exception ex) when (ex is CaException or InvalidOperationException or CryptographicException)
+        {
+            _diagnostics?.Invoke("Audit event was not recorded: " + CaRedaction.Redact(ex.Message));
+        }
+    }
+
+    private void RecordTerminal(
+        CaAuditContext audit,
+        string requestId,
+        IReadOnlyList<string> principals,
+        int ttl,
+        CaIssuanceException ex)
+    {
+        RecordAudit(() => ex.StatusCode switch
+        {
+            CaRequestStatus.Denied => CaAuditEventFactory.IssuanceFailed(
+                audit, requestId, principals, ttl, _time.GetUtcNow(),
+                "request denied" + (ex.Decision?.Reason is { } reason
+                    ? ": " + reason
+                    : ex.Decision?.ApproverAccount is { } approver ? " by " + approver : "")),
+            CaRequestStatus.Expired => CaAuditEventFactory.RequestExpired(
+                audit, requestId, principals, ttl, _time.GetUtcNow()),
+            CaRequestStatus.Cancelled => CaAuditEventFactory.RequestCancelled(
+                audit, requestId, principals, ttl, _time.GetUtcNow(), "request cancelled"),
+            CaRequestStatus.Failed => CaAuditEventFactory.IssuanceFailed(
+                audit, requestId, principals, ttl, _time.GetUtcNow(),
+                ex.Failure is { } failure ? $"{failure.Code}: {failure.Message}" : "issuance failed"),
+            _ => CaAuditEventFactory.IssuanceFailed(
+                audit, requestId, principals, ttl, _time.GetUtcNow(), "issuance failed: " + ex.StatusCode),
+        });
+    }
+
+    private CaAuditPipeline? CreateAudit(CaDeviceIdentity? identity)
+    {
+        if (identity == null || string.IsNullOrEmpty(identity.DeviceToken))
+        {
+            return null;
+        }
+        try
+        {
+            return new CaAuditPipeline(new CaAuditPipelineOptions
+            {
+                Directory = Path.Combine(_store.DirectoryPath, "audit-outbox"),
+                Identity = identity,
+                ClientFactory = () => _clientFactory(identity),
+                Time = _time,
+                Diagnostics = _diagnostics,
+                Protector = _auditProtector,
+                PlainText = _auditPlainText,
+                Unauthorized = () => OnAuthenticationRejected(
+                    "The CA rejected the device credentials during audit upload."),
+            });
+        }
+        catch (Exception ex) when (ex is CaException or CryptographicException or
+                                       IOException or UnauthorizedAccessException)
+        {
+            _diagnostics?.Invoke("CA audit outbox is unavailable: " + CaRedaction.Redact(ex.Message));
+            return null;
         }
     }
 
