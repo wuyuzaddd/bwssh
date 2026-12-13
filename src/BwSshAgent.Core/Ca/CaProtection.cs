@@ -93,6 +93,11 @@ public static class CaSecretFile
         {
             if (File.Exists(path))
             {
+                if (OperatingSystem.IsWindows() &&
+                    (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0)
+                {
+                    File.SetAttributes(path, FileAttributes.Normal);
+                }
                 File.Delete(path);
             }
         }
