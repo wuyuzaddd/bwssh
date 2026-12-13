@@ -373,10 +373,21 @@ public sealed class CaClient : IDisposable
         {
             throw new CaValidationException("audit context is missing required provenance fields.");
         }
-        if (audit.ConnectionMode == CaProvenance.ViaTransportHop &&
-            (audit.TransportHopUuid is null || audit.TransportHopHostname is null || audit.TransportHopIp is null))
+        if (audit.SubjectType == "SERVICE" && string.IsNullOrEmpty(audit.SubjectOwnerUuid))
         {
-            throw new CaValidationException("VIA_TRANSPORT_HOP requires transport hop identity.");
+            throw new CaValidationException("SERVICE subjects require Subject_Owner_UUID.");
+        }
+        if (audit.SubjectType == "HUMAN" && !string.IsNullOrEmpty(audit.SubjectOwnerUuid))
+        {
+            throw new CaValidationException("HUMAN subjects must not carry Subject_Owner_UUID.");
+        }
+        if (audit.ConnectionMode == CaProvenance.ViaTransportHop)
+        {
+            if (audit.TransportHopUuid is null || audit.TransportHopHostname is null || audit.TransportHopIp is null)
+            {
+                throw new CaValidationException("VIA_TRANSPORT_HOP requires transport hop identity.");
+            }
+            RequireUuid(audit.TransportHopUuid, "audit.TransportHop_UUID");
         }
         if (audit.ConnectionMode == CaProvenance.Direct &&
             (audit.TransportHopUuid != null || audit.TransportHopHostname != null || audit.TransportHopIp != null ||

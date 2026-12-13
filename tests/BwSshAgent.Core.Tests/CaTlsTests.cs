@@ -41,6 +41,17 @@ public class CaTlsTests
     }
 
     [Fact]
+    public void MultiplePemBlocksAreAllTrusted()
+    {
+        var (_, leaf, firstPem) = CreateChain("first.example.com");
+        var (_, _, secondPem) = CreateChain("second.example.com");
+        using var trust = CaTrustBundle.FromPem(Encoding.UTF8.GetBytes(firstPem + "\n" + secondPem));
+        Assert.Equal(2, trust.Roots.Count);
+        Assert.Equal(2, trust.RootSpkiSha256.Count);
+        Assert.True(trust.ValidateServerCertificate(leaf, SslPolicyErrors.RemoteCertificateChainErrors));
+    }
+
+    [Fact]
     public void ForeignRootAndWrongDigestAreRejected()
     {
         var (_, leaf, rootPem) = CreateChain("ca.corp.example.com");

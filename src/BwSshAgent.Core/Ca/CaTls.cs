@@ -60,29 +60,15 @@ public sealed class CaTrustBundle : IDisposable
         }
 
         var roots = new List<X509Certificate2>();
-        var text = System.Text.Encoding.UTF8.GetString(pem);
-        var search = 0;
-        while (true)
+        var remaining = System.Text.Encoding.UTF8.GetString(pem);
+        while (PemEncoding.TryFind(remaining, out var block))
         {
-            PemFields block;
-            try
+            if (remaining.AsSpan(block.Label).SequenceEqual("CERTIFICATE"))
             {
-                block = PemEncoding.Find(text.AsSpan(search));
-            }
-            catch (ArgumentException)
-            {
-                break;
-            }
-            if (text.AsSpan(block.Label).SequenceEqual("CERTIFICATE"))
-            {
-                var der = Convert.FromBase64String(text[block.Base64Data]);
+                var der = Convert.FromBase64String(remaining[block.Base64Data]);
                 roots.Add(X509CertificateLoader.LoadCertificate(der));
             }
-            search = block.Location.End.GetOffset(text.Length);
-            if (search <= 0)
-            {
-                break;
-            }
+            remaining = remaining[block.Location.End..];
         }
         if (roots.Count == 0)
         {

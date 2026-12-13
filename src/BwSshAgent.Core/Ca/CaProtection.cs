@@ -242,6 +242,10 @@ public sealed class CaEnrollmentTokenSource
             {
                 throw new CaConfigurationException("Enrollment token descriptor has no usable token.");
             }
+            if (descriptor.ExpiresAt is { } expiresAt && expiresAt <= DateTimeOffset.UtcNow)
+            {
+                throw new CaConfigurationException("The enrollment token descriptor has expired.");
+            }
             token = descriptor.Token;
             subject = descriptor.SubjectUuid;
         }
