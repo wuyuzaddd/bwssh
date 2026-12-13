@@ -198,7 +198,9 @@ public sealed class AgentService : IAgentHandler
             signature = _provider.Sign(key.CipherId, request.Data, request.Flags);
             if (signature == null)
             {
-                failure = L.T("签名失败（密码库已锁定或密钥不可用）", "Signing failed (vault locked or key unavailable)");
+                failure = _provider.RequiresLocalApproval
+                    ? L.T("签名失败（密码库已锁定或密钥不可用）", "Signing failed (vault locked or key unavailable)")
+                    : L.T("签名失败（证书已失效或不可用）", "Signing failed (certificate expired or unavailable)");
             }
         }
         catch (Exception ex) when (ex is SshSignException or System.Security.Cryptography.CryptographicException)

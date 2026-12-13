@@ -132,6 +132,19 @@ public class CaProcessContextTests
     }
 
     [Fact]
+    public void GitRelayIsTransparentAndNeverBecomesTheAppContext()
+    {
+        var context = CaProcessContext.TryResolve(
+        [
+            new ProcessNode(2, "ssh.exe", null, 2, "ssh.exe alice@prod-db-01"),
+            new ProcessNode(1, "git.exe", @"C:\Program Files\Git\cmd\git.exe", 1, "git fetch"),
+        ]);
+        Assert.NotNull(context);
+        Assert.Equal("unknown", context!.AppContext);
+        Assert.Equal("UNAVAILABLE", context.AppContextSource);
+    }
+
+    [Fact]
     public void DirectSshUriHasNoJumpHost()
     {
         var context = CaProcessContext.TryResolve(

@@ -96,6 +96,38 @@ public class CaTlsTests
     }
 
     [Fact]
+    public void BundleFileUsesTheSameTrustedConfigurationRuleAsManifestAndTargets()
+    {
+        using var dir = new CaTempDirectory();
+        var (_, _, rootPem) = CreateChain("ca.corp.example.com");
+        var pem = Encoding.UTF8.GetBytes(rootPem);
+        var digest = Convert.ToHexString(SHA256.HashData(pem)).ToLowerInvariant();
+        var path = Path.Combine(dir.Path, "ca-bundle.pem");
+        File.WriteAllBytes(path, pem);
+
+        if (!OperatingSystem.IsWindows())
+        {
+            // An admin-managed 0644 bundle is valid; it does not have to be owner-only like a token.
+            File.SetUnixFileMode(path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        }
+        using (var trust = CaTrustBundle.FromPemFile(path, digest))
+        {
+            Assert.Equal(digest, trust.BundleSha256);
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
+                UnixFileMode.OtherRead);
+            Assert.Throws<CaConfigurationException>(() => CaTrustBundle.FromPemFile(path, digest));
+        }
+    }
+
+    [Fact]
     public async Task ClientRequiresHttpsBaseUrl()
     {
         var (_, _, rootPem) = CreateChain("ca.corp.example.com");

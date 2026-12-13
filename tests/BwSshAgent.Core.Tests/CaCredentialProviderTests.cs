@@ -231,6 +231,22 @@ public class CaCredentialProviderTests
     }
 
     [Fact]
+    public async Task UnlockClearsAStaleErrorFromBeforeTheLock()
+    {
+        using var harness = await Harness.CreateAsync(
+            new TestSecretProtector(),
+            _ => new CaSshContext("not-mapped", "alice", 22, null, "ssh", "PROCESS_TREE"));
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        Assert.Contains("not-mapped", harness.Provider.LastError);
+
+        harness.Provider.Lock();
+        harness.Provider.Unlock();
+
+        Assert.Null(harness.Provider.LastError);
+        Assert.Equal(CaRunPhase.Idle, harness.Provider.Status.Phase);
+    }
+
+    [Fact]
     public async Task UnknownTargetIssuesNothingAndReportsTheDestination()
     {
         using var harness = await Harness.CreateAsync(
@@ -312,11 +328,16 @@ public class CaCredentialProviderTests
         gate.Set();
         await cancelled;
 
-        // The shared issuance keeps running after its only waiter went away.
+        // The shared issuance keeps running after its only waiter went away, and its continuation
+        // removes the entry without Lock()/Clear().
         await WaitUntilAsync(() => harness.Provider.PublicKeys.Count == 1);
+        await WaitUntilAsync(() => harness.Provider.InflightCount == 0);
 
-        harness.Provider.Lock();
-        harness.Provider.Unlock();
+        // Dropping the issued identity simulates expiry/cleanup. The next Prepare must issue again
+        // without relying on Lock()/Clear() to drop the cached in-flight task; the continuation must
+        // have removed its own entry.
+        harness.Provider.Broker.Destroy(Assert.Single(harness.Provider.PublicKeys).CipherId);
+        Assert.Empty(harness.Provider.PublicKeys);
         await harness.Provider.PrepareAsync(harness.AgentClient, default);
 
         Assert.Equal(2, harness.Ca.CertificateRequestCount);

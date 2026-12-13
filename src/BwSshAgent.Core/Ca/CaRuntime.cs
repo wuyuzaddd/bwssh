@@ -62,10 +62,6 @@ public sealed class CaRuntime : IDisposable
                 manifest.TargetsPath, manifest.TargetsSha256);
             targets = CaTargetSet.Load(targetsBytes, manifest.TargetsPath);
         }
-        catch (CaConfigurationException)
-        {
-            throw;
-        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw new CaConfigurationException("Cannot read the MDM targets file.", ex);

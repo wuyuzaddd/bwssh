@@ -52,6 +52,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private string? _lastError;
     private volatile CaRunStatus _status = new(CaRunPhase.Idle, null);
 
+    /// <summary>Test seam: runs after all response checks and immediately before the final publish gate.</summary>
+    internal Action? BeforePublish { get; set; }
+
     public CaCredentialProvider(
         DeviceIdentityStore store,
         CaMdmProfile profile,
@@ -113,6 +116,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 
     /// <summary>Exposes the in-memory broker so tests can assert that failed issuance releases keys.</summary>
     internal EphemeralKeyBroker Broker => _broker;
+
+    /// <summary>Number of shared issuances still tracked; lets tests prove the continuation removed its entry.</summary>
+    internal int InflightCount => _inflight.Count;
 
     /// <summary>Drains buffered audit events, bounded by <paramref name="timeout"/>.</summary>
     public Task<CaAuditUploadResult?> FlushAuditAsync(TimeSpan timeout, CancellationToken ct = default) =>
@@ -273,6 +279,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             }
             var wasLocked = _locked;
             _locked = false;
+            _lastError = null;
             if (wasLocked)
             {
                 Unlocked?.Invoke();
@@ -573,14 +580,26 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 _broker.Destroy(installedIdentity.KeyId);
                 throw new CaProtocolException("Issued certificate principals do not match the response.");
             }
-            _lastError = null;
-            _diagnostics?.Invoke($"CA issued a certificate for target {target.Hostname}.");
-            RecordAudit(() => CaAuditEventFactory.CertificateIssued(
-                audit, receipt.RequestId, issued, ttl, _time.GetUtcNow()));
-            SetStatus(CaRunPhase.Issued,
-                L.T($"已为 {target.Hostname} 签发证书，有效期至 {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}。",
-                    $"Issued a certificate for {target.Hostname}, valid until {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}."),
-                installedIdentity.ValidBefore);
+            BeforePublish?.Invoke();
+            // Re-check under the provider gate immediately before publishing. A Lock() that lands in
+            // the install->publish window must never leave a certificate_issued audit event or an
+            // Issued status behind; destroy the just-installed key/certificate and return silently.
+            lock (_gate)
+            {
+                if (_disposed || _locked || IsStale(epoch))
+                {
+                    _broker.Destroy(installedIdentity.KeyId);
+                    return null;
+                }
+                _lastError = null;
+                _diagnostics?.Invoke($"CA issued a certificate for target {target.Hostname}.");
+                RecordAudit(() => CaAuditEventFactory.CertificateIssued(
+                    audit, receipt.RequestId, issued, ttl, _time.GetUtcNow()));
+                SetStatus(CaRunPhase.Issued,
+                    L.T($"已为 {target.Hostname} 签发证书，有效期至 {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}。",
+                        $"Issued a certificate for {target.Hostname}, valid until {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}."),
+                    installedIdentity.ValidBefore);
+            }
             return installedIdentity;
         }
         finally

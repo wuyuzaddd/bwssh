@@ -30,9 +30,10 @@ public sealed class DpapiSecretProtector : ISecretProtector
 }
 
 /// <summary>
-/// Owner-only (0600-equivalent) handling for MDM files that carry secrets or trust anchors.
-/// On Windows the ACL is hardened to the owning account before the file is read; on Unix the mode is
-/// validated and any group/other access is rejected.
+/// Owner-only handling for MDM secrets (enrollment tokens) and trusted-configuration validation for
+/// manifest/targets/TLS bundle files. Tokens are hardened to the owning account on Windows and rejected
+/// if group/other can read them on Unix; config files may be admin-owned but must not be writable by
+/// untrusted principals, their parent directory, or reached through a symlink/reparse point.
 /// </summary>
 public static class CaSecretFile
 {
@@ -84,45 +85,88 @@ public static class CaSecretFile
     }
 
     /// <summary>
-    /// Reads a configuration file (manifest, targets.json) that MDM may place in an admin-owned location.
-    /// The file is trusted only when no untrusted principal can write it: on Windows the DACL is checked
-    /// for write access by Everyone, Authenticated Users, Users and Anonymous; on Unix group/other write
-    /// bits are rejected. Unlike <see cref="ReadOwnerOnly"/> this does not require the app user to own the
-    /// file, so an admin-provisioned ProgramData file remains valid. An optional SHA-256 pin is enforced
-    /// over the exact bytes read (no TOFU).
+    /// Reads a configuration file (manifest, targets.json, TLS bundle) that MDM may place in an
+    /// admin-owned location. The file is trusted only when neither it nor its parent directory can be
+    /// written by an untrusted principal: on Windows the DACLs are checked for write access by Everyone,
+    /// Authenticated Users, Users and Anonymous, and symlinks/reparse points are rejected; on Unix
+    /// group/other write bits are rejected on both the file and its parent. Unlike
+    /// <see cref="ReadOwnerOnly"/> this does not require the app user to own the file, so an
+    /// admin-provisioned ProgramData deployment remains valid. An optional SHA-256 pin is enforced over
+    /// the exact raw bytes read (no TOFU).
     /// </summary>
     public static byte[] ReadTrustedConfiguration(string path, string? expectedSha256Hex = null)
     {
-        if (!File.Exists(path))
+        var fullPath = Path.GetFullPath(path);
+        if (!File.Exists(fullPath))
         {
-            throw new CaConfigurationException($"MDM file '{path}' does not exist.");
+            throw new CaConfigurationException($"MDM file '{fullPath}' does not exist.");
         }
-        EnsureNotWritableByUntrusted(path);
-        var info = new FileInfo(path);
-        if (info.Length > MaxSecretBytes)
+        try
         {
-            throw new CaConfigurationException($"MDM file '{path}' is unexpectedly large.");
+            EnsureNotLink(fullPath);
+            EnsureParentNotWritableByUntrusted(fullPath);
+            EnsureNotWritableByUntrusted(fullPath);
+        }
+        catch (CaConfigurationException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                       PlatformNotSupportedException or InvalidOperationException)
+        {
+            throw new CaConfigurationException(
+                $"Cannot verify the trust of MDM file '{fullPath}'.", ex);
         }
         byte[] bytes;
         try
         {
-            bytes = File.ReadAllBytes(path);
+            // Open exactly once: on Windows FileShare.Read blocks rename/replace while the ACL and
+            // contents are validated through the same handle.
+            using var stream = new FileStream(
+                fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    VerifyNoBroadWriteAccess(stream.GetAccessControl(), fullPath);
+                }
+                catch (CaConfigurationException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                               PlatformNotSupportedException or InvalidOperationException)
+                {
+                    throw new CaConfigurationException(
+                        $"Cannot verify the Windows ACL for MDM file '{fullPath}'.", ex);
+                }
+            }
+            if (stream.Length > MaxSecretBytes)
+            {
+                throw new CaConfigurationException($"MDM file '{fullPath}' is unexpectedly large.");
+            }
+            bytes = new byte[(int)stream.Length];
+            stream.ReadExactly(bytes);
+        }
+        catch (CaConfigurationException)
+        {
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            throw new CaConfigurationException($"Cannot read MDM file '{path}'.", ex);
+            throw new CaConfigurationException($"Cannot read MDM file '{fullPath}'.", ex);
         }
         if (!string.IsNullOrEmpty(expectedSha256Hex))
         {
             if (!CaHex.IsSha256Hex(expectedSha256Hex))
             {
                 throw new CaConfigurationException(
-                    $"The pinned digest for MDM file '{path}' must be 64 hex characters.");
+                    $"The pinned digest for MDM file '{fullPath}' must be 64 hex characters.");
             }
             if (!CaHex.FixedTimeEqualsHex(expectedSha256Hex, SHA256.HashData(bytes)))
             {
                 throw new CaConfigurationException(
-                    $"MDM file '{path}' does not match the digest pinned in the manifest.");
+                    $"MDM file '{fullPath}' does not match the digest pinned in the manifest.");
             }
         }
         return bytes;
@@ -144,35 +188,49 @@ public static class CaSecretFile
         }
     }
 
+    private static void EnsureParentNotWritableByUntrusted(string path)
+    {
+        var parent = Directory.GetParent(path);
+        if (parent == null)
+        {
+            return;
+        }
+        if (parent.LinkTarget != null ||
+            (OperatingSystem.IsWindows() &&
+             (parent.Attributes & FileAttributes.ReparsePoint) != 0))
+        {
+            throw new CaConfigurationException(
+                $"MDM file '{path}' is inside a symlink or reparse-point directory.");
+        }
+        if (OperatingSystem.IsWindows())
+        {
+            VerifyNoBroadWriteAccess(parent);
+            return;
+        }
+        var mode = File.GetUnixFileMode(parent.FullName);
+        const UnixFileMode forbidden = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
+        if ((mode & forbidden) != 0)
+        {
+            throw new CaConfigurationException(
+                $"The parent directory of MDM file '{path}' is writable by group/other.");
+        }
+    }
+
+    private static void EnsureNotLink(string path)
+    {
+        var info = new FileInfo(path);
+        if (info.LinkTarget != null ||
+            (OperatingSystem.IsWindows() && (info.Attributes & FileAttributes.ReparsePoint) != 0))
+        {
+            throw new CaConfigurationException($"MDM file '{path}' must not be a symlink or reparse point.");
+        }
+    }
+
     private static void VerifyNoBroadWriteAccess(FileInfo info)
     {
-        const FileSystemRights writeRights =
-            FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.CreateFiles |
-            FileSystemRights.CreateDirectories | FileSystemRights.WriteAttributes |
-            FileSystemRights.WriteExtendedAttributes | FileSystemRights.Delete |
-            FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
-            FileSystemRights.TakeOwnership | FileSystemRights.Modify | FileSystemRights.FullControl;
         try
         {
-            var security = info.GetAccessControl();
-            foreach (FileSystemAccessRule rule in security.GetAccessRules(
-                         includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier)))
-            {
-                if (rule.AccessControlType != AccessControlType.Allow ||
-                    rule.IdentityReference is not SecurityIdentifier sid ||
-                    (rule.FileSystemRights & writeRights) == 0)
-                {
-                    continue;
-                }
-                if (sid.IsWellKnown(WellKnownSidType.WorldSid) ||
-                    sid.IsWellKnown(WellKnownSidType.AuthenticatedUserSid) ||
-                    sid.IsWellKnown(WellKnownSidType.BuiltinUsersSid) ||
-                    sid.IsWellKnown(WellKnownSidType.AnonymousSid))
-                {
-                    throw new CaConfigurationException(
-                        $"MDM file '{info.FullName}' is writable by an untrusted Windows group.");
-                }
-            }
+            VerifyNoBroadWriteAccess(info.GetAccessControl(), info.FullName);
         }
         catch (CaConfigurationException)
         {
@@ -183,6 +241,52 @@ public static class CaSecretFile
         {
             throw new CaConfigurationException(
                 $"Cannot verify the Windows ACL for MDM file '{info.FullName}'.", ex);
+        }
+    }
+
+    private static void VerifyNoBroadWriteAccess(DirectoryInfo info)
+    {
+        try
+        {
+            VerifyNoBroadWriteAccess(info.GetAccessControl(), info.FullName);
+        }
+        catch (CaConfigurationException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                       PlatformNotSupportedException or InvalidOperationException)
+        {
+            throw new CaConfigurationException(
+                $"Cannot verify the Windows ACL for MDM directory '{info.FullName}'.", ex);
+        }
+    }
+
+    private static void VerifyNoBroadWriteAccess(FileSystemSecurity security, string fullName)
+    {
+        const FileSystemRights writeRights =
+            FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.CreateFiles |
+            FileSystemRights.CreateDirectories | FileSystemRights.WriteAttributes |
+            FileSystemRights.WriteExtendedAttributes | FileSystemRights.Delete |
+            FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
+            FileSystemRights.TakeOwnership | FileSystemRights.Modify | FileSystemRights.FullControl;
+        foreach (FileSystemAccessRule rule in security.GetAccessRules(
+                     includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier)))
+        {
+            if (rule.AccessControlType != AccessControlType.Allow ||
+                rule.IdentityReference is not SecurityIdentifier sid ||
+                (rule.FileSystemRights & writeRights) == 0)
+            {
+                continue;
+            }
+            if (sid.IsWellKnown(WellKnownSidType.WorldSid) ||
+                sid.IsWellKnown(WellKnownSidType.AuthenticatedUserSid) ||
+                sid.IsWellKnown(WellKnownSidType.BuiltinUsersSid) ||
+                sid.IsWellKnown(WellKnownSidType.AnonymousSid))
+            {
+                throw new CaConfigurationException(
+                    $"MDM path '{fullName}' is writable by an untrusted Windows group.");
+            }
         }
     }
 

@@ -476,13 +476,117 @@ public class CaRuntimeTests
         Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(fixture.ManifestPath));
     }
 
+    [Fact]
+    public void WindowsParentDirectoryWritableByUsersIsRejected()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var parent = Path.Combine(fixture.Dir.Path, "shared");
+        Directory.CreateDirectory(parent);
+        var manifestPath = Path.Combine(parent, "manifest.json");
+        File.Copy(fixture.ManifestPath, manifestPath);
+        AddUsersWriteAce(parent);
+
+        Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(manifestPath));
+    }
+
+    [Fact]
+    public void GroupOrWorldWritableParentDirectoryIsRejected()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var original = File.GetUnixFileMode(fixture.Dir.Path);
+        try
+        {
+            File.SetUnixFileMode(fixture.Dir.Path,
+                original | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite);
+            Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(fixture.ManifestPath));
+        }
+        finally
+        {
+            File.SetUnixFileMode(fixture.Dir.Path, original);
+        }
+    }
+
+    [Fact]
+    public void SymlinkedManifestOrParentIsRejected()
+    {
+        using var fixture = Fixture.Create();
+        var linkDirectory = Path.Combine(fixture.Dir.Path, "linked-parent");
+        try
+        {
+            Directory.CreateSymbolicLink(linkDirectory, fixture.Dir.Path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return; // Windows without symlink privilege: covered on Unix CI and by the reparse check.
+        }
+        Assert.Throws<CaConfigurationException>(() =>
+            CaMdmManifest.LoadFile(Path.Combine(linkDirectory, "manifest.json")));
+
+        var linkFile = Path.Combine(fixture.Dir.Path, "linked-manifest.json");
+        try
+        {
+            File.CreateSymbolicLink(linkFile, fixture.ManifestPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return;
+        }
+        Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(linkFile));
+    }
+
+    [Fact]
+    public void Utf8BomManifestAndTargetsAreAcceptedAndDigestStillCoversRawBytes()
+    {
+        using var fixture = Fixture.Create(targetsDigest: new string('0', 64));
+        var targetsPath = Path.Combine(fixture.Dir.Path, "targets.json");
+        var targetsBytes = File.ReadAllBytes(targetsPath);
+        var targetsWithBom = new byte[targetsBytes.Length + 3];
+        targetsWithBom[0] = 0xEF;
+        targetsWithBom[1] = 0xBB;
+        targetsWithBom[2] = 0xBF;
+        targetsBytes.CopyTo(targetsWithBom, 3);
+        File.WriteAllBytes(targetsPath, targetsWithBom);
+        var targetsDigest = Convert.ToHexString(SHA256.HashData(targetsWithBom)).ToLowerInvariant();
+
+        var manifestBytes = File.ReadAllBytes(fixture.ManifestPath);
+        var manifestJson = System.Text.Encoding.UTF8.GetString(manifestBytes)
+            .Replace(new string('0', 64), targetsDigest);
+        var manifestWithBom = new byte[System.Text.Encoding.UTF8.GetByteCount(manifestJson) + 3];
+        manifestWithBom[0] = 0xEF;
+        manifestWithBom[1] = 0xBB;
+        manifestWithBom[2] = 0xBF;
+        System.Text.Encoding.UTF8.GetBytes(manifestJson).CopyTo(manifestWithBom, 3);
+        File.WriteAllBytes(fixture.ManifestPath, manifestWithBom);
+
+        using var runtime = CaRuntime.Load(fixture.ManifestPath,
+            Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
+        Assert.Equal(CaTestData.TargetUuid, runtime.Targets.Targets.Single().Uuid);
+    }
+
     private static void AddUsersWriteAce(string path)
     {
-        var info = new FileInfo(path);
-        var security = info.GetAccessControl();
         var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
-        security.AddAccessRule(new FileSystemAccessRule(
+        if (Directory.Exists(path))
+        {
+            var directory = new DirectoryInfo(path);
+            var security = directory.GetAccessControl();
+            security.AddAccessRule(new FileSystemAccessRule(
+                users, FileSystemRights.WriteData, AccessControlType.Allow));
+            directory.SetAccessControl(security);
+            return;
+        }
+        var info = new FileInfo(path);
+        var fileSecurity = info.GetAccessControl();
+        fileSecurity.AddAccessRule(new FileSystemAccessRule(
             users, FileSystemRights.WriteData, AccessControlType.Allow));
-        info.SetAccessControl(security);
+        info.SetAccessControl(fileSecurity);
     }
 }

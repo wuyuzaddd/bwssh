@@ -40,7 +40,6 @@ public static class CaProcessContext
         ["pwsh.exe"] = "powershell",
         ["powershell.exe"] = "powershell",
         ["cmd.exe"] = "cmd",
-        ["git.exe"] = "git",
         ["gradle.exe"] = "gradle",
         ["mvn.cmd"] = "maven",
         ["ansible.exe"] = "ansible",
@@ -53,9 +52,9 @@ public static class CaProcessContext
 
     private static readonly HashSet<string> Shells = new(StringComparer.OrdinalIgnoreCase)
     {
+        // Explorer is deliberately absent: it is not in Apps, so it can never match and its previous
+        // entry here was unreachable. A shell launched from Explorer still reports the shell.
         "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "wsl.exe", "windowsterminal.exe", "wt.exe",
-        // Explorer hosts terminals and shells but is never the application a user started ssh from.
-        "explorer.exe",
     };
 
     /// <summary>Terminal hosts preferred over the inner shell when no non-shell parent exists.</summary>
