@@ -50,7 +50,6 @@ public sealed class CaClient : IDisposable
         {
             BaseAddress = baseUri,
             Timeout = options.RequestTimeout,
-            MaxResponseContentBufferSize = MaxResponseBytes,
         };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("bwssh-ca/1.0");
         _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));

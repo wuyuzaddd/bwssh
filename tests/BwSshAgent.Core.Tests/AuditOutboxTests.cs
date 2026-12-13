@@ -224,6 +224,23 @@ public class AuditOutboxTests
         outbox.Dispose();
 
         Assert.Throws<ObjectDisposedException>(() => outbox.Peek(1));
+        Assert.Throws<ObjectDisposedException>(() => outbox.Append(AuditTestSupport.Event(1)));
+        Assert.Throws<ObjectDisposedException>(() => outbox.Stats());
+    }
+
+    [Fact]
+    public void PipelineRecordAfterDisposeNeverThrows()
+    {
+        using var dir = new CaTempDirectory();
+        var pipeline = new CaAuditPipeline(new CaAuditPipelineOptions
+        {
+            Directory = AuditTestSupport.OutboxDirectory(dir),
+            Identity = AuditTestSupport.Identity(),
+            ClientFactory = () => throw new InvalidOperationException("no network in this test"),
+        });
+        pipeline.Dispose();
+
+        Assert.False(pipeline.Record(AuditTestSupport.Event(1)));
     }
 
     [Fact]

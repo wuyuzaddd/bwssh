@@ -1,5 +1,6 @@
 using BwSshAgent.App.Services;
 using BwSshAgent.Core;
+using BwSshAgent.Core.Ca;
 using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
@@ -67,10 +68,19 @@ public sealed partial class SettingsPage : Page, IRefreshable
             session.Pin.IsPersistent ? L.T("PIN 在重启后仍可使用。", "The PIN keeps working after a restart.") : L.T("每次启动后需要先用主密码或 Windows Hello 解锁一次，之后才能用 PIN。", "After each start, unlock once with your master password or Windows Hello before the PIN works.");
         ToastStatusText.Text = Host.Toasts.ToastStatus;
         var account = session.Account;
-        AccountText.Text = Host.Settings.Mode == AppMode.CA
-            ? L.T("CA 模式不使用 Bitwarden 账户。", "CA mode does not use a Bitwarden account.")
-            : account == null ? L.T("未登录", "Signed out") : $"{account.Email} · {account.Environment.DisplayName}" +
+        if (Host.Settings.Mode == AppMode.CA)
+        {
+            AccountText.Text = L.T("CA 模式不使用 Bitwarden 账户。", "CA mode does not use a Bitwarden account.");
+        }
+        else if (account == null)
+        {
+            AccountText.Text = L.T("未登录", "Signed out");
+        }
+        else
+        {
+            AccountText.Text = $"{account.Email} · {account.Environment.DisplayName}" +
                 (account.ApiClientId != null ? L.T(" · API Key 登录", " · API key sign-in") : "");
+        }
         LogoutButton.IsEnabled = Host.Settings.Mode != AppMode.CA;
         CaStatusText.Text = DescribeCaStatus();
         _loading = false;
@@ -96,9 +106,7 @@ public sealed partial class SettingsPage : Page, IRefreshable
         }
         if (ca.EnrollmentRequired)
         {
-            return ca.LastError ??
-                L.T("设备尚未注册或设备令牌已失效，需要重新注册。确认 manifest 路径后点击“注册设备”。",
-                    "This device is not enrolled or its token is no longer valid; re-enrollment is required. Check the manifest path and enroll the device.");
+            return ca.LastError ?? CaUiCopy.ReenrollmentSettingsMessage;
         }
         var approval = ca.ApprovalCapable ? L.T(" · 支持审批", " · approval capable") : "";
         return L.T(

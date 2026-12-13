@@ -97,7 +97,7 @@ public sealed class CaTargetSet
         CaTargetsFile? file;
         try
         {
-            file = JsonSerializer.Deserialize<CaTargetsFile>(json, CaJson.Options);
+            file = JsonSerializer.Deserialize<CaTargetsFile>(CaJson.StripUtf8Bom(json), CaJson.Options);
         }
         catch (JsonException ex)
         {

@@ -117,6 +117,31 @@ public class CaAuditLifecycleTests
     }
 
     [Fact]
+    public async Task LockInThePublishWindowDestroysTheCertificateWithoutIssuedAuditOrStatus()
+    {
+        using var harness = await Harness.CreateAsync();
+        var locked = false;
+        harness.Provider.BeforePublish = () =>
+        {
+            // Simulates Lock() landing after Install/validation but before the audit/status publish.
+            locked = true;
+            harness.Provider.Lock();
+        };
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        Assert.True(locked);
+        Assert.Empty(harness.Provider.PublicKeys);
+        Assert.Equal(0, harness.Provider.Broker.PendingKeyCount);
+        Assert.NotEqual(CaRunPhase.Issued, harness.Provider.Status.Phase);
+        Assert.Null(harness.Provider.LastError);
+        var events = harness.Ca.AuditBatches.SelectMany(b => b.Events).ToList();
+        Assert.DoesNotContain(events, e => e.EventType == CaAuditEventTypes.CertificateIssued);
+        Assert.Contains(events, e => e.EventType == CaAuditEventTypes.RequestReceived);
+    }
+
+    [Fact]
     public async Task ReusingAnIssuedCertificateDoesNotRecordADuplicateTransition()
     {
         using var harness = await Harness.CreateAsync();

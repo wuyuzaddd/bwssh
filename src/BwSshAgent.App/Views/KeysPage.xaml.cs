@@ -47,11 +47,16 @@ public sealed partial class KeysPage : Page, IRefreshable
         var session = Host.Session;
         var account = session.Account;
         var provider = Host.Credentials;
-        AccountText.Text = caMode
-            ? Host.Ca is { EnrollmentRequired: false } ca
+        if (caMode)
+        {
+            AccountText.Text = Host.Ca is { EnrollmentRequired: false } ca
                 ? L.T($"CA 模式 · 设备 {ca.DeviceUuid}", $"CA mode · device {ca.DeviceUuid}")
-                : L.T("CA 模式 · 设备尚未注册", "CA mode · device not enrolled")
-            : account == null ? "" : $"{account.Email} · {account.Environment.DisplayName}";
+                : L.T("CA 模式 · 设备尚未注册", "CA mode · device not enrolled");
+        }
+        else
+        {
+            AccountText.Text = account == null ? "" : $"{account.Email} · {account.Environment.DisplayName}";
+        }
 
         PipeText.Text = Host.Pipe.State switch
         {
@@ -146,10 +151,8 @@ public sealed partial class KeysPage : Page, IRefreshable
         if (ca.EnrollmentRequired)
         {
             CaBar.Severity = InfoBarSeverity.Warning;
-            CaBar.Title = L.T("需要重新注册设备", "Re-enrollment required");
-            CaBar.Message = ca.LastError ??
-                L.T("设备尚未注册或设备令牌已失效。请到“设置”重新注册设备。",
-                    "This device is not enrolled or its token is no longer valid. Re-enroll it in Settings.");
+            CaBar.Title = CaUiCopy.ReenrollmentRequiredTitle;
+            CaBar.Message = ca.LastError ?? CaUiCopy.ReenrollmentBarMessage;
             CaBar.IsOpen = true;
             return;
         }
@@ -199,8 +202,7 @@ public sealed partial class KeysPage : Page, IRefreshable
         if (!Host.UnlockCa())
         {
             ShowAction(InfoBarSeverity.Warning, L.T("无法启用 CA 签名", "Could not enable CA signing"),
-                L.T("设备尚未注册或设备令牌已失效，请到“设置”重新注册。",
-                    "The device is not enrolled or its token expired; re-enroll it in Settings."));
+                CaUiCopy.UnlockFailureMessage);
         }
         Refresh();
     }

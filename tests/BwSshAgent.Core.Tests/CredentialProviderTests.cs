@@ -209,8 +209,12 @@ public class AgentServiceProviderTests
         public PublicKeyEntry? FindPublicKey(ReadOnlySpan<byte> blob) =>
             blob.SequenceEqual(Entry.Blob) ? Entry : null;
 
+        public bool ReturnNullSignature { get; set; }
+
         public byte[]? Sign(string keyId, ReadOnlySpan<byte> data, uint flags) =>
-            State == CredentialState.Unlocked && keyId == Entry.CipherId ? _key.Sign(data, flags) : null;
+            !ReturnNullSignature && State == CredentialState.Unlocked && keyId == Entry.CipherId
+                ? _key.Sign(data, flags)
+                : null;
 
         public Task PrepareAsync(AgentClient client, CancellationToken ct)
         {
@@ -266,6 +270,53 @@ public class AgentServiceProviderTests
         var request = new SignRequest { KeyBlob = provider.Entry.Blob, Data = RandomNumberGenerator.GetBytes(16) };
         Assert.Null(await agent.SignAsync(client, request, default));
         Assert.Equal(0, provider.PrepareCalls); // a logged-out backend must not run pre-auth work
+    }
+
+    [Fact]
+    public async Task CaModeSigningFailureDoesNotClaimTheBitwardenVaultIsLocked()
+    {
+        TestEnv.ResetAppData();
+        var provider = new FakeProvider { RequiresLocalApproval = false, ReturnNullSignature = true };
+        var settings = new AppSettings { PromptMode = PromptMode.Never };
+        var audit = new AuditLog();
+        AuditEntry? entry = null;
+        audit.EntryAdded += e => entry = e;
+        var agent = new AgentService(provider, () => settings, audit);
+        var client = new AgentClient { Pid = 100, Chain = TestEnv.FakeChain() };
+        var request = new SignRequest
+        {
+            KeyBlob = provider.Entry.Blob,
+            Data = RandomNumberGenerator.GetBytes(16),
+        };
+
+        Assert.Null(await agent.SignAsync(client, request, default));
+
+        Assert.NotNull(entry);
+        Assert.Contains("证书", entry!.Decision);
+        Assert.DoesNotContain("密码库", entry.Decision);
+    }
+
+    [Fact]
+    public async Task BitwardenSigningFailureKeepsTheVaultLockedMessage()
+    {
+        TestEnv.ResetAppData();
+        var provider = new FakeProvider { RequiresLocalApproval = true, ReturnNullSignature = true };
+        var settings = new AppSettings { PromptMode = PromptMode.Never };
+        var audit = new AuditLog();
+        AuditEntry? entry = null;
+        audit.EntryAdded += e => entry = e;
+        var agent = new AgentService(provider, () => settings, audit);
+        var client = new AgentClient { Pid = 100, Chain = TestEnv.FakeChain() };
+        var request = new SignRequest
+        {
+            KeyBlob = provider.Entry.Blob,
+            Data = RandomNumberGenerator.GetBytes(16),
+        };
+
+        Assert.Null(await agent.SignAsync(client, request, default));
+
+        Assert.NotNull(entry);
+        Assert.Contains("密码库", entry!.Decision);
     }
 
     [Fact]

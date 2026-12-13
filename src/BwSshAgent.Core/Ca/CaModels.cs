@@ -15,6 +15,14 @@ public static class CaJson
         PropertyNameCaseInsensitive = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
+
+    /// <summary>Strips a UTF-8 BOM before parsing; digests are still computed over the raw bytes.</summary>
+    public static ReadOnlySpan<byte> StripUtf8Bom(ReadOnlySpan<byte> json) =>
+        json.StartsWith("\uFEFF"u8) ? json[3..] : json;
+
+    /// <summary>Strips a UTF-8 BOM character from an already-decoded file (for example a manifest).</summary>
+    public static string StripBom(string text) =>
+        text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text;
 }
 
 public sealed class CaDeviceEnrollmentRequest

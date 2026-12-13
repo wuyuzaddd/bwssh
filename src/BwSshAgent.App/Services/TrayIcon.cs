@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using BwSshAgent.Core;
+using BwSshAgent.Core.Ca;
 using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Security;
 
@@ -72,32 +73,8 @@ public sealed class TrayIcon : IDisposable
         {
             return;
         }
-        var session = _host.Session;
         var unlocked = _host.Credentials.State == CredentialState.Unlocked;
-        string status;
-        if (_host.ModeError != null)
-        {
-            status = L.T("配置错误", "Configuration error");
-        }
-        else if (_host.IsCaMode)
-        {
-            status = _host.Ca is { EnrollmentRequired: true } ca
-                ? ca.LastError != null
-                    ? L.T("CA 需要重新注册", "CA re-enrollment required")
-                    : L.T("CA 未注册", "CA not enrolled")
-                : unlocked
-                    ? L.T($"CA 已启用 · {_host.Credentials.PublicKeys.Count} 张证书", $"CA enabled · {_host.Credentials.PublicKeys.Count} certificate(s)")
-                    : L.T("CA 已锁定", "CA locked");
-        }
-        else
-        {
-            status = session.State switch
-            {
-                VaultState.Unlocked => L.T($"已解锁 · {session.PublicKeys.Count} 个密钥", $"Unlocked · {session.PublicKeys.Count} keys"),
-                VaultState.Locked => L.T("已锁定", "Locked"),
-                _ => L.T("未登录", "Signed out"),
-            };
-        }
+        var status = DescribeStatus();
         if (_host.Pipe.State == Core.Ssh.PipeState.Busy)
         {
             status += L.T(" · 管道被占用", " · pipe in use");
@@ -119,6 +96,34 @@ public sealed class TrayIcon : IDisposable
         {
             _added = Shell_NotifyIconW(NIM_ADD, ref data);
         }
+    }
+
+    private string DescribeStatus()
+    {
+        if (_host.ModeError != null)
+        {
+            return L.T("配置错误", "Configuration error");
+        }
+        if (!_host.IsCaMode)
+        {
+            var session = _host.Session;
+            return session.State switch
+            {
+                VaultState.Unlocked => L.T($"已解锁 · {session.PublicKeys.Count} 个密钥", $"Unlocked · {session.PublicKeys.Count} keys"),
+                VaultState.Locked => L.T("已锁定", "Locked"),
+                _ => L.T("未登录", "Signed out"),
+            };
+        }
+        if (_host.Ca is { EnrollmentRequired: true } ca)
+        {
+            return ca.LastError != null ? CaUiCopy.TrayReenrollmentRequired : CaUiCopy.TrayNotEnrolled;
+        }
+        if (_host.Credentials.State != CredentialState.Unlocked)
+        {
+            return CaUiCopy.CaLocked;
+        }
+        return L.T($"CA 已启用 · {_host.Credentials.PublicKeys.Count} 张证书",
+            $"CA enabled · {_host.Credentials.PublicKeys.Count} certificate(s)");
     }
 
     private NOTIFYICONDATAW NewData() => new()

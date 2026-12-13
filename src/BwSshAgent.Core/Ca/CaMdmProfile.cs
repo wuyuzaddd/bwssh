@@ -23,7 +23,7 @@ public sealed record CaMdmProfile
 
     /// <summary>Parses the <c>profile</c> object of an MDM manifest and enforces contract invariants.</summary>
     public static CaMdmProfile Load(string json) =>
-        Load(JsonSerializer.Deserialize<CaMdmProfileDto>(json, CaJson.Options)
+        Load(JsonSerializer.Deserialize<CaMdmProfileDto>(CaJson.StripBom(json), CaJson.Options)
              ?? throw new CaConfigurationException("MDM profile is empty."));
 
     internal static CaMdmProfile Load(CaMdmProfileDto dto)
@@ -121,7 +121,8 @@ public sealed record CaMdmProfile
 
 /// <summary>
 /// MDM payload that tells the CA-mode client where everything lives. Paths are relative to the manifest file.
-/// The enrollment token and the TLS bundle are owner-only files; the digest pins the CA bundle (no TOFU).
+/// The enrollment token is owner-only; config files and the TLS bundle must not be writable by untrusted
+/// principals (an admin-managed ProgramData deployment is allowed). The digest pins the CA bundle (no TOFU).
 /// </summary>
 public sealed record CaMdmManifest
 {
@@ -143,10 +144,6 @@ public sealed record CaMdmManifest
         {
             json = System.Text.Encoding.UTF8.GetString(CaSecretFile.ReadTrustedConfiguration(path));
         }
-        catch (CaConfigurationException)
-        {
-            throw;
-        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             throw new CaConfigurationException("Cannot read the MDM manifest.", ex);
@@ -157,6 +154,7 @@ public sealed record CaMdmManifest
 
     public static CaMdmManifest Load(string json, string? baseDirectory = null)
     {
+        json = CaJson.StripBom(json);
         CaMdmManifestDto? dto;
         try
         {

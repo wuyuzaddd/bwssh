@@ -81,7 +81,8 @@ public sealed class CaAuditPipeline : IDisposable
             var added = _outbox.Append(e);
             return added == 1;
         }
-        catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException or CryptographicException)
+        catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException or
+                                       CryptographicException or ObjectDisposedException)
         {
             _diagnostics?.Invoke("Audit event could not be buffered: " + CaRedaction.Redact(ex.Message));
             return false;

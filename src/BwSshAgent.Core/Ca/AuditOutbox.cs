@@ -133,7 +133,6 @@ public sealed class CaAuditOutbox : IDisposable
     /// <summary>Appends events not already buffered. Duplicate EventIDs are ignored.</summary>
     public int Append(IEnumerable<CaAuditEvent> events)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         var incoming = events as IReadOnlyList<CaAuditEvent> ?? events.ToList();
         if (incoming.Count == 0)
         {
@@ -200,7 +199,6 @@ public sealed class CaAuditOutbox : IDisposable
     /// <summary>Returns up to <paramref name="limit"/> events in insertion order, skipping corrupt lines.</summary>
     public IReadOnlyList<CaAuditEvent> Peek(int limit)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         limit = Math.Clamp(limit, 0, CaAuditUploader.MaxBatchEvents);
         if (limit == 0)
         {
@@ -228,7 +226,6 @@ public sealed class CaAuditOutbox : IDisposable
     /// <summary>Returns buffered events with the supplied IDs in the requested order.</summary>
     public IReadOnlyList<CaAuditEvent> Get(IReadOnlyList<string> eventIds)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         if (eventIds.Count == 0)
         {
             return [];
@@ -258,7 +255,6 @@ public sealed class CaAuditOutbox : IDisposable
     /// <summary>Deletes the supplied EventIDs. Removing an unknown ID is not an error.</summary>
     public int Remove(IReadOnlyCollection<string> eventIds)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         if (eventIds.Count == 0)
         {
             return 0;
@@ -287,7 +283,6 @@ public sealed class CaAuditOutbox : IDisposable
 
     public void Reject(params CaAuditRejection[] rejections)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         if (rejections.Length == 0)
         {
             return;
@@ -297,7 +292,6 @@ public sealed class CaAuditOutbox : IDisposable
 
     public IReadOnlyList<CaAuditRejection> Rejected()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         var result = new List<CaAuditRejection>();
         WithLock(() =>
         {
@@ -321,7 +315,6 @@ public sealed class CaAuditOutbox : IDisposable
 
     public void BeginBatch(CaAuditBatchState state)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         if (string.IsNullOrEmpty(state.BatchId) || state.EventIds.Count == 0)
         {
             throw new CaConfigurationException("An in-flight batch needs a batch_id and event IDs.");
@@ -341,7 +334,6 @@ public sealed class CaAuditOutbox : IDisposable
 
     public CaAuditBatchState? Inflight()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         CaAuditBatchState? state = null;
         WithLock(() =>
         {
@@ -371,7 +363,6 @@ public sealed class CaAuditOutbox : IDisposable
 
     public void ClearBatch()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         WithLock(() =>
         {
             var path = Path.Combine(_directory, InflightFile);
@@ -391,7 +382,6 @@ public sealed class CaAuditOutbox : IDisposable
 
     public CaAuditOutboxStats Stats()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         var pending = 0;
         long bytes = 0;
         var corrupt = 0;
@@ -422,7 +412,6 @@ public sealed class CaAuditOutbox : IDisposable
     /// <summary>Drops expired pending events and trims the rejected log. Never touches in-flight events.</summary>
     public int Cleanup()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         var dropped = 0;
         WithLock(() =>
         {
@@ -660,6 +649,7 @@ public sealed class CaAuditOutbox : IDisposable
     {
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var path = Path.Combine(_directory, LockFile);
             using var stream = AcquireLockFile(path);
             action();

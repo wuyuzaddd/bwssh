@@ -114,11 +114,12 @@ Path fields resolve relative to the manifest directory.
 
 ### File permissions
 
-- manifest and targets.json must be readable by the client but **not writable by ordinary users**:
-  - Windows: the file DACL must not grant write access (`Write`/`Modify`/`FullControl` and similar) to `Everyone`, `Authenticated Users`, `Users` or `Anonymous`. An administrator or SYSTEM may own and provision the file, so an admin-owned `C:\ProgramData\bwssh\` deployment is expected; the client validates the ACL instead of requiring the file owner to be the logged-in user.
-  - Linux/macOS: no group/other write bits (`chmod 644` or stricter); token/bundle files still require `0600`.
-- Windows: the token file and bundle referenced by the manifest have their ACL tightened to the current account before reading.
-- Linux/macOS (tests and troubleshooting): token/bundle files must be `0600` or startup fails closed.
+- manifest, targets.json and the TLS bundle must be readable by the client but **not writable by ordinary users**:
+  - Windows: the file DACL must not grant write access (`Write`/`Modify`/`FullControl` and similar) to `Everyone`, `Authenticated Users`, `Users` or `Anonymous`, and neither the file nor its parent directory may be a symlink or reparse point. An administrator or SYSTEM may own and provision the file, so an admin-owned `C:\ProgramData\bwssh\` deployment is expected; the client validates the ACL through the opened handle instead of requiring the file owner to be the logged-in user.
+  - Linux/macOS: no group/other write bits on the file or its parent directory (`chmod 644` or stricter for files, `chmod 755` or stricter for directories); the token still requires `0600`.
+- The bundle uses the same trusted-configuration rule as the manifest and targets: an MDM-managed admin directory is valid, but writes by untrusted principals are rejected, and the pinned `tls_ca_bundle_sha256` is still mandatory.
+- Windows: the token file referenced by the manifest has its ACL tightened to the current account before reading; the token is readable only by the current user.
+- Linux/macOS (tests and troubleshooting): the token must be `0600` or startup fails closed.
 - Set `targets_sha256` in the manifest to pin the targets.json contents as well.
 
 ### Enrollment token formats
@@ -142,7 +143,7 @@ Two forms are accepted:
    - Both forms are single-use: the file is deleted or the environment variable cleared immediately after reading, and the value is never logged or written to settings.
    - The client does not support token refresh, revocation or reuse; after a 401/403 or expiry, MDM must provision a new token.
 
-### Enrollment token
+### Enrollment token lifecycle
 
 - Provisioned by MDM/CMDB and **single-use**. The token file is deleted and the in-memory value cleared whether enrollment succeeds or fails.
 - A CA 401/403 means the token was already used, expired or bound to another subject. MDM must issue a new token; the client never retries or refreshes it.
@@ -226,7 +227,7 @@ Requested TTLs are clamped to the contract window (60–3600 s); the CA may retu
 | “Enrollment required”, `ssh-add -L` empty | no identity, expired device token, CA 401/403, token already used | have MDM issue a new one-time token; enroll again from Settings; never reuse a token |
 | Configuration error page at startup | misspelled `Mode`, empty manifest path, missing/invalid manifest or targets | fix `settings.json` `Mode` / `CaManifestPath`; check the app log for the exact error |
 | `Pinned TLS CA bundle digest does not match` | bundle content or digest changed (CRLF/BOM/rotation) | re-provision the bundle, recompute SHA-256 over the raw bytes and update the manifest |
-| Bundle is not owner-only / cannot be read | permissions too broad or unreadable path | tighten the Windows ACL; `chmod 600` on Unix; verify the manifest path |
+| Bundle is writable by an untrusted principal / cannot be read | file or parent permissions too broad, a link, or an unreadable path | tighten the Windows ACL; `chmod 644` on Unix and `chmod 755` on the parent; verify the manifest path |
 | `SSH destination ... is not mapped` | target missing from targets.json, or an unconfigured `-J` | add `match` / `transport_hop` in MDM; check `host:port` |
 | `does not match the MDM transport hop` | `-J` differs from `transport_hop.match` | fix targets.json or use the provisioned jump alias |
 | `No SSH user and no MDM principal` | no user in the command and no target principal | use `user@host` or add `principals` / `principal_map` |
@@ -255,7 +256,7 @@ Diagnostics:
 
 ### Automated (CI)
 
-`tests/BwSshAgent.Core.Tests/CaMockEndToEndTests.cs` runs on Windows x64/arm64 CI:
+`tests/BwSshAgent.Core.Tests/CaMockEndToEndTests.cs` is built and run on native Windows x64/arm64 CI runners:
 
 - starts a loopback `SslStream` HTTPS mock CA with a self-signed root pinned by the client;
 - enroll (without a client certificate) → certificate request/poll (mTLS + Bearer) → install → `AgentService` sign → audit upload;

@@ -246,6 +246,30 @@ public class CaClientTests
     }
 
     [Fact]
+    public async Task OversizedChunkedResponseIsStoppedByTheStreamingLimit()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path);
+        using var body = new NonSeekableZeroStream(CaClient.MaxResponseBytes + 4096);
+        using var client = new CaClient(new CaClientOptions
+        {
+            BaseUri = new Uri("https://ca.test"),
+            Trust = ca.TrustBundle(),
+            MaxRetries = 0,
+        }, new AuditHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            // No Content-Length: the response is only bounded by the streaming reader.
+            Content = new StreamContent(body),
+        }));
+
+        await Assert.ThrowsAsync<CaProtocolException>(() =>
+            client.RequestCertificateAsync(
+                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa",
+                "0123456789abcdef0123456789abcdef", default));
+        Assert.InRange(body.BytesRead, CaClient.MaxResponseBytes, CaClient.MaxResponseBytes + 16 * 1024);
+    }
+
+    [Fact]
     public async Task EnrollmentCertificateThatDoesNotMatchTheCsrIsAProtocolError()
     {
         using var dir = new CaTempDirectory();
@@ -259,4 +283,41 @@ public class CaClientTests
 
         Assert.False(store.HasIdentity);
     }
+}
+
+/// <summary>An endless-ish zero stream without a seekable length, so HttpClient cannot pre-buffer it.</summary>
+internal sealed class NonSeekableZeroStream(long length) : Stream
+{
+    public long BytesRead { get; private set; }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        var remaining = length - BytesRead;
+        if (remaining <= 0)
+        {
+            return 0;
+        }
+        var read = (int)Math.Min(count, remaining);
+        Array.Clear(buffer, offset, read);
+        BytesRead += read;
+        return read;
+    }
+
+    public override void Flush()
+    {
+    }
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }

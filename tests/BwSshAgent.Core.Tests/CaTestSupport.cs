@@ -17,6 +17,12 @@ internal sealed class CaTempDirectory : IDisposable
     {
         Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "bwssh-ca-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path);
+        if (!OperatingSystem.IsWindows())
+        {
+            // Secure fixture root: the trusted-config reader rejects group/other-writable parents.
+            File.SetUnixFileMode(Path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
     }
 
     public string Path { get; }

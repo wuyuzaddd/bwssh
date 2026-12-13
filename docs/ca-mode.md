@@ -114,11 +114,12 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 
 ### 文件权限
 
-- manifest、targets.json 必须是受信主体可读但**不可被普通用户写入**的文件：
-  - Windows：文件 ACL 不允许 `Everyone`/`Authenticated Users`/`Users`/`Anonymous` 拥有写权限（`Write`/`Modify`/`FullControl` 等）。允许管理员或 SYSTEM 拥有并下发文件，因此 `C:\ProgramData\bwssh\` 这类管理员目录是正常部署方式；客户端会校验 ACL，而不是要求文件所有者等于当前登录用户。
-  - Linux/macOS：不允许 group/other 写位（`chmod 644` 或更严格）；token/bundle 仍要求 `0600`。
-- Windows：读取前会把 manifest 引用的 token 文件和 bundle 的 ACL 收紧到当前账号；token 仅当前用户可读。
-- Linux/macOS（测试与排查时）：token/bundle 必须是 `0600`，否则直接失败关闭。
+- manifest、targets.json 和 TLS bundle 必须是受信主体可读但**不可被普通用户写入**的文件：
+  - Windows：文件 ACL 不允许 `Everyone`/`Authenticated Users`/`Users`/`Anonymous` 拥有写权限（`Write`/`Modify`/`FullControl` 等），且文件或其父目录不能是 symlink/reparse point。允许管理员或 SYSTEM 拥有并下发文件，因此 `C:\ProgramData\bwssh\` 这类管理员目录是正常部署方式；客户端打开文件后按句柄校验 ACL，而不是要求文件所有者等于当前登录用户。
+  - Linux/macOS：文件及其父目录都不允许 group/other 写位（文件 `chmod 644` 或更严格，父目录 `chmod 755` 或更严格）；token 仍要求 `0600`。
+- bundle 与 manifest/targets 使用同一套“受信配置”规则：允许 MDM 在管理员目录下发，但拒绝不受信主体写入；固定的 `tls_ca_bundle_sha256` 仍然强制。
+- Windows：读取前会把 manifest 引用的 token 文件 ACL 收紧到当前账号；token 仅当前用户可读。
+- Linux/macOS（测试与排查时）：token 必须是 `0600`，否则直接失败关闭。
 - 建议在 manifest 中同时配置 `targets_sha256`，把 targets.json 的内容也固定下来。
 
 ### 注册 token 格式
@@ -142,7 +143,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
    - 两种格式都是一次性的：读取后立即删除文件/清空环境变量，不落日志、不写入设置。
    - 客户端不支持 token 刷新、撤销或重复使用；401/403 或过期后只能由 MDM 重新下发。
 
-### 注册 token
+### 注册 token 生命周期
 
 - 由 MDM/CMDB 预置，**一次性**。读取后无论注册成功与否都会删除 token 文件并清空内存中的值。
 - CA 返回 401/403 表示 token 已用、过期或绑定错误；需要 MDM 重新下发 token 后再注册，客户端不会自动重试或刷新。
@@ -226,7 +227,7 @@ CA 模式不会猜测目标 UUID 或 IP；没有匹配项时 SSH 直接失败并
 | 界面提示“需要注册”，`ssh-add -L` 为空 | 没有身份、device token 过期、CA 401/403、token 已用 | 让 MDM 重新下发一次性 token；在“设置”中重新注册；不要复用旧 token |
 | 启动进入“配置错误”页 | `Mode` 拼写错误、manifest 路径为空、manifest/targets 不存在或 JSON 非法 | 修正 `settings.json` 的 `Mode`/`CaManifestPath`；查看应用日志中的具体错误 |
 | 报 `Pinned TLS CA bundle digest does not match` | bundle 内容或指纹被改动（CRLF/BOM/证书轮换） | 重新下发 bundle，并用原始字节重新计算 SHA-256 后同步 manifest |
-| 报 bundle 不是 owner-only / 无法读取 | 文件权限过宽或路径不可读 | Windows 收紧 ACL；Unix `chmod 600`；确认 manifest 路径 |
+| 报 bundle 被非受信主体写入 / 无法读取 | 文件或父目录权限过宽、是链接，或路径不可读 | Windows 收紧 ACL；Unix 文件 `chmod 644`、父目录 `chmod 755`；确认 manifest 路径 |
 | 报 `SSH destination ... is not mapped` | 目标不在 targets.json，或使用了未配置的 `-J` | 在 MDM 中补 `match` / `transport_hop`；确认 `host:port` 写法 |
 | 报 `does not match the MDM transport hop` | `-J` 与 `transport_hop.match` 不一致 | 修正 targets.json 或使用配置中的跳板机别名 |
 | 报 `No SSH user and no MDM principal` | 命令没有用户名且目标没有 `principals` | 使用 `user@host` 或补 targets.json `principals` / `principal_map` |
@@ -255,7 +256,7 @@ CA 模式不会猜测目标 UUID 或 IP；没有匹配项时 SSH 直接失败并
 
 ### 自动化（CI）
 
-`tests/BwSshAgent.Core.Tests/CaMockEndToEndTests.cs` 在 Windows x64/arm64 CI 中运行：
+`tests/BwSshAgent.Core.Tests/CaMockEndToEndTests.cs` 在 Windows x64/arm64 原生 CI runner 上按对应架构构建并运行：
 
 - 启动 loopback `SslStream` HTTPS mock CA，使用自签名根 + 客户端固定 bundle 指纹；
 - 注册（无客户端证书）→ 证书申请/轮询（mTLS + Bearer）→ 安装证书 → `AgentService` 签名 → 审计批次上传；

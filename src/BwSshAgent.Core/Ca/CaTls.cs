@@ -39,7 +39,9 @@ public sealed class CaTrustBundle : IDisposable
         {
             throw new CaConfigurationException("The pinned CA bundle digest is required (no TOFU).");
         }
-        return FromPem(CaSecretFile.ReadOwnerOnly(path), expectedSha256Hex);
+        return FromPem(
+            CaSecretFile.ReadTrustedConfiguration(path, expectedSha256Hex),
+            expectedSha256Hex);
     }
 
     /// <summary>
