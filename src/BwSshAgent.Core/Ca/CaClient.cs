@@ -373,6 +373,10 @@ public sealed class CaClient : IDisposable
         {
             throw new CaValidationException("audit context is missing required provenance fields.");
         }
+        if (audit.SubjectType is not ("HUMAN" or "SERVICE"))
+        {
+            throw new CaValidationException("audit.Subject_Type must be HUMAN or SERVICE.");
+        }
         if (audit.SubjectType == "SERVICE" && string.IsNullOrEmpty(audit.SubjectOwnerUuid))
         {
             throw new CaValidationException("SERVICE subjects require Subject_Owner_UUID.");

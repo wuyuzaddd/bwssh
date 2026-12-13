@@ -345,6 +345,14 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 
             var issued = status.Certificate
                          ?? throw new CaProtocolException("ISSUED status has no certificate.");
+            if (issued.CertificateType != CaPolicy.UserCertificateType)
+            {
+                throw new CaProtocolException("The CA returned a non-user certificate.");
+            }
+            if (issued.CertificatePurpose is { } purpose && purpose != "STANDARD")
+            {
+                throw new CaProtocolException($"Unexpected certificate purpose '{purpose}'.");
+            }
             var metadata = new CaIssuanceMetadata(
                 target.Uuid, target.Hostname, principals, audit.ConnectionMode, audit.TransportHopUuid);
             var installedIdentity = _broker.Install(key, issued.Certificate, metadata, ttl);
@@ -354,6 +362,12 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             {
                 _broker.Destroy(installedIdentity.KeyId);
                 throw new CaProtocolException("Issued certificate key_id does not match the response.");
+            }
+            if (!string.Equals(installedIdentity.Certificate.Fingerprint, issued.FingerprintSha256,
+                    StringComparison.Ordinal))
+            {
+                _broker.Destroy(installedIdentity.KeyId);
+                throw new CaProtocolException("Issued certificate fingerprint does not match the response.");
             }
             var drift = (installedIdentity.Certificate.ValidBefore - issued.ValidBefore).Duration();
             if (drift > TimeSpan.FromSeconds(2))
