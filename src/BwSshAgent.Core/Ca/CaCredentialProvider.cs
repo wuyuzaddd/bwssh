@@ -447,6 +447,20 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             }
             return null;
         }
+        catch (ObjectDisposedException)
+        {
+            // Lock()/Reload() disposed the HTTP client or broker while this request was in flight.
+            if (!IsStale(epoch))
+            {
+                RecordError(L.T($"为 {target.Hostname} 申请证书失败：", $"Certificate issuance for {target.Hostname} failed: ") +
+                    "the CA client was disposed.");
+            }
+            return null;
+        }
+        catch (InvalidOperationException) when (IsStale(epoch))
+        {
+            return null;
+        }
     }
 
     private async Task<EphemeralIdentity?> IssueAsync(
