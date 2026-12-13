@@ -479,6 +479,16 @@ public sealed class AppHost
         Log.Info("Exiting");
         _minuteTimer?.Dispose();
         _mainWindow?.Close();
+        if (_caProvider != null)
+        {
+            try
+            {
+                await _caProvider.FlushAuditAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
+            }
+            catch (Exception)
+            {
+            }
+        }
         Session.Lock(L.T("退出", "Exit"));
         _caProvider?.Lock();
         try

@@ -1,0 +1,224 @@
+using BwSshAgent.Core.Approval;
+using BwSshAgent.Core.Ca;
+using BwSshAgent.Core.Native;
+using BwSshAgent.Core.Ssh;
+
+namespace BwSshAgent.Core.Tests;
+
+/// <summary>
+/// S9 lifecycle audit: only real state transitions are recorded, every event validates against the
+/// contract schema, and lock/expiry cleanup flush or drop local state without leaking secrets.
+/// </summary>
+public class CaAuditLifecycleTests
+{
+    private sealed class Harness : IDisposable
+    {
+        private Harness(
+            CaTempDirectory dir,
+            FakeCaServer ca,
+            DeviceIdentityStore store,
+            CaDeviceIdentity identity,
+            MutableTimeProvider time,
+            CaCredentialProvider provider)
+        {
+            Dir = dir;
+            Ca = ca;
+            Store = store;
+            Identity = identity;
+            Time = time;
+            Provider = provider;
+        }
+
+        public CaTempDirectory Dir { get; }
+        public FakeCaServer Ca { get; }
+        public DeviceIdentityStore Store { get; }
+        public CaDeviceIdentity Identity { get; }
+        public MutableTimeProvider Time { get; }
+        public CaCredentialProvider Provider { get; }
+        public AgentClient AgentClient { get; } = new()
+        {
+            Pid = 100,
+            Chain =
+            [
+                new ProcessNode(102, "ssh.exe", @"C:\Windows\System32\OpenSSH\ssh.exe", 3,
+                    "ssh.exe alice@prod-db-01"),
+                new ProcessNode(101, "code.exe", @"C:\Program Files\Microsoft VS Code\code.exe", 2, "code"),
+            ],
+        };
+
+        public static async Task<Harness> CreateAsync()
+        {
+            var dir = new CaTempDirectory();
+            var ca = new FakeCaServer(dir.Path);
+            var store = new DeviceIdentityStore(Path.Combine(dir.Path, "store"), new TestSecretProtector());
+            var identity = await AuditTestSupport.EnrollAsync(ca, store);
+            var time = new MutableTimeProvider();
+            var diagnostics = new List<string>();
+            var provider = new CaCredentialProvider(
+                store,
+                CaTestData.Profile(),
+                CaTestData.Targets(),
+                ca.ClientFactory(),
+                contextResolver: _ => CaTestData.DirectSsh(),
+                timeProvider: time,
+                diagnostics: diagnostics.Add,
+                pollTimeout: TimeSpan.FromSeconds(10),
+                auditPlainText: true);
+            return new Harness(dir, ca, store, identity, time, provider);
+        }
+
+        public async Task FlushAsync()
+        {
+            await Provider.FlushAuditAsync(TimeSpan.FromSeconds(10));
+        }
+
+        public IReadOnlyList<CaAuditEvent> Buffered() =>
+            Provider.AuditOutbox?.Peek(CaAuditUploader.MaxBatchEvents) ?? [];
+
+        public void Dispose()
+        {
+            Provider.Dispose();
+            Ca.Dispose();
+            Dir.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task IssuanceRecordsRequestAndCertificateEventsAndUploadsSignedBatches()
+    {
+        using var harness = await Harness.CreateAsync();
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        var events = harness.Ca.AuditBatches.SelectMany(b => b.Events).ToList();
+        Assert.Equal(
+            [CaAuditEventTypes.RequestReceived, CaAuditEventTypes.CertificateIssued],
+            events.Select(e => e.EventType));
+        Assert.True(harness.Ca.AuditSignatureValid);
+        Assert.NotEmpty(harness.Ca.AuditBatches);
+        Assert.Equal(0, harness.Provider.AuditOutbox!.Stats().Pending);
+
+        foreach (var e in harness.Ca.AuditBatches.SelectMany(b => b.Events))
+        {
+            Assert.Equal("DIRECT", e.ConnectionMode);
+            Assert.Null(e.TransportHopUuid);
+            Assert.Null(e.TransportHopHostname);
+            Assert.Null(e.TransportHopIp);
+            Assert.Equal("CLI", e.RequestOrigin);
+            Assert.Equal(["deploy"], e.Principals);
+            Assert.InRange(e.TtlSeconds, CaAuditEventRules.MinTtlSeconds, CaAuditEventRules.MaxTtlSeconds);
+            AuditSchema.ValidateEvent(e);
+        }
+        foreach (var batch in harness.Ca.AuditBatches)
+        {
+            AuditSchema.ValidateBatch(batch);
+        }
+    }
+
+    [Fact]
+    public async Task ReusingAnIssuedCertificateDoesNotRecordADuplicateTransition()
+    {
+        using var harness = await Harness.CreateAsync();
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+        var first = harness.Ca.AuditBatches.SelectMany(b => b.Events).Count();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        Assert.Equal(2, first);
+        Assert.Equal(first, harness.Ca.AuditBatches.SelectMany(b => b.Events).Count());
+        Assert.Equal(1, harness.Ca.CertificateRequestCount);
+    }
+
+    [Fact]
+    public async Task DeniedRequestRecordsIssuanceFailedWithoutInventingApproverFields()
+    {
+        using var harness = await Harness.CreateAsync();
+        harness.Ca.StatusSequence(CaRequestStatus.Denied);
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        var failed = Assert.Single(harness.Ca.AuditBatches.SelectMany(b => b.Events),
+            e => e.EventType == CaAuditEventTypes.IssuanceFailed);
+        Assert.Contains("denied", failed.DecisionReason, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(failed.ApproverUuid);
+        Assert.Null(failed.ApprovalMethod);
+        AuditSchema.ValidateEvent(failed);
+        Assert.True(harness.Ca.AuditSignatureValid);
+    }
+
+    [Fact]
+    public async Task ExpiredRequestRecordsRequestExpired()
+    {
+        using var harness = await Harness.CreateAsync();
+        harness.Ca.StatusSequence(CaRequestStatus.Expired);
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        var expired = Assert.Single(harness.Ca.AuditBatches.SelectMany(b => b.Events),
+            e => e.EventType == CaAuditEventTypes.RequestExpired);
+        AuditSchema.ValidateEvent(expired);
+        Assert.True(harness.Ca.AuditSignatureValid);
+    }
+
+    [Fact]
+    public async Task LockFlushesBufferedEvents()
+    {
+        using var harness = await Harness.CreateAsync();
+        var pending = AuditTestSupport.Event(5);
+        harness.Provider.AuditOutbox!.Append(pending);
+
+        harness.Provider.Lock();
+        await harness.FlushAsync();
+
+        Assert.Contains(harness.Ca.AuditBatches.SelectMany(b => b.Events),
+            e => e.EventId == pending.EventId);
+        Assert.Equal(0, harness.Provider.AuditOutbox.Stats().Pending);
+    }
+
+    [Fact]
+    public async Task ExpiryDropsCertificateStateAndExpiredAuditEvents()
+    {
+        using var harness = await Harness.CreateAsync();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+        Assert.NotEmpty(harness.Provider.PublicKeys);
+
+        harness.Time.Advance(TimeSpan.FromDays(8));
+        Assert.True(harness.Provider.ExpireDue() > 0);
+        harness.Provider.CleanupAudit();
+
+        Assert.Empty(harness.Provider.PublicKeys);
+        Assert.Empty(harness.Provider.AuditOutbox!.Peek(10));
+    }
+
+    [Fact]
+    public async Task OutboxAndLogsNeverContainTokensPrivateKeysOrCertificateBlobs()
+    {
+        using var harness = await Harness.CreateAsync();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        var outbox = Path.Combine(harness.Store.DirectoryPath, "audit-outbox");
+        foreach (var root in new[] { harness.Store.DirectoryPath, outbox })
+        {
+            Assert.False(CaFileScan.DirectoryContainsText(root, harness.Identity.DeviceToken));
+            Assert.False(CaFileScan.DirectoryContainsText(root, "BEGIN PRIVATE KEY"));
+            Assert.False(CaFileScan.DirectoryContainsText(root, "BEGIN OPENSSH PRIVATE KEY"));
+        }
+        var log = Path.Combine(BwSshAgent.Core.Storage.AppPaths.Root, "app.log");
+        if (File.Exists(log))
+        {
+            var text = File.ReadAllText(log);
+            Assert.DoesNotContain(harness.Identity.DeviceToken, text);
+            Assert.DoesNotContain("BEGIN PRIVATE KEY", text);
+            Assert.DoesNotContain("BEGIN OPENSSH PRIVATE KEY", text);
+        }
+        Assert.False(CaFileScan.DirectoryContainsText(outbox, "cert-v01@openssh.com"),
+            "certificate blob found in the audit outbox");
+    }
+}

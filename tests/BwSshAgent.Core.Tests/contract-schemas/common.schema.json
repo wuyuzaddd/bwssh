@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Common Types",
+  "description": "Shared primitive and enum definitions for the SSH short-lived certificate contract. Device UUIDs are API/audit metadata only and MUST NOT be used as certificate principals.",
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "description": "RFC 4122 UUID (canonical hyphenated form). Device UUIDs identify endpoints but are never embedded in certificate principals.",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+      "examples": ["6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123"]
+    },
+    "Hostname": {
+      "type": "string",
+      "description": "Short hostname or FQDN. Length 1-253, RFC 1123 labels.",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$",
+      "examples": ["prod-db-01", "win-alice-01.corp.example.com"]
+    },
+    "IpAddress": {
+      "type": "string",
+      "description": "IPv4 or IPv6 address. The CA reconciles this with the observed transport source where applicable.",
+      "anyOf": [
+        { "format": "ipv4" },
+        { "format": "ipv6" }
+      ],
+      "examples": ["10.10.20.15", "2001:db8::42"]
+    },
+    "Timestamp": {
+      "type": "string",
+      "description": "RFC 3339 UTC timestamp with timezone offset (normally Z). LocalGrant and AuditEventBatch canonicalization additionally require UTC time.RFC3339Nano; offsets and fixed fractional precision are not canonical.",
+      "format": "date-time",
+      "examples": ["2026-12-09T08:00:00Z"]
+    },
+    "Sha256Fingerprint": {
+      "type": "string",
+      "description": "OpenSSH-style SHA-256 fingerprint.",
+      "pattern": "^SHA256:[A-Za-z0-9+/]{43}=?$",
+      "examples": ["SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"]
+    },
+    "Principal": {
+      "type": "string",
+      "description": "Target SSH account name. Must be a username, never a device UUID. Commas, whitespace and newlines are forbidden because OpenSSH joins principals with commas.",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z_][A-Za-z0-9._-]{0,63}$",
+      "not": {
+        "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+      },
+      "examples": ["alice", "deploy", "svc_backup"]
+    },
+    "PublicKey": {
+      "type": "string",
+      "description": "Single-line OpenSSH public key in authorized_keys format. Private keys, multi-line input and PEM blocks are rejected.",
+      "minLength": 32,
+      "maxLength": 4096,
+      "pattern": "^(ssh-ed25519|ecdsa-sha2-nistp256|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) [A-Za-z0-9+/]+={0,2}( [^\\r\\n]{0,255})?$",
+      "examples": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial alice@win-alice-01"]
+    },
+    "ConnectionMode": {
+      "type": "string",
+      "description": "DIRECT: headless A connects directly to B. VIA_TRANSPORT_HOP: Windows/GUI initiator connects through a TCP-only transport hop A to B.",
+      "enum": ["DIRECT", "VIA_TRANSPORT_HOP"]
+    },
+    "SubjectType": {
+      "type": "string",
+      "description": "The human or workload on whose behalf access is requested. Distinct from the device that initiates the request.",
+      "enum": ["HUMAN", "SERVICE"]
+    },
+    "ClientType": {
+      "type": "string",
+      "description": "Registered client capability. Only GUI clients are approval-capable; Linux headless is not.",
+      "enum": ["WINDOWS_GUI", "LINUX_GUI", "LINUX_HEADLESS", "ANDROID_GUI"]
+    },
+    "AppContext": {
+      "type": "string",
+      "description": "Application context that triggered the connection, e.g. vscode, cmd, powershell, wsl, ssh. Use 'unknown' when the context cannot be determined.",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "examples": ["vscode", "cmd", "powershell", "wsl", "ssh", "unknown"]
+    },
+    "AppContextSource": {
+      "type": "string",
+      "description": "How App_Context was obtained. DECLARED is supplied by the caller, PROCESS_TREE is inferred by bwssh, UNAVAILABLE means degraded audit.",
+      "enum": ["DECLARED", "PROCESS_TREE", "UNAVAILABLE"]
+    },
+    "Platform": {
+      "type": "string",
+      "enum": ["LINUX", "WINDOWS", "MACOS", "OTHER"]
+    },
+    "RequestStatus": {
+      "type": "string",
+      "description": "Certificate request lifecycle. Only ISSUED carries a certificate; DENIED, EXPIRED, CANCELLED and FAILED are terminal.",
+      "enum": ["PENDING", "APPROVED", "ISSUED", "DENIED", "EXPIRED", "CANCELLED", "FAILED"]
+    },
+    "ApprovalDecision": {
+      "type": "string",
+      "enum": ["APPROVE", "DENY"]
+    },
+    "AuthMethod": {
+      "type": "string",
+      "description": "Human approval / authentication method. WINDOWS_HELLO is the expected default for bwssh. LOCAL_GRANT is CA-generated auto-sign audit only and MUST NOT be sent by clients in ApprovalDecisionRequest.approver.auth_method.",
+      "enum": ["WINDOWS_HELLO", "FIDO2", "TPM", "PASSWORD", "SSO", "LOCAL_GRANT"]
+    },
+    "CAKeyStatus": {
+      "type": "string",
+      "description": "ACTIVE signs and verifies; DEPRECATED verifies only until grace_period_ends_at; REVOKED must be removed immediately.",
+      "enum": ["ACTIVE", "DEPRECATED", "REVOKED"]
+    },
+    "RiskLevel": {
+      "type": "string",
+      "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+    },
+    "IPResolution": {
+      "type": "string",
+      "description": "How the audit IP was reconciled between client-declared and server-observed values.",
+      "enum": [
+        "MATCH",
+        "OBSERVED_PUBLIC_OVER_PRIVATE",
+        "DECLARED_PUBLIC_OVER_OBSERVED_PRIVATE",
+        "VPN_EGRESS_RESOLVED",
+        "AMBIGUOUS",
+        "DECLARED_ONLY"
+      ]
+    },
+    "IPClass": {
+      "type": "string",
+      "enum": ["PRIVATE", "PUBLIC", "VPN", "UNKNOWN"]
+    },
+    "RiskFlag": {
+      "type": "string",
+      "description": "Machine-readable risk indicators rendered by bwssh.",
+      "enum": [
+        "APP_CONTEXT_UNAVAILABLE",
+        "UNKNOWN_APP_CONTEXT",
+        "FIRST_SEEN_TARGET",
+        "SOURCE_IP_MISMATCH",
+        "IP_AMBIGUOUS",
+        "TTL_ABOVE_POLICY_DEFAULT",
+        "ATTESTATION_MISSING",
+        "PUBLIC_KEY_REUSED",
+        "UNUSUAL_TIME_OF_DAY"
+      ]
+    },
+    "DeviceRef": {
+      "type": "object",
+      "title": "DeviceRef",
+      "description": "Endpoint identity. device_uuid is audit metadata and MUST NOT be copied into certificate principals.",
+      "additionalProperties": false,
+      "required": ["device_uuid", "hostname", "ip"],
+      "properties": {
+        "device_uuid": { "$ref": "#/$defs/Uuid" },
+        "hostname": { "$ref": "#/$defs/Hostname" },
+        "ip": { "$ref": "#/$defs/IpAddress" },
+        "platform": { "$ref": "#/$defs/Platform" },
+        "client_type": { "$ref": "#/$defs/ClientType" },
+        "approval_capable": {
+          "type": "boolean",
+          "description": "True only for registered GUI clients that may receive approval prompts."
+        }
+      }
+    },
+    "SubjectRef": {
+      "type": "object",
+      "title": "SubjectRef",
+      "description": "The human or workload behind a request. Subject_UUID is stable (IdP subject/object ID or CA-local account UUID); it is not a device UUID.",
+      "additionalProperties": false,
+      "required": ["subject_uuid", "subject_account", "subject_type"],
+      "properties": {
+        "subject_uuid": { "$ref": "#/$defs/Uuid" },
+        "subject_account": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "UPN, sAMAccountName, service account name, or CA-local account name.",
+          "examples": ["alice@corp.example.com", "svc_deploy"]
+        },
+        "subject_type": { "$ref": "#/$defs/SubjectType" },
+        "display_name": { "type": "string", "maxLength": 256 },
+        "owner_subject_uuid": {
+          "anyOf": [
+            { "$ref": "#/$defs/Uuid" },
+            { "type": "null" }
+          ],
+          "description": "Owner for SERVICE subjects; null for HUMAN subjects."
+        }
+      }
+    },
+    "Attestation": {
+      "type": "object",
+      "title": "Attestation",
+      "description": "Optional signature over the canonical request payload, produced by the Windows agent or TransportHop agent. Binds App_Context and initiator identity to a nonce.",
+      "additionalProperties": false,
+      "required": ["signer", "signature", "signed_at", "nonce", "payload_sha256"],
+      "properties": {
+        "signer": {
+          "type": "string",
+          "description": "Signing principal type. TRANSPORT_HOP_AGENT is the v1 name; the legacy Forwarder term is not part of this contract.",
+          "enum": ["WINDOWS_AGENT", "TRANSPORT_HOP_AGENT", "CLI"]
+        },
+        "key_id": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Identifier of the signing key (public key is resolved out-of-band)."
+        },
+        "signature": {
+          "type": "string",
+          "description": "Base64-encoded signature over the canonical payload hash.",
+          "contentEncoding": "base64",
+          "minLength": 16,
+          "maxLength": 16384
+        },
+        "signed_at": { "$ref": "#/$defs/Timestamp" },
+        "nonce": {
+          "type": "string",
+          "description": "Base64-encoded single-use nonce chosen by the CA or the platform.",
+          "contentEncoding": "base64",
+          "minLength": 8,
+          "maxLength": 256
+        },
+        "payload_sha256": {
+          "type": "string",
+          "description": "Hex SHA-256 of the canonical JSON payload.",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "RiskAssessment": {
+      "type": "object",
+      "title": "RiskAssessment",
+      "additionalProperties": false,
+      "required": ["level", "flags"],
+      "properties": {
+        "level": { "$ref": "#/$defs/RiskLevel" },
+        "flags": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RiskFlag" },
+          "uniqueItems": true,
+          "maxItems": 32
+        }
+      }
+    }
+  }
+}

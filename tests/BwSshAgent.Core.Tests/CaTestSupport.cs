@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using BwSshAgent.Core.Ca;
 using BwSshAgent.Core.Credentials;
@@ -201,6 +202,7 @@ internal sealed class FakeCaServer : IDisposable
     private readonly string _requestId = Guid.NewGuid().ToString("D");
     private string? _issuedLine;
     private Queue<string> _statuses = new();
+    private ECParameters? _devicePublicKey;
 
     public FakeCaServer(string directory)
     {
@@ -229,6 +231,10 @@ internal sealed class FakeCaServer : IDisposable
     public string? EnrollmentDeviceUuidOverride { get; set; }
     public (HttpStatusCode Status, string Code)? CertificateRequestProblem { get; set; }
     public int TransientCertificateFailures { get; set; }
+    public (HttpStatusCode Status, string Code)? AuditProblem { get; set; }
+    public int AuditTransientFailures { get; set; }
+    public List<CaAuditEventBatch> AuditBatches { get; } = [];
+    public bool AuditSignatureValid { get; private set; } = true;
 
     public int EnrollCount { get; private set; }
     public int CertificateRequestCount { get; private set; }
@@ -278,6 +284,11 @@ internal sealed class FakeCaServer : IDisposable
         var csr = DeviceCsr.ParseAndVerify(pending.CsrPem);
         var bcPublic = DeviceCsr.PublicKey(csr);
         var encoded = bcPublic.Q.GetEncoded(false);
+        _devicePublicKey = new ECParameters
+        {
+            Curve = ECCurve.NamedCurves.nistP256,
+            Q = new ECPoint { X = encoded[1..33], Y = encoded[33..65] },
+        };
         using var deviceKey = ECDsa.Create(new ECParameters
         {
             Curve = ECCurve.NamedCurves.nistP256,
@@ -328,11 +339,70 @@ internal sealed class FakeCaServer : IDisposable
         {
             return RequestCertificate(body);
         }
+        if (path == "/v1/audit/events")
+        {
+            return UploadAuditBatch(body, headers);
+        }
         if (path.StartsWith("/v1/certificates/", StringComparison.Ordinal))
         {
             return PollStatus(request);
         }
         return new HttpResponseMessage(HttpStatusCode.NotFound);
+    }
+
+    private HttpResponseMessage UploadAuditBatch(
+        string body,
+        Dictionary<string, string> headers)
+    {
+        if (AuditTransientFailures > 0)
+        {
+            AuditTransientFailures--;
+            return Problem(HttpStatusCode.ServiceUnavailable, "SERVICE_UNAVAILABLE", "try later");
+        }
+        if (AuditProblem is { } problem)
+        {
+            return Problem(problem.Status, problem.Code, "audit rejected");
+        }
+        if (!headers.TryGetValue("Idempotency-Key", out var idempotency) ||
+            idempotency.Length is < 16 or > 128)
+        {
+            return Problem(HttpStatusCode.BadRequest, "VALIDATION_FAILED", "missing Idempotency-Key");
+        }
+        CaAuditEventBatch batch;
+        try
+        {
+            batch = JsonSerializer.Deserialize<CaAuditEventBatch>(body, CaAuditJson.Options)
+                    ?? throw new JsonException("empty batch");
+        }
+        catch (JsonException)
+        {
+            return Problem(HttpStatusCode.BadRequest, "VALIDATION_FAILED", "malformed batch");
+        }
+        if (batch.BatchId != idempotency)
+        {
+            return Problem(HttpStatusCode.BadRequest, "VALIDATION_FAILED", "Idempotency-Key mismatch");
+        }
+        try
+        {
+            using var key = _devicePublicKey is { } parameters ? ECDsa.Create(parameters) : null;
+            AuditSignatureValid = key != null && CaAuditSigner.Verify(batch, key);
+        }
+        catch (CryptographicException)
+        {
+            AuditSignatureValid = false;
+        }
+        if (!AuditSignatureValid)
+        {
+            return Problem(HttpStatusCode.UnprocessableEntity, "VALIDATION_FAILED", "signature invalid");
+        }
+        AuditBatches.Add(batch);
+        return Json((HttpStatusCode)202, new JsonObject
+        {
+            ["batch_id"] = batch.BatchId,
+            ["accepted"] = batch.Events.Count,
+            ["duplicates"] = 0,
+            ["rejected"] = new JsonArray(),
+        });
     }
 
     private HttpResponseMessage Enroll(string body)
