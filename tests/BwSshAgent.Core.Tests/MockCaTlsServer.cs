@@ -88,8 +88,14 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             _root, DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1),
             RandomNumberGenerator.GetBytes(8));
         using var serverWithKey = createdServer.CopyWithPrivateKey(serverKey);
+        // SChannel cannot use ephemeral CNG keys for a TLS server certificate. On Windows the key goes
+        // into a temporary current-user container (not PersistKeySet) owned by this test process; on
+        // other platforms it stays ephemeral. This is the mock CA's key, never the client's.
+        var serverFlags = OperatingSystem.IsWindows()
+            ? X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable
+            : X509KeyStorageFlags.EphemeralKeySet;
         _serverCertificate = X509CertificateLoader.LoadPkcs12(
-            serverWithKey.Export(X509ContentType.Pfx), null, X509KeyStorageFlags.EphemeralKeySet);
+            serverWithKey.Export(X509ContentType.Pfx), null, serverFlags);
         // Send the pinned root as part of the handshake so the client can build the custom-root chain.
         _serverContext = SslStreamCertificateContext.Create(
             _serverCertificate, new X509Certificate2Collection(_root), offline: true);
