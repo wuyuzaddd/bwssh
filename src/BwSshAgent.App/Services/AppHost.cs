@@ -4,6 +4,7 @@ using BwSshAgent.Core.Updates;
 using BwSshAgent.Core;
 using BwSshAgent.Core.Approval;
 using BwSshAgent.Core.Audit;
+using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Native;
 using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
@@ -28,9 +29,10 @@ public sealed class AppHost
         Desktop = SessionDesktop.Current();
         Settings = AppSettings.Load();
         Session = new VaultSession();
+        Credentials = new BitwardenCredentialProvider(Session);
         Accounts = new AccountManager(Session);
         Audit = new AuditLog();
-        Agent = new AgentService(Session, () => Settings, Audit);
+        Agent = new AgentService(Credentials, () => Settings, Audit);
         Pipe = new AgentPipeServer(Agent, Settings.PipeName);
         OnDemand = new OnDemandLaunch();
         Toasts = new ToastPresenter(this);
@@ -44,6 +46,9 @@ public sealed class AppHost
     public string Desktop { get; }
     public AppSettings Settings { get; }
     public VaultSession Session { get; }
+
+    /// <summary>Credential backend AgentService signs with; T2 replaces this with a CA provider when Mode=CA.</summary>
+    public ICredentialProvider Credentials { get; }
     public AccountManager Accounts { get; }
     public AuditLog Audit { get; }
     public AgentService Agent { get; }

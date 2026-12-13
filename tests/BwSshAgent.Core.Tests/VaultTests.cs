@@ -4,6 +4,7 @@ using System.Text;
 using BwSshAgent.Core.Approval;
 using BwSshAgent.Core.Audit;
 using BwSshAgent.Core.Bitwarden;
+using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Crypto;
 using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
@@ -167,7 +168,7 @@ public class ApprovalPolicyTests
         TestEnv.ResetAppData();
         var (session, _, _) = await VaultTests.LoggedInSessionAsync();
         var settings = new AppSettings { PromptMode = mode };
-        var agent = new AgentService(session, () => settings, new AuditLog());
+        var agent = new AgentService(new BitwardenCredentialProvider(session), () => settings, new AuditLog());
         var presenter = new FakePresenter();
         agent.Presenter = presenter;
         return (agent, presenter, session, settings, session.PublicKeys.Single());

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using BwSshAgent.Core.Audit;
+using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Native;
 using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
@@ -64,7 +65,7 @@ public interface IApprovalPresenter
 /// </summary>
 public sealed class AgentService : IAgentHandler
 {
-    private readonly VaultSession _session;
+    private readonly ICredentialProvider _provider;
     private readonly Func<AppSettings> _settings;
     private readonly AuditLog _audit;
     private readonly ConcurrentDictionary<string, PendingApproval> _pending = new();
@@ -73,13 +74,13 @@ public sealed class AgentService : IAgentHandler
     private readonly Dictionary<string, DateTimeOffset> _grants = new();
     private int _nextId;
 
-    public AgentService(VaultSession session, Func<AppSettings> settings, AuditLog audit)
+    public AgentService(ICredentialProvider provider, Func<AppSettings> settings, AuditLog audit)
     {
-        _session = session;
+        _provider = provider;
         _settings = settings;
         _audit = audit;
-        _session.Unlocked += OnUnlocked;
-        _session.LockedOrLoggedOut += OnLocked;
+        _provider.Unlocked += OnUnlocked;
+        _provider.LockedOrLoggedOut += OnLocked;
     }
 
     public IApprovalPresenter? Presenter { get; set; }
@@ -112,29 +113,29 @@ public sealed class AgentService : IAgentHandler
 
     public async Task<IReadOnlyList<AgentIdentity>> ListAsync(AgentClient client, CancellationToken ct)
     {
-        if (_session.State == VaultState.LoggedOut)
+        if (_provider.State == CredentialState.LoggedOut)
         {
             return [];
         }
-        var keys = _session.PublicKeys;
-        if (keys.Count == 0 && !_session.HasEverUnlocked && _session.State == VaultState.Locked)
+        var keys = _provider.PublicKeys;
+        if (keys.Count == 0 && !_provider.HasEverUnlocked && _provider.State == CredentialState.Locked)
         {
             // Nothing cached yet (first run): ask the user to unlock, like Bitwarden's list approval.
-            var unlocked = WaitForUnlockAsync(TimeSpan.FromSeconds(_settings().ApprovalTimeoutSeconds), ct);
+            var unlocked = _provider.WaitForReadyAsync(TimeSpan.FromSeconds(_settings().ApprovalTimeoutSeconds), ct);
             Presenter?.ShowListUnlockRequired(DescribeChain(client.Chain));
             await unlocked;
-            keys = _session.PublicKeys;
+            keys = _provider.PublicKeys;
         }
         return keys.Select(k => new AgentIdentity(k.Blob, k.Name)).ToList();
     }
 
     public async Task<byte[]?> SignAsync(AgentClient client, SignRequest request, CancellationToken ct)
     {
-        if (_session.State == VaultState.LoggedOut)
+        if (_provider.State == CredentialState.LoggedOut)
         {
             return null;
         }
-        var key = _session.FindPublicKey(request.KeyBlob);
+        var key = _provider.FindPublicKey(request.KeyBlob);
         if (key == null)
         {
             return null;
@@ -153,7 +154,7 @@ public sealed class AgentService : IAgentHandler
 
         var settings = _settings();
         Resolution resolution;
-        if (_session.State == VaultState.Unlocked && TryAutoApprove(pending, settings) is { } auto)
+        if (_provider.State == CredentialState.Unlocked && TryAutoApprove(pending, settings) is { } auto)
         {
             resolution = auto;
         }
@@ -173,7 +174,7 @@ public sealed class AgentService : IAgentHandler
         string? failure = null;
         try
         {
-            signature = _session.Sign(key.CipherId, request.Data, request.Flags);
+            signature = _provider.Sign(key.CipherId, request.Data, request.Flags);
             if (signature == null)
             {
                 failure = L.T("签名失败（密码库已锁定或密钥不可用）", "Signing failed (vault locked or key unavailable)");
@@ -215,7 +216,7 @@ public sealed class AgentService : IAgentHandler
         _pending[p.Id] = p;
         try
         {
-            if (_session.State == VaultState.Unlocked)
+            if (_provider.State == CredentialState.Unlocked)
             {
                 Presenter?.ShowApproval(p, settings.GrantMinutes);
             }
@@ -316,14 +317,6 @@ public sealed class AgentService : IAgentHandler
             p.Completion.TrySetResult(Resolution.Denied);
         }
         GrantsChanged?.Invoke();
-    }
-
-    private Task WaitForUnlockAsync(TimeSpan timeout, CancellationToken ct)
-    {
-        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        void Handler() => tcs.TrySetResult();
-        _session.Unlocked += Handler;
-        return Task.WhenAny(tcs.Task, Task.Delay(timeout, ct)).ContinueWith(_ => _session.Unlocked -= Handler, TaskScheduler.Default);
     }
 
     private void Remember(PendingApproval p, Resolution resolution, AppSettings settings)
