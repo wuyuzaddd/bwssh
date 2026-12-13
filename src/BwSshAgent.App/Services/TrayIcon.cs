@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using BwSshAgent.Core;
+using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Security;
 
 namespace BwSshAgent.App.Services;
@@ -72,19 +73,36 @@ public sealed class TrayIcon : IDisposable
             return;
         }
         var session = _host.Session;
-        var status = session.State switch
+        var unlocked = _host.Credentials.State == CredentialState.Unlocked;
+        string status;
+        if (_host.ModeError != null)
         {
-            VaultState.Unlocked => L.T($"已解锁 · {session.PublicKeys.Count} 个密钥", $"Unlocked · {session.PublicKeys.Count} keys"),
-            VaultState.Locked => L.T("已锁定", "Locked"),
-            _ => L.T("未登录", "Signed out"),
-        };
+            status = L.T("配置错误", "Configuration error");
+        }
+        else if (_host.IsCaMode)
+        {
+            status = _host.Ca is { EnrollmentRequired: true }
+                ? L.T("CA 未注册", "CA not enrolled")
+                : unlocked
+                    ? L.T($"CA 已启用 · {_host.Credentials.PublicKeys.Count} 张证书", $"CA enabled · {_host.Credentials.PublicKeys.Count} certificate(s)")
+                    : L.T("CA 已锁定", "CA locked");
+        }
+        else
+        {
+            status = session.State switch
+            {
+                VaultState.Unlocked => L.T($"已解锁 · {session.PublicKeys.Count} 个密钥", $"Unlocked · {session.PublicKeys.Count} keys"),
+                VaultState.Locked => L.T("已锁定", "Locked"),
+                _ => L.T("未登录", "Signed out"),
+            };
+        }
         if (_host.Pipe.State == Core.Ssh.PipeState.Busy)
         {
             status += L.T(" · 管道被占用", " · pipe in use");
         }
         var data = NewData();
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        data.hIcon = session.State == VaultState.Unlocked ? _iconUnlocked : _iconLocked;
+        data.hIcon = unlocked ? _iconUnlocked : _iconLocked;
         data.szTip = Truncate("bwssh · " + status, 127);
         if (!_added)
         {
@@ -159,15 +177,32 @@ public sealed class TrayIcon : IDisposable
         {
             AppendMenuW(menu, MF_STRING, CmdOpen, L.T("打开 bwssh", "Open bwssh"));
             AppendMenuW(menu, MF_SEPARATOR, 0, null);
-            if (session.State == VaultState.Unlocked)
+            if (_host.IsCaMode)
             {
-                AppendMenuW(menu, MF_STRING, CmdLock, L.T("立即锁定", "Lock now"));
+                if (_host.Credentials.State == CredentialState.Unlocked)
+                {
+                    AppendMenuW(menu, MF_STRING, CmdLock, L.T("立即锁定（销毁证书）", "Lock now (destroy certificates)"));
+                }
+                else
+                {
+                    AppendMenuW(menu, MF_STRING, CmdUnlock, _host.Ca?.EnrollmentRequired == false
+                        ? L.T("重新启用 CA 签名", "Re-enable CA signing")
+                        : L.T("需要注册设备…", "Enrollment needed…"));
+                }
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, CmdSync, L.T("立即同步", "Sync now"));
             }
-            else if (session.State == VaultState.Locked)
+            else
             {
-                AppendMenuW(menu, MF_STRING, CmdUnlock, session.Hello.IsEnrolled ? L.T("使用 Windows Hello 解锁", "Unlock with Windows Hello") : L.T("解锁…", "Unlock…"));
+                if (session.State == VaultState.Unlocked)
+                {
+                    AppendMenuW(menu, MF_STRING, CmdLock, L.T("立即锁定", "Lock now"));
+                }
+                else if (session.State == VaultState.Locked)
+                {
+                    AppendMenuW(menu, MF_STRING, CmdUnlock, session.Hello.IsEnrolled ? L.T("使用 Windows Hello 解锁", "Unlock with Windows Hello") : L.T("解锁…", "Unlock…"));
+                }
+                AppendMenuW(menu, session.State == VaultState.LoggedOut ? MF_STRING | MF_GRAYED : MF_STRING, CmdSync, L.T("立即同步", "Sync now"));
             }
-            AppendMenuW(menu, session.State == VaultState.LoggedOut ? MF_STRING | MF_GRAYED : MF_STRING, CmdSync, L.T("立即同步", "Sync now"));
             AppendMenuW(menu, _host.Agent.ActiveGrants.Count > 0 ? MF_STRING : MF_STRING | MF_GRAYED, CmdRevoke, L.T("撤销所有临时授权", "Revoke all temporary approvals"));
             AppendMenuW(menu, MF_SEPARATOR, 0, null);
             AppendMenuW(menu, MF_STRING, CmdExit, L.T("退出", "Exit"));
@@ -185,7 +220,14 @@ public sealed class TrayIcon : IDisposable
                     _host.Lock(L.T("手动锁定", "manual lock"));
                     break;
                 case CmdUnlock:
-                    if (session.Hello.IsEnrolled)
+                    if (_host.IsCaMode)
+                    {
+                        if (!_host.UnlockCa())
+                        {
+                            _host.ShowMainWindow();
+                        }
+                    }
+                    else if (session.Hello.IsEnrolled)
                     {
                         _ = UnlockWithHelloAsync();
                     }

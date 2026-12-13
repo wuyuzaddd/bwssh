@@ -1,7 +1,7 @@
 using BwSshAgent.App.Services;
 using BwSshAgent.App.Views;
+using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Native;
-using BwSshAgent.Core.Security;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media.Animation;
@@ -57,11 +57,12 @@ public sealed partial class MainWindow : Window
 
     private void NavigateForState()
     {
-        var target = _host.Session.State switch
+        var page = AppNavigationPolicy.Target(_host.Backend, _host.ModeError, _host.Session.State, _forceLogin);
+        var target = page switch
         {
-            _ when _forceLogin => typeof(LoginPage),
-            VaultState.LoggedOut => typeof(LoginPage),
-            VaultState.Locked => typeof(UnlockPage),
+            AppStartupPage.Login => typeof(LoginPage),
+            AppStartupPage.Unlock => typeof(UnlockPage),
+            AppStartupPage.ConfigurationError => typeof(ConfigurationErrorPage),
             _ => typeof(ShellPage),
         };
         if (RootFrame.Content?.GetType() == target)

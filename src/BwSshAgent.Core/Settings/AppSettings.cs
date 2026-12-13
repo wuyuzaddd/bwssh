@@ -89,6 +89,9 @@ public sealed class AppSettings
     public int SyncIntervalMinutes { get; set; } = 30;
     public string PipeName { get; set; } = "openssh-ssh-agent";
 
+    /// <summary>MDM manifest file that configures CA mode; empty until an administrator provisions it.</summary>
+    public string CaManifestPath { get; set; } = "";
+
     public static AppSettings Load()
     {
         try

@@ -1,5 +1,8 @@
 using BwSshAgent.Core;
 using BwSshAgent.App.Services;
+using BwSshAgent.Core.Ca;
+using BwSshAgent.Core.Credentials;
+using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
 using BwSshAgent.Core.Ssh;
 using Microsoft.UI.Xaml;
@@ -14,6 +17,7 @@ public sealed class KeyRow
     public required string Name { get; init; }
     public required string Detail { get; init; }
     public required string PublicKeyLine { get; init; }
+    public Visibility MenuVisibility { get; init; } = Visibility.Visible;
 }
 
 public sealed partial class KeysPage : Page, IRefreshable
@@ -24,7 +28,7 @@ public sealed partial class KeysPage : Page, IRefreshable
     public KeysPage()
     {
         InitializeComponent();
-        InfoBars.CollapseWhenClosed(ReauthBar, PipeBar, SyncErrorBar, DecryptBar, ActionBar);
+        InfoBars.CollapseWhenClosed(ReauthBar, CaBar, PipeBar, SyncErrorBar, DecryptBar, ActionBar);
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -39,9 +43,15 @@ public sealed partial class KeysPage : Page, IRefreshable
         {
             return;
         }
+        var caMode = Host.IsCaMode;
         var session = Host.Session;
         var account = session.Account;
-        AccountText.Text = account == null ? "" : $"{account.Email} · {account.Environment.DisplayName}";
+        var provider = Host.Credentials;
+        AccountText.Text = caMode
+            ? Host.Ca is { EnrollmentRequired: false } ca
+                ? L.T($"CA 模式 · 设备 {ca.DeviceUuid}", $"CA mode · device {ca.DeviceUuid}")
+                : L.T("CA 模式 · 设备尚未注册", "CA mode · device not enrolled")
+            : account == null ? "" : $"{account.Email} · {account.Environment.DisplayName}";
 
         PipeText.Text = Host.Pipe.State switch
         {
@@ -53,40 +63,114 @@ public sealed partial class KeysPage : Page, IRefreshable
         PipeBar.Message = L.T($"占用者：{Host.Pipe.BusyOwner ?? "未知进程"}。请关闭官方 Bitwarden 客户端的 SSH agent，或停止 Windows 的 OpenSSH Authentication Agent 服务，详见“诊断”页。", $"Used by: {Host.Pipe.BusyOwner ?? "unknown process"}. Turn off the SSH agent in the Bitwarden desktop app or stop the Windows OpenSSH Authentication Agent service. See Diagnostics.");
 
         var last = Host.Accounts.LastSync;
+        SyncText.Visibility = caMode ? Visibility.Collapsed : Visibility.Visible;
+        SyncButton.Visibility = caMode ? Visibility.Collapsed : Visibility.Visible;
         SyncText.Text = Host.Accounts.Syncing ? L.T("正在同步…", "Syncing…") :
             last == null ? L.T("尚未同步", "Not synced yet") : L.T($"上次同步：{last.Value.LocalDateTime:yyyy-MM-dd HH:mm:ss}", $"Last sync: {last.Value.LocalDateTime:yyyy-MM-dd HH:mm:ss}");
         SyncButton.IsEnabled = !Host.Accounts.Syncing;
-        SyncErrorBar.IsOpen = Host.Accounts.LastSyncError != null && account?.NeedsReauth != true;
+        SyncErrorBar.IsOpen = !caMode && Host.Accounts.LastSyncError != null && account?.NeedsReauth != true;
         SyncErrorBar.Message = Host.Accounts.LastSyncError ?? "";
-        ReauthBar.IsOpen = account?.NeedsReauth == true;
+        ReauthBar.IsOpen = !caMode && account?.NeedsReauth == true;
         ReauthBar.Message = L.T("登录令牌已失效，暂时无法同步。已缓存的密钥仍然可以使用。", "Your session expired, so syncing is paused. Cached keys still work.");
 
-        ModeText.Text = L.T("批准方式：", "Approval: ") + Host.Settings.PromptMode switch
+        if (caMode)
         {
-            PromptMode.Always => L.T("每次都询问", "Always ask"),
-            PromptMode.RememberUntilLock => L.T("锁定密码库前记住", "Remember until lock"),
-            _ => L.T("从不询问", "Never ask"),
-        };
+            ModeText.Text = L.T("批准：由 CA 在服务端完成，证书签发后本地不再弹出批准提示。",
+                "Approval: decided by the CA; no local prompt is shown once the certificate is issued.");
+        }
+        else
+        {
+            ModeText.Text = L.T("批准方式：", "Approval: ") + Host.Settings.PromptMode switch
+            {
+                PromptMode.Always => L.T("每次都询问", "Always ask"),
+                PromptMode.RememberUntilLock => L.T("锁定密码库前记住", "Remember until lock"),
+                _ => L.T("从不询问", "Never ask"),
+            };
+        }
 
         var errors = session.DecryptErrors;
-        DecryptBar.IsOpen = errors.Count > 0;
+        DecryptBar.IsOpen = !caMode && errors.Count > 0;
         DecryptBar.Message = string.Join("\n", errors);
 
-        var keys = session.PublicKeys;
-        KeysHeader.Text = L.T($"密钥（{keys.Count}）", $"Keys ({keys.Count})");
+        var keys = provider.PublicKeys;
+        KeysHeader.Text = caMode ? L.T($"证书（{keys.Count}）", $"Certificates ({keys.Count})") : L.T($"密钥（{keys.Count}）", $"Keys ({keys.Count})");
+        EmptyText.Text = caMode
+            ? L.T("当前没有 CA 证书。下一次 SSH 连接会按 MDM targets 自动申请（证书只保存在内存中）。",
+                "No CA certificate right now. The next SSH connection requests one according to the MDM targets (certificates live in memory only).")
+            : L.T("密码库里还没有 SSH 密钥。点右上角“添加密钥”生成或导入一把。",
+                "No SSH keys in your vault yet. Use Add key to generate or import one.");
         EmptyText.Visibility = keys.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        AddButton.Visibility = caMode ? Visibility.Collapsed : Visibility.Visible;
+        UnlockButton.Visibility = caMode && provider.State == CredentialState.Locked ? Visibility.Visible : Visibility.Collapsed;
         KeysList.ItemsSource = keys.Select(k => new KeyRow
         {
             CipherId = k.CipherId,
             Name = k.Name,
-            Detail = $"{k.KeyType}  {k.Fingerprint}",
+            Detail = caMode ? DescribeCertificate(k) : $"{k.KeyType}  {k.Fingerprint}",
             PublicKeyLine = k.PublicKeyLine,
+            MenuVisibility = caMode ? Visibility.Collapsed : Visibility.Visible,
         }).ToList();
+
+        RefreshCaBar(caMode);
 
         var names = keys.ToDictionary(k => k.CipherId, k => k.Name, StringComparer.OrdinalIgnoreCase);
         var grants = Host.Agent.ActiveGrants.Select(g => DescribeGrant(g.Identity, g.Expires, names)).ToList();
         GrantsPanel.Visibility = grants.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         GrantsList.ItemsSource = grants;
+    }
+
+    private static string DescribeCertificate(PublicKeyEntry key)
+    {
+        if (key.CertificateValidBefore is not { } expires)
+        {
+            return $"{key.KeyType}  {key.Fingerprint}";
+        }
+        var remaining = expires - DateTimeOffset.Now;
+        var left = remaining <= TimeSpan.Zero
+            ? L.T("已过期", "expired")
+            : remaining.TotalHours >= 1
+                ? L.T($"剩余 {Math.Ceiling(remaining.TotalHours)} 小时", $"{Math.Ceiling(remaining.TotalHours)} h left")
+                : L.T($"剩余 {Math.Max(1, Math.Ceiling(remaining.TotalMinutes))} 分钟", $"{Math.Max(1, Math.Ceiling(remaining.TotalMinutes))} min left");
+        return L.T(
+            $"证书 · 到期 {expires.LocalDateTime:yyyy-MM-dd HH:mm:ss}（{left}） · {key.Fingerprint}",
+            $"Certificate · expires {expires.LocalDateTime:yyyy-MM-dd HH:mm:ss} ({left}) · {key.Fingerprint}");
+    }
+
+    private void RefreshCaBar(bool caMode)
+    {
+        if (!caMode || Host.Ca is not { } ca)
+        {
+            CaBar.IsOpen = false;
+            return;
+        }
+        if (ca.EnrollmentRequired)
+        {
+            CaBar.Severity = InfoBarSeverity.Warning;
+            CaBar.Title = L.T("设备尚未注册", "Device not enrolled");
+            CaBar.Message = L.T("请到“设置”填写 MDM manifest 路径并注册设备。", "Open Settings, set the MDM manifest path and enroll this device.");
+            CaBar.IsOpen = true;
+            return;
+        }
+        var status = ca.Status;
+        CaBar.Severity = status.Phase switch
+        {
+            CaRunPhase.Issuing => InfoBarSeverity.Informational,
+            CaRunPhase.Issued => InfoBarSeverity.Success,
+            CaRunPhase.Denied or CaRunPhase.Expired or CaRunPhase.Failed => InfoBarSeverity.Error,
+            CaRunPhase.EnrollmentRequired => InfoBarSeverity.Warning,
+            _ => InfoBarSeverity.Informational,
+        };
+        CaBar.Title = status.Phase switch
+        {
+            CaRunPhase.Issuing => L.T("正在申请证书", "Requesting a certificate"),
+            CaRunPhase.Issued => L.T("证书已签发", "Certificate issued"),
+            CaRunPhase.Denied => L.T("证书申请被拒绝", "Certificate request denied"),
+            CaRunPhase.Expired => L.T("证书已过期", "Certificate expired"),
+            CaRunPhase.Failed => L.T("证书申请失败", "Certificate request failed"),
+            _ => L.T("CA 状态", "CA status"),
+        };
+        CaBar.Message = ca.LastError ?? status.Message ?? "";
+        CaBar.IsOpen = status.Phase != CaRunPhase.Idle || ca.LastError != null;
     }
 
     private static string DescribeGrant(string identity, DateTimeOffset expires, Dictionary<string, string> names)
@@ -107,6 +191,17 @@ public sealed partial class KeysPage : Page, IRefreshable
     }
 
     private void OnLock(object sender, RoutedEventArgs e) => Host.Lock(L.T("手动锁定", "manual lock"));
+
+    private void OnUnlockCa(object sender, RoutedEventArgs e)
+    {
+        if (!Host.UnlockCa())
+        {
+            ShowAction(InfoBarSeverity.Warning, L.T("无法启用 CA 签名", "Could not enable CA signing"),
+                L.T("设备尚未注册或设备令牌已失效，请到“设置”重新注册。",
+                    "The device is not enrolled or its token expired; re-enroll it in Settings."));
+        }
+        Refresh();
+    }
 
     private void OnRevoke(object sender, RoutedEventArgs e) => Host.Agent.RevokeAllGrants();
 

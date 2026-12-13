@@ -135,6 +135,47 @@ public class CaProcessContextTests
     {
         Assert.Null(CaProcessContext.TryResolve([new ProcessNode(1, "cmd.exe", null, 1, "cmd")]));
     }
+
+    [Fact]
+    public void ProxyJumpOptionAndNoneAreHandled()
+    {
+        var viaOption = CaProcessContext.TryResolve(
+        [
+            new ProcessNode(1, "ssh.exe", null, 1, "ssh.exe -o ProxyJump=jump.corp.example.com alice@prod-db-01"),
+        ]);
+        Assert.NotNull(viaOption);
+        Assert.True(viaOption!.ViaTransportHop);
+        Assert.Equal("jump.corp.example.com", viaOption.JumpHost);
+
+        var disabled = CaProcessContext.TryResolve(
+        [
+            new ProcessNode(1, "ssh.exe", null, 1, "ssh.exe -J none alice@prod-db-01"),
+        ]);
+        Assert.NotNull(disabled);
+        Assert.False(disabled!.ViaTransportHop);
+        Assert.Null(disabled.JumpHost);
+
+        var optionDisabled = CaProcessContext.TryResolve(
+        [
+            new ProcessNode(1, "ssh.exe", null, 1, "ssh.exe -oProxyJump=none alice@prod-db-01"),
+        ]);
+        Assert.NotNull(optionDisabled);
+        Assert.False(optionDisabled!.ViaTransportHop);
+    }
+
+    [Fact]
+    public void ProxyJumpOptionMapsToViaTransportHopOnly()
+    {
+        var context = CaProcessContext.TryResolve(
+        [
+            new ProcessNode(1, "ssh.exe", null, 1, "ssh.exe -o ProxyJump=jump.corp.example.com alice@prod-db-01"),
+        ]);
+        Assert.NotNull(context);
+        var audit = CaTestData.Audit(context);
+        Assert.Equal("VIA_TRANSPORT_HOP", audit.ConnectionMode);
+        Assert.Equal(CaTestData.HopUuid, audit.TransportHopUuid);
+        Assert.Null(CaTestData.Audit(CaTestData.DirectSsh()).TransportHopUuid);
+    }
 }
 
 public class CaProvenanceTests

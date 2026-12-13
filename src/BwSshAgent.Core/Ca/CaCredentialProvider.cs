@@ -6,6 +6,20 @@ using BwSshAgent.Core.Ssh;
 
 namespace BwSshAgent.Core.Ca;
 
+/// <summary>What the CA provider is doing now; the UI renders this as an InfoBar (S9 basic UX).</summary>
+public enum CaRunPhase
+{
+    Idle,
+    Issuing,
+    Issued,
+    Denied,
+    Expired,
+    Failed,
+    EnrollmentRequired,
+}
+
+public sealed record CaRunStatus(CaRunPhase Phase, string? Message, DateTimeOffset? ValidBefore = null);
+
 /// <summary>
 /// CA-mode credential provider. It owns ephemeral Ed25519 keys and certificates only; no private key is
 /// ever persisted. Issuance is single-flight per target/principal set, polling stops on the contract's
@@ -15,6 +29,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 {
     private readonly CaMdmProfile _profile;
     private readonly CaTargetSet _targets;
+    private readonly DeviceIdentityStore _store;
     private readonly Func<CaDeviceIdentity, CaClient> _clientFactory;
     private readonly Func<IReadOnlyList<ProcessNode>, CaSshContext?> _contextResolver;
     private readonly Action<string>? _diagnostics;
@@ -30,6 +45,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private bool _needsEnrollment;
     private bool _disposed;
     private string? _lastError;
+    private volatile CaRunStatus _status = new(CaRunPhase.Idle, null);
 
     public CaCredentialProvider(
         DeviceIdentityStore store,
@@ -44,6 +60,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     {
         _profile = profile;
         _targets = targets;
+        _store = store;
         _clientFactory = clientFactory;
         _contextResolver = contextResolver ?? CaProcessContext.TryResolve;
         _time = timeProvider ?? TimeProvider.System;
@@ -56,6 +73,12 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 
     public event Action? Unlocked;
     public event Action? LockedOrLoggedOut;
+
+    /// <summary>Raised whenever <see cref="Status"/> changes; subscribers must marshal to the UI thread.</summary>
+    public event Action? StatusChanged;
+
+    /// <summary>Current issuance phase for the UI (waiting / issued / denied / expired / failed).</summary>
+    public CaRunStatus Status => _status;
 
     /// <summary>True when MDM must re-enroll (no identity, expired token, or CA rejected the token).</summary>
     public bool EnrollmentRequired
@@ -103,6 +126,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             return [.. _broker.Active().Select(Describe)];
         }
     }
+
+    public bool RequiresLocalApproval => false;
 
     public PublicKeyEntry? FindPublicKey(ReadOnlySpan<byte> blob)
     {
@@ -193,7 +218,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
     }
 
-    /// <summary>Clears the locked state (T77 calls this after the app-level unlock).</summary>
+    /// <summary>Clears the locked state (the app-level unlock action calls this).</summary>
     public void Unlock()
     {
         lock (_gate)
@@ -209,6 +234,33 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 Unlocked?.Invoke();
             }
         }
+        SetStatus(CaRunPhase.Idle, null);
+    }
+
+    /// <summary>
+    /// Re-reads the protected device identity after enrollment and clears the lock/error state.
+    /// Returns false when the store still has no usable identity.
+    /// </summary>
+    public bool ReloadIdentity()
+    {
+        CaDeviceIdentity? identity;
+        lock (_gate)
+        {
+            identity = _store.LoadIdentity();
+            _broker.DestroyAll();
+            DisposeClient();
+            _identity = identity;
+            _needsEnrollment = identity == null;
+            if (identity == null)
+            {
+                return false;
+            }
+            _locked = false;
+            _lastError = null;
+        }
+        SetStatus(CaRunPhase.Idle, null);
+        Unlocked?.Invoke();
+        return true;
     }
 
     /// <summary>Lock/logout: destroys all keys and certificates immediately; signing returns null.</summary>
@@ -224,6 +276,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             _broker.DestroyAll();
             DisposeClient();
         }
+        SetStatus(CaRunPhase.Idle, null);
         LockedOrLoggedOut?.Invoke();
     }
 
@@ -260,7 +313,17 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     }
 
     /// <summary>Drops expired identities and reports whether signing is currently possible.</summary>
-    public int ExpireDue() => _broker.ExpireDue();
+    public int ExpireDue()
+    {
+        var expired = _broker.ExpireDue();
+        if (expired > 0)
+        {
+            SetStatus(CaRunPhase.Expired,
+                L.T("证书已过期，将在下一次 SSH 连接时自动重新签发。",
+                    "The certificate expired; the next SSH connection will request a new one."));
+        }
+        return expired;
+    }
 
     public void Dispose()
     {
@@ -280,13 +343,16 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         string cacheKey)
     {
         using var cts = new CancellationTokenSource(_pollTimeout);
+        SetStatus(CaRunPhase.Issuing,
+            L.T($"正在向 CA 申请 {target.Hostname} 的证书，请稍候…",
+                $"Requesting a certificate for {target.Hostname} from the CA…"));
         try
         {
             return await IssueAsync(ssh, target, principals, cacheKey, cts.Token);
         }
         catch (OperationCanceledException)
         {
-            RecordError($"Certificate issuance timed out for target {target.Hostname}.");
+            RecordError(L.T($"为 {target.Hostname} 申请证书超时。", $"Certificate issuance timed out for target {target.Hostname}."));
             return null;
         }
         catch (CaAuthenticationException ex)
@@ -296,12 +362,20 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
         catch (CaIssuanceException ex)
         {
-            RecordError($"Certificate request for {target.Hostname} ended with {ex.StatusCode}.");
+            RecordError(
+                L.T($"为 {target.Hostname} 的证书请求以 {ex.StatusCode} 结束。",
+                    $"Certificate request for {target.Hostname} ended with {ex.StatusCode}."),
+                ex.StatusCode switch
+                {
+                    CaRequestStatus.Denied => CaRunPhase.Denied,
+                    CaRequestStatus.Expired => CaRunPhase.Expired,
+                    _ => CaRunPhase.Failed,
+                });
             return null;
         }
         catch (CaException ex)
         {
-            RecordError($"Certificate issuance for {target.Hostname} failed: {ex.Message}");
+            RecordError(L.T($"为 {target.Hostname} 申请证书失败：", $"Certificate issuance for {target.Hostname} failed: ") + ex.Message);
             return null;
         }
     }
@@ -384,6 +458,10 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             }
             _lastError = null;
             _diagnostics?.Invoke($"CA issued a certificate for target {target.Hostname}.");
+            SetStatus(CaRunPhase.Issued,
+                L.T($"已为 {target.Hostname} 签发证书，有效期至 {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}。",
+                    $"Issued a certificate for {target.Hostname}, valid until {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}."),
+                installedIdentity.ValidBefore);
             return installedIdentity;
         }
         finally
@@ -479,15 +557,23 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             _broker.DestroyAll();
             DisposeClient();
         }
-        RecordError("CA rejected the device credentials; re-enrollment is required.");
+        _lastError = L.T("CA 拒绝了设备凭据，需要重新注册。", "CA rejected the device credentials; re-enrollment is required.");
         _diagnostics?.Invoke(message);
+        SetStatus(CaRunPhase.EnrollmentRequired, _lastError);
         LockedOrLoggedOut?.Invoke();
     }
 
-    private void RecordError(string message)
+    private void RecordError(string message, CaRunPhase phase = CaRunPhase.Failed)
     {
         _lastError = message;
         _diagnostics?.Invoke(message);
+        SetStatus(phase, message);
+    }
+
+    private void SetStatus(CaRunPhase phase, string? message, DateTimeOffset? validBefore = null)
+    {
+        _status = new CaRunStatus(phase, message, validBefore);
+        StatusChanged?.Invoke();
     }
 
     private void DisposeClient()

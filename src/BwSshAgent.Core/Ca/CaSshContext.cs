@@ -170,7 +170,7 @@ public static class CaProcessContext
                     var eq = value.IndexOf('=');
                     if (eq > 0 && value[..eq].Equals("ProxyJump", StringComparison.OrdinalIgnoreCase))
                     {
-                        jump = value[(eq + 1)..];
+                        jump = NormalizeJump(value[(eq + 1)..]);
                     }
                     continue;
                 }
@@ -192,7 +192,7 @@ public static class CaProcessContext
                         }
                         else if (flag == 'J')
                         {
-                            jump = value;
+                            jump = NormalizeJump(value);
                         }
                         break;
                     }
@@ -209,6 +209,12 @@ public static class CaProcessContext
             : positional.LastOrDefault();
         return (destination, user, port, jump);
     }
+
+    /// <summary><c>-J none</c> / <c>-o ProxyJump=none</c> disables the jump host; it is not a hop.</summary>
+    private static string? NormalizeJump(string? value) =>
+        string.IsNullOrEmpty(value) || value.Equals("none", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : value;
 
     private static string? StripRemotePath(string? destination, string processName)
     {

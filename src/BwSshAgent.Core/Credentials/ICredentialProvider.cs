@@ -24,6 +24,12 @@ public interface ICredentialProvider
 
     IReadOnlyList<PublicKeyEntry> PublicKeys { get; }
 
+    /// <summary>
+    /// False when the backend already authorized this sign operation (CA-mode certificates are approved
+    /// on the CA side), so <see cref="Approval.AgentService"/> must not show a local prompt.
+    /// </summary>
+    bool RequiresLocalApproval { get; }
+
     PublicKeyEntry? FindPublicKey(ReadOnlySpan<byte> blob);
 
     /// <summary>Returns the signature blob, or null when the key is unavailable or the provider is locked.</summary>

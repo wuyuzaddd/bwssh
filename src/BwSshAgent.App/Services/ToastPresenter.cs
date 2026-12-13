@@ -367,9 +367,14 @@ public sealed class ToastPresenter : IApprovalPresenter
         }
     }
 
-    /// <summary>Unlock requested from a prompt: Windows Hello when enrolled, otherwise the unlock window.</summary>
+    /// <summary>Unlock requested from a prompt: CA mode re-enables signing, otherwise Hello or the unlock window.</summary>
     public async Task UnlockFromPromptAsync()
     {
+        if (_host.IsCaMode)
+        {
+            _host.UnlockCa();
+            return;
+        }
         if (_host.Session.State == VaultState.Unlocked)
         {
             return;

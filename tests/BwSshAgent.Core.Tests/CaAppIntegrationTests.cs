@@ -1,0 +1,418 @@
+using System.Security.Cryptography;
+using BwSshAgent.Core.Approval;
+using BwSshAgent.Core.Audit;
+using BwSshAgent.Core.Ca;
+using BwSshAgent.Core.Credentials;
+using BwSshAgent.Core.Native;
+using BwSshAgent.Core.Security;
+using BwSshAgent.Core.Settings;
+using BwSshAgent.Core.Ssh;
+using BwSshAgent.Core.Storage;
+
+namespace BwSshAgent.Core.Tests;
+
+/// <summary>
+/// S9 wiring: ListAsync is the pre-auth hook that issues a CA certificate, the resulting identity signs
+/// through the real AgentService, and a lock destroys it again.
+/// </summary>
+public class CaAgentIntegrationTests
+{
+    private sealed class RecordingPresenter : IApprovalPresenter
+    {
+        public int Calls { get; private set; }
+
+        public void ShowApproval(PendingApproval request, int grantMinutes) => Calls++;
+
+        public void ShowUnlockRequired(PendingApproval request) => Calls++;
+
+        public void ShowListUnlockRequired(string processChain) => Calls++;
+
+        public void Dismiss(PendingApproval request) => Calls++;
+    }
+
+    private sealed class Harness : IDisposable
+    {
+        private Harness(
+            CaTempDirectory dir,
+            FakeCaServer ca,
+            CaCredentialProvider provider,
+            AgentService agent,
+            RecordingPresenter presenter)
+        {
+            Dir = dir;
+            Ca = ca;
+            Provider = provider;
+            Agent = agent;
+            Presenter = presenter;
+        }
+
+        public CaTempDirectory Dir { get; }
+        public FakeCaServer Ca { get; }
+        public CaCredentialProvider Provider { get; }
+        public AgentService Agent { get; }
+        public RecordingPresenter Presenter { get; }
+
+        public AgentClient Client { get; } = new()
+        {
+            Pid = 4242,
+            Chain =
+            [
+                new ProcessNode(4242, "ssh.exe", @"C:\Windows\System32\OpenSSH\ssh.exe", 3,
+                    "ssh.exe alice@prod-db-01"),
+                new ProcessNode(4241, "code.exe", @"C:\Program Files\Microsoft VS Code\code.exe", 2, "code"),
+            ],
+        };
+
+        public static async Task<Harness> CreateAsync()
+        {
+            TestEnv.ResetAppData();
+            var dir = new CaTempDirectory();
+            var ca = new FakeCaServer(dir.Path);
+            var store = new DeviceIdentityStore(Path.Combine(dir.Path, "store"), new TestSecretProtector());
+            using (var enrollmentClient = ca.CreateClient())
+            {
+                await new CaEnrollmentService(enrollmentClient, store).EnrollAsync(
+                    CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), default);
+            }
+            var provider = new CaCredentialProvider(
+                store,
+                CaTestData.Profile(),
+                CaTestData.Targets(),
+                ca.ClientFactory(),
+                timeProvider: new MutableTimeProvider(),
+                pollTimeout: TimeSpan.FromSeconds(10));
+            var settings = new AppSettings
+            {
+                PromptMode = PromptMode.Always,
+                ApprovalTimeoutSeconds = 15,
+            };
+            var presenter = new RecordingPresenter();
+            var agent = new AgentService(provider, () => settings, new AuditLog()) { Presenter = presenter };
+            return new Harness(dir, ca, provider, agent, presenter);
+        }
+
+        public void Dispose()
+        {
+            Provider.Dispose();
+            Ca.Dispose();
+            Dir.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task ListIssuesACertificateAndSignsWithoutALocalPrompt()
+    {
+        using var harness = await Harness.CreateAsync();
+
+        var identities = await harness.Agent.ListAsync(harness.Client, default);
+        var identity = Assert.Single(identities);
+        Assert.Equal(1, harness.Ca.CertificateRequestCount);
+
+        var entry = Assert.Single(harness.Provider.PublicKeys);
+        Assert.NotNull(entry.CertificateValidBefore);
+        Assert.EndsWith("-cert-v01@openssh.com", entry.KeyType);
+        Assert.Equal(entry.Blob, identity.Blob);
+
+        var data = RandomNumberGenerator.GetBytes(48);
+        var request = new SignRequest
+        {
+            KeyBlob = identity.Blob,
+            Data = data,
+            Kind = SignKind.SshAuth,
+            HostFingerprint = "SHA256:fake",
+        };
+        var signature = await harness.Agent.SignAsync(harness.Client, request, default);
+
+        Assert.NotNull(signature);
+        var certificate = OpenSshCertificate.Parse($"{entry.KeyType} {entry.BlobBase64}");
+        Assert.True(SshKeyUtil.Verify(certificate.KeyBlob, signature!, data));
+        Assert.Equal(0, harness.Presenter.Calls);
+        Assert.Equal(["deploy"], certificate.Principals);
+    }
+
+    [Fact]
+    public async Task ListAfterLockReturnsNoIdentitiesAndSigningFailsClosed()
+    {
+        using var harness = await Harness.CreateAsync();
+        var identities = await harness.Agent.ListAsync(harness.Client, default);
+        var identity = Assert.Single(identities);
+        var request = new SignRequest
+        {
+            KeyBlob = identity.Blob,
+            Data = RandomNumberGenerator.GetBytes(32),
+            Kind = SignKind.SshAuth,
+        };
+        Assert.NotNull(await harness.Agent.SignAsync(harness.Client, request, default));
+
+        harness.Provider.Lock();
+
+        Assert.Empty(await harness.Agent.ListAsync(harness.Client, default));
+        Assert.Null(await harness.Agent.SignAsync(harness.Client, request, default));
+        Assert.Empty(harness.Provider.PublicKeys);
+    }
+
+    [Fact]
+    public async Task IssuanceStaysSingleFlightAcrossListCalls()
+    {
+        using var harness = await Harness.CreateAsync();
+        await Task.WhenAll(
+            harness.Agent.ListAsync(harness.Client, default),
+            harness.Agent.ListAsync(harness.Client, default));
+        Assert.Equal(1, harness.Ca.CertificateRequestCount);
+        Assert.Single(harness.Provider.PublicKeys);
+    }
+
+    [Fact]
+    public async Task FailedIssuanceIsSurfacedToTheUiAndDoesNotThrow()
+    {
+        using var harness = await Harness.CreateAsync();
+        harness.Ca.StatusSequence(CaRequestStatus.Denied);
+
+        Assert.Empty(await harness.Agent.ListAsync(harness.Client, default));
+
+        Assert.Equal(CaRunPhase.Denied, harness.Provider.Status.Phase);
+        Assert.Contains(CaRequestStatus.Denied, harness.Provider.LastError);
+        Assert.Contains(CaRequestStatus.Denied, harness.Provider.Status.Message);
+        Assert.Empty(harness.Provider.PublicKeys);
+        Assert.Equal(0, harness.Presenter.Calls);
+    }
+
+    [Fact]
+    public async Task UnknownTargetKeepsTheAgentAliveAndReportsAnError()
+    {
+        using var harness = await Harness.CreateAsync();
+        var provider = harness.Provider;
+        var agent = new AgentService(provider, () => new AppSettings(), new AuditLog());
+        // The default resolver maps the ssh chain to prod-db-01; an unmapped destination must not throw.
+        var unknownClient = new AgentClient
+        {
+            Pid = 77,
+            Chain =
+            [
+                new ProcessNode(77, "ssh.exe", @"C:\Windows\System32\OpenSSH\ssh.exe", 1,
+                    "ssh.exe alice@not-in-mdm"),
+                new ProcessNode(76, "cmd.exe", @"C:\Windows\System32\cmd.exe", 2, "cmd"),
+            ],
+        };
+
+        Assert.Empty(await agent.ListAsync(unknownClient, default));
+        Assert.Equal(0, harness.Ca.CertificateRequestCount);
+        Assert.Contains("not-in-mdm", provider.LastError);
+        Assert.Equal(CaRunPhase.Failed, provider.Status.Phase);
+    }
+}
+
+/// <summary>Mode selection and startup navigation; CA mode must never ask for a Bitwarden login.</summary>
+public class CredentialBackendTests
+{
+    [Fact]
+    public void DefaultModeSelectsBitwarden()
+    {
+        var selection = CredentialBackendSelection.Resolve(new AppSettings());
+        Assert.Equal(CredentialBackend.Bitwarden, selection.Backend);
+        Assert.True(selection.IsValid);
+    }
+
+    [Fact]
+    public void CaModeWithoutAManifestFailsClosed()
+    {
+        var selection = CredentialBackendSelection.Resolve(new AppSettings { Mode = AppMode.CA });
+        Assert.Equal(CredentialBackend.Disabled, selection.Backend);
+        Assert.Contains("manifest", selection.Error);
+    }
+
+    [Fact]
+    public void CaModeWithAManifestPathSelectsTheCaBackend()
+    {
+        var selection = CredentialBackendSelection.Resolve(new AppSettings
+        {
+            Mode = AppMode.CA,
+            CaManifestPath = @"C:\ProgramData\bwssh\manifest.json",
+        });
+        Assert.Equal(CredentialBackend.Ca, selection.Backend);
+        Assert.Null(selection.Error);
+    }
+
+    [Fact]
+    public void UnknownModeNeverFallsBackToBitwarden()
+    {
+        TestEnv.ResetAppData();
+        File.WriteAllText(AppPaths.File("settings.json"), """{"Mode":"FutureMode"}""");
+        var settings = AppSettings.Load();
+        var selection = CredentialBackendSelection.Resolve(settings);
+
+        Assert.False(settings.ModeValid);
+        Assert.Equal(CredentialBackend.Disabled, selection.Backend);
+        Assert.Contains("FutureMode", selection.Error);
+        Assert.NotEqual(CredentialBackend.Bitwarden, selection.Backend);
+    }
+
+    [Theory]
+    [InlineData(VaultState.LoggedOut)]
+    [InlineData(VaultState.Locked)]
+    [InlineData(VaultState.Unlocked)]
+    public void CaModeAlwaysLandsOnTheShell(VaultState vaultState)
+    {
+        Assert.Equal(
+            AppStartupPage.Shell,
+            AppNavigationPolicy.Target(CredentialBackend.Ca, null, vaultState, forceLogin: true));
+    }
+
+    [Fact]
+    public void DisabledBackendShowsTheConfigurationErrorPage()
+    {
+        Assert.Equal(
+            AppStartupPage.ConfigurationError,
+            AppNavigationPolicy.Target(CredentialBackend.Disabled, "unknown mode", VaultState.Unlocked, false));
+        Assert.Equal(
+            AppStartupPage.ConfigurationError,
+            AppNavigationPolicy.Target(CredentialBackend.Ca, "bad manifest", VaultState.Unlocked, false));
+    }
+
+    [Fact]
+    public void BitwardenNavigationIsUnchanged()
+    {
+        Assert.Equal(
+            AppStartupPage.Login,
+            AppNavigationPolicy.Target(CredentialBackend.Bitwarden, null, VaultState.LoggedOut, false));
+        Assert.Equal(
+            AppStartupPage.Unlock,
+            AppNavigationPolicy.Target(CredentialBackend.Bitwarden, null, VaultState.Locked, false));
+        Assert.Equal(
+            AppStartupPage.Shell,
+            AppNavigationPolicy.Target(CredentialBackend.Bitwarden, null, VaultState.Unlocked, false));
+        Assert.Equal(
+            AppStartupPage.Login,
+            AppNavigationPolicy.Target(CredentialBackend.Bitwarden, null, VaultState.Unlocked, forceLogin: true));
+    }
+}
+
+/// <summary>MDM manifest loading and the enrollment trigger used by the Settings page.</summary>
+public class CaRuntimeTests
+{
+    private sealed class Fixture : IDisposable
+    {
+        public required CaTempDirectory Dir { get; init; }
+        public required FakeCaServer Ca { get; init; }
+        public required string ManifestPath { get; init; }
+        public required string TokenPath { get; init; }
+
+        public static Fixture Create(string? digestOverride = null, bool includeToken = true)
+        {
+            var dir = new CaTempDirectory();
+            var ca = new FakeCaServer(dir.Path);
+            var trustPem = ca.TrustPem();
+            var trustPath = Path.Combine(dir.Path, "ca.pem");
+            WriteOwnerOnly(trustPath, trustPem);
+            var targetsPath = Path.Combine(dir.Path, "targets.json");
+            File.WriteAllText(targetsPath, CaTestData.TargetsJson);
+            var tokenPath = Path.Combine(dir.Path, "enroll.token");
+            if (includeToken)
+            {
+                WriteOwnerOnly(tokenPath, System.Text.Encoding.UTF8.GetBytes(ca.EnrollmentToken));
+            }
+            var digest = digestOverride ?? Convert.ToHexString(SHA256.HashData(trustPem)).ToLowerInvariant();
+            var manifestPath = Path.Combine(dir.Path, "manifest.json");
+            File.WriteAllText(manifestPath, $$"""
+            {
+              "ca_base_url": "https://ca.test",
+              "tls_ca_bundle": "ca.pem",
+              "tls_ca_bundle_sha256": "{{digest}}",
+              "targets": "targets.json",
+              "enrollment_token_file": "enroll.token",
+              "hostname": "win-alice-01",
+              "profile": {
+                "subject_uuid": "{{CaTestData.SubjectUuid}}",
+                "subject_account": "alice@corp.example.com",
+                "subject_type": "HUMAN",
+                "initiator_ip": "10.10.20.15",
+                "ttl_seconds": 300
+              }
+            }
+            """);
+            return new Fixture
+            {
+                Dir = dir,
+                Ca = ca,
+                ManifestPath = manifestPath,
+                TokenPath = tokenPath,
+            };
+        }
+
+        private static void WriteOwnerOnly(string path, byte[] bytes)
+        {
+            File.WriteAllBytes(path, bytes);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+        }
+
+        public void Dispose()
+        {
+            Ca.Dispose();
+            Dir.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task EnrollsFromTheManifestAndConsumesTheOneTimeToken()
+    {
+        using var fixture = Fixture.Create();
+        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
+
+        Assert.Equal("https://ca.test/", runtime.Manifest.BaseUrl.ToString());
+        Assert.Equal(CaTestData.TargetUuid, runtime.Targets.Targets.Single().Uuid);
+        Assert.Equal("win-alice-01", runtime.EnrollmentSpec().Hostname);
+        Assert.False(runtime.HasIdentity);
+
+        var identity = await runtime.EnrollAsync(default);
+
+        Assert.True(runtime.HasIdentity);
+        Assert.Equal(1, fixture.Ca.EnrollCount);
+        Assert.False(File.Exists(fixture.TokenPath));
+        Assert.Equal(identity.DeviceUuid, runtime.Store.LoadIdentity()!.DeviceUuid);
+    }
+
+    [Fact]
+    public async Task EnrolledRuntimeCreatesAProviderThatIsReadyToIssue()
+    {
+        using var fixture = Fixture.Create();
+        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
+        await runtime.EnrollAsync(default);
+
+        using var provider = runtime.CreateProvider();
+
+        Assert.False(provider.EnrollmentRequired);
+        Assert.Equal(CredentialState.Unlocked, provider.State);
+        Assert.Empty(provider.PublicKeys); // certificates are issued lazily by the first ListAsync
+    }
+
+    [Fact]
+    public void MissingTokenSourceIsReportedBeforeAnyNetworkCall()
+    {
+        using var fixture = Fixture.Create(includeToken: false);
+        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
+        File.Delete(fixture.TokenPath);
+        // The manifest still points at a token file; enrollment must fail closed when it is absent.
+        Assert.Throws<CaConfigurationException>(() => runtime.TokenSource().Consume());
+    }
+
+    [Fact]
+    public void WrongPinnedDigestIsRejected()
+    {
+        using var fixture = Fixture.Create(digestOverride: new string('0', 64));
+        var ex = Assert.Throws<CaConfigurationException>(() =>
+            CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector()));
+        Assert.Contains("digest", ex.Message);
+    }
+
+    [Fact]
+    public void MissingTrustBundleFailsClosed()
+    {
+        using var fixture = Fixture.Create();
+        File.Delete(Path.Combine(fixture.Dir.Path, "ca.pem"));
+        Assert.Throws<CaConfigurationException>(() =>
+            CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector()));
+    }
+}
