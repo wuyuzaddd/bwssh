@@ -110,7 +110,7 @@ public sealed class AppHost
     /// <summary>Non-null when the configured mode is unknown or its CA configuration is invalid.</summary>
     public string? ModeError => _modeError;
 
-    public CaRuntime? CaRuntime => _caRuntime;
+    public CaRuntime? CaConfig => _caRuntime;
 
     public CaCredentialProvider? Ca => _caProvider;
 

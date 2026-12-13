@@ -359,7 +359,7 @@ public class CaRuntimeTests
     public async Task EnrollsFromTheManifestAndConsumesTheOneTimeToken()
     {
         using var fixture = Fixture.Create();
-        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler);
+        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
 
         Assert.Equal("https://ca.test/", runtime.Manifest.BaseUrl.ToString());
         Assert.Equal(CaTestData.TargetUuid, runtime.Targets.Targets.Single().Uuid);
@@ -378,7 +378,7 @@ public class CaRuntimeTests
     public async Task EnrolledRuntimeCreatesAProviderThatIsReadyToIssue()
     {
         using var fixture = Fixture.Create();
-        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler);
+        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
         await runtime.EnrollAsync(default);
 
         using var provider = runtime.CreateProvider();
@@ -392,7 +392,7 @@ public class CaRuntimeTests
     public void MissingTokenSourceIsReportedBeforeAnyNetworkCall()
     {
         using var fixture = Fixture.Create(includeToken: false);
-        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler);
+        using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
         File.Delete(fixture.TokenPath);
         // The manifest still points at a token file; enrollment must fail closed when it is absent.
         Assert.Throws<CaConfigurationException>(() => runtime.TokenSource().Consume());
@@ -403,7 +403,7 @@ public class CaRuntimeTests
     {
         using var fixture = Fixture.Create(digestOverride: new string('0', 64));
         var ex = Assert.Throws<CaConfigurationException>(() =>
-            CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler));
+            CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector()));
         Assert.Contains("digest", ex.Message);
     }
 
@@ -413,6 +413,6 @@ public class CaRuntimeTests
         using var fixture = Fixture.Create();
         File.Delete(Path.Combine(fixture.Dir.Path, "ca.pem"));
         Assert.Throws<CaConfigurationException>(() =>
-            CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler));
+            CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector()));
     }
 }

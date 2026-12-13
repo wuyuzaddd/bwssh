@@ -44,7 +44,11 @@ public sealed class CaRuntime : IDisposable
         Load(manifestPath, dataDirectory, null);
 
     /// <summary>Test seam: supplies a fake transport for enrollment only.</summary>
-    internal static CaRuntime Load(string manifestPath, string? dataDirectory, HttpMessageHandler? enrollmentHandler)
+    internal static CaRuntime Load(
+        string manifestPath,
+        string? dataDirectory,
+        HttpMessageHandler? enrollmentHandler,
+        ISecretProtector? protector = null)
     {
         if (string.IsNullOrWhiteSpace(manifestPath))
         {
@@ -68,7 +72,7 @@ public sealed class CaRuntime : IDisposable
         return new CaRuntime(
             manifest,
             targets,
-            new DeviceIdentityStore(directory),
+            new DeviceIdentityStore(directory, protector),
             trust,
             Path.GetFullPath(manifestPath),
             directory,
