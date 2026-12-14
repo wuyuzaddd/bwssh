@@ -1,0 +1,183 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json.Nodes;
+using BwSshAgent.Core.Ca;
+using Json.Schema;
+
+namespace BwSshAgent.Core.Tests;
+
+/// <summary>Shared fixtures for the T78 audit tests; no secret ever leaves the temp directory.</summary>
+internal static class AuditTestSupport
+{
+    public const string RequestId = "6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123";
+
+    public static CaAuditContext Context(bool viaHop = false)
+    {
+        var context = CaTestData.Audit();
+        if (!viaHop)
+        {
+            return context;
+        }
+        var hop = CaTestData.Targets().Resolve("prod-db-01", 22, true);
+        return CaProvenance.Build(
+            CaTestData.Profile(), CaTestData.DeviceUuid, "win-alice-01", "WINDOWS",
+            new CaSshContext("prod-db-01", "alice", 22, "bastion-a", "vscode", "PROCESS_TREE"),
+            hop);
+    }
+
+    public static CaAuditEvent Event(int minute = 0, bool viaHop = false)
+    {
+        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        return CaAuditEventFactory.RequestReceived(Context(viaHop), RequestId, ["deploy"], 300, now);
+    }
+
+    public static CaAuditEvent IssuedEvent(int minute = 0)
+    {
+        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        return CaAuditEventFactory.CertificateIssued(
+            Context(), RequestId, Certificate(), 300, now);
+    }
+
+    public static CaIssuedCertificate Certificate() => new()
+    {
+        Certificate = "ssh-ed25519-cert-v01@openssh.com AAAA",
+        CaKeyId = "ca-test",
+        Serial = "42",
+        KeyId = "sshca:" + RequestId,
+        Principals = ["deploy"],
+        ValidAfter = new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero),
+        ValidBefore = new DateTimeOffset(2026, 12, 9, 8, 5, 0, TimeSpan.Zero),
+        FingerprintSha256 = "SHA256:" + new string('A', 43),
+        CertificateType = "user",
+        CertificatePurpose = "STANDARD",
+        IssuedAt = new DateTimeOffset(2026, 12, 9, 8, 0, 1, TimeSpan.Zero),
+    };
+
+
+    /// <summary>Builds a self-contained enrolled identity without the fake CA or ssh-keygen.</summary>
+    public static CaDeviceIdentity Identity(string? deviceUuid = null)
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=bwssh-device", key, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        var uuid = deviceUuid ?? CaTestData.DeviceUuid;
+        return new CaDeviceIdentity
+        {
+            DeviceUuid = uuid,
+            Hostname = "win-alice-01",
+            Platform = "WINDOWS",
+            ClientType = "WINDOWS_GUI",
+            SubjectUuid = CaTestData.SubjectUuid,
+            SubjectAccount = "alice@corp.example.com",
+            ApprovalCapable = true,
+            DeviceToken = "device-" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"),
+            TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(8),
+            RegisteredAt = DateTimeOffset.UtcNow,
+            CaChainPem = [],
+            Pfx = certificate.Export(X509ContentType.Pfx),
+        };
+    }
+
+    public static CaTrustBundle Trust()
+    {
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var request = new CertificateRequest("CN=test-root", key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        using var certificate = request.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        var pem = Encoding.UTF8.GetBytes(certificate.ExportCertificatePem());
+        return CaTrustBundle.FromPem(pem, Convert.ToHexString(SHA256.HashData(pem)).ToLowerInvariant());
+    }
+
+    public static async Task<CaDeviceIdentity> EnrollAsync(FakeCaServer ca, DeviceIdentityStore store)
+    {
+        using var client = ca.CreateClient();
+        return await new CaEnrollmentService(client, store).EnrollAsync(
+            CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), default);
+    }
+
+    public static string OutboxDirectory(CaTempDirectory directory) =>
+        Path.Combine(directory.Path, "outbox");
+
+    public static CaAuditOutbox CreateOutbox(
+        CaTempDirectory directory,
+        TimeProvider? time = null,
+        ISecretProtector? protector = null,
+        int maxEvents = 5000,
+        long maxBytes = 4 << 20,
+        TimeSpan? retention = null,
+        bool plainText = false) =>
+        new(new CaAuditOutboxOptions
+        {
+            Directory = OutboxDirectory(directory),
+            Time = time ?? TimeProvider.System,
+            Protector = protector,
+            PlainText = plainText,
+            MaxEvents = maxEvents,
+            MaxBytes = maxBytes,
+            Retention = retention ?? TimeSpan.FromDays(7),
+        });
+}
+
+/// <summary>Loads the frozen contract schemas copied under <c>contract-schemas/</c>.</summary>
+internal static class AuditSchema
+{
+    private const string BaseUri = "https://contract.local/schemas/";
+    private static readonly IReadOnlyDictionary<string, JsonSchema> Schemas = LoadAll();
+    private static readonly JsonSchema EventSchema = Schemas["audit-event.schema.json"];
+    private static readonly JsonSchema BatchSchema = Schemas["audit-batch.schema.json"];
+    private static readonly JsonSchema ContextSchema = Schemas["audit-context.schema.json"];
+
+    private static Dictionary<string, JsonSchema> LoadAll()
+    {
+        var directory = Path.Combine(AppContext.BaseDirectory, "contract-schemas");
+        var schemas = new Dictionary<string, JsonSchema>(StringComparer.Ordinal);
+        foreach (var file in Directory.GetFiles(directory, "*.schema.json"))
+        {
+            var uri = new Uri(BaseUri + Path.GetFileName(file));
+            var schema = JsonSchema.FromFile(file);
+            SchemaRegistry.Global.Initialize(uri, schema);
+            SchemaRegistry.Global.Register(uri, schema);
+            schemas[Path.GetFileName(file)] = schema;
+        }
+        return schemas;
+    }
+
+    private static void Validate(JsonSchema schema, JsonNode instance, string what)
+    {
+        var result = schema.Evaluate(instance, new EvaluationOptions { OutputFormat = OutputFormat.List });
+        Assert.True(result.IsValid, $"{what} does not match its contract schema: {result}");
+    }
+
+    public static void ValidateEvent(CaAuditEvent e) =>
+        Validate(EventSchema, JsonNode.Parse(Serialize(e))!, "AuditEvent");
+
+    public static void ValidateBatch(CaAuditEventBatch batch) =>
+        Validate(BatchSchema, JsonNode.Parse(Serialize(batch))!, "AuditEventBatch");
+
+    public static void ValidateContext(CaAuditContext context) =>
+        Validate(ContextSchema, JsonNode.Parse(Serialize(context))!, "AuditContext");
+
+    public static string Serialize<T>(T value) =>
+        System.Text.Json.JsonSerializer.Serialize(value, CaAuditJson.Options);
+}
+
+internal sealed class AuditHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+{
+    public List<(string Method, string Path, string? Idempotency, string Body)> Requests { get; } = [];
+
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var body = request.Content?.ReadAsStringAsync(cancellationToken).GetAwaiter().GetResult() ?? "";
+        request.Headers.TryGetValues("Idempotency-Key", out var keys);
+        Requests.Add((
+            request.Method.Method,
+            request.RequestUri!.PathAndQuery,
+            keys?.FirstOrDefault(),
+            body));
+        return Task.FromResult(respond(request));
+    }
+}

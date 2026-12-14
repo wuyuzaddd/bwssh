@@ -4,6 +4,12 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: Run the deferred macOS compile/test and packaging job
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -19,11 +25,21 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x64, arm64]
-    runs-on: windows-latest
+    # The arm64 leg runs natively on GitHub's Windows 11 arm64 runner so the test assembly itself is
+    # arm64; building a win-arm64 assembly on an x64 runner would not execute it.
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - name: Verify native runner
+        shell: pwsh
+        run: |
+          $actual = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+          if ($actual -ne "${{ matrix.arch }}") {
+            throw "Expected a native ${{ matrix.arch }} runner but got $actual"
+          }
+
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -35,14 +51,14 @@ jobs:
           }
 
       - name: Test
-        run: dotnet test --project tests/BwSshAgent.Core.Tests
+        run: dotnet test --project tests/BwSshAgent.Core.Tests -p:Platform=${{ matrix.arch }}
 
       - name: Publish Debug package
         shell: pwsh
         run: ./build.ps1 -Version 0.0.0 -Architecture "${{ matrix.arch }}" -Configuration Debug -SkipInstaller
 
       - name: Upload Debug package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bwssh-win-${{ matrix.arch }}-debug
           path: artifacts/publish
@@ -55,14 +71,17 @@ jobs:
 
   macos:
     name: macOS (${{ matrix.arch }})
+    # macOS compile/test is deferred for now (unreliable hosted arm64 capacity). Push/PR runs
+    # only Windows; run this job manually with `gh workflow run ci.yml -f run_macos=true`.
+    if: ${{ inputs.run_macos == true }}
     strategy:
       fail-fast: false
       matrix:
         arch: [arm64, x86_64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-15-intel' }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify native runner
         env:
@@ -84,7 +103,7 @@ jobs:
         run: python3 macos/package.py --arch "$PACKAGE_ARCH" --version 0.0.0 --configuration debug
 
       - name: Upload Debug package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bwssh-macos-${{ matrix.arch }}-debug
           path: artifacts/macos/${{ matrix.arch }}/*-debug.dmg

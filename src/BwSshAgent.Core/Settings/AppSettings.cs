@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using BwSshAgent.Core.Storage;
 using Microsoft.Win32;
@@ -19,6 +20,35 @@ public enum ApprovalUi
     Window,
 }
 
+/// <summary>Credential backend selected at startup.</summary>
+public enum AppMode
+{
+    Bitwarden,
+    CA,
+}
+
+/// <summary>
+/// Reads known mode names case-insensitively and tolerates unknown ones so the rest of settings.json still loads.
+/// <see cref="AppSettings.Load"/> records the raw value in <see cref="AppSettings.ModeRaw"/> for validation.
+/// </summary>
+internal sealed class AppModeJsonConverter : JsonConverter<AppMode>
+{
+    public override AppMode Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String &&
+            Enum.TryParse<AppMode>(reader.GetString(), ignoreCase: true, out var mode) &&
+            Enum.IsDefined(mode))
+        {
+            return mode;
+        }
+        reader.Skip();
+        return AppMode.Bitwarden;
+    }
+
+    public override void Write(Utf8JsonWriter writer, AppMode value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value.ToString());
+}
+
 public sealed class AppSettings
 {
     private const string FileName = "settings.json";
@@ -26,8 +56,28 @@ public sealed class AppSettings
     private static readonly JsonSerializerOptions Options = new()
     {
         WriteIndented = true,
-        Converters = { new JsonStringEnumConverter() },
+        Converters = { new AppModeJsonConverter(), new JsonStringEnumConverter() },
     };
+
+    private AppMode _mode = AppMode.Bitwarden;
+
+    public AppMode Mode
+    {
+        get => _mode;
+        set
+        {
+            _mode = value;
+            ModeRaw = null;
+        }
+    }
+
+    /// <summary>Raw persisted Mode when settings.json holds a value this build does not know; otherwise null.</summary>
+    [JsonIgnore]
+    public string? ModeRaw { get; private set; }
+
+    /// <summary>False when the persisted mode is unknown. A CA build must not treat that as Bitwarden.</summary>
+    [JsonIgnore]
+    public bool ModeValid => ModeRaw == null;
 
     public PromptMode PromptMode { get; set; } = PromptMode.Always;
     public ApprovalUi ApprovalUi { get; set; } = ApprovalUi.Toast;
@@ -39,6 +89,9 @@ public sealed class AppSettings
     public int SyncIntervalMinutes { get; set; } = 30;
     public string PipeName { get; set; } = "openssh-ssh-agent";
 
+    /// <summary>MDM manifest file that configures CA mode; empty until an administrator provisions it.</summary>
+    public string CaManifestPath { get; set; } = "";
+
     public static AppSettings Load()
     {
         try
@@ -46,9 +99,11 @@ public sealed class AppSettings
             var path = AppPaths.File(FileName);
             if (File.Exists(path))
             {
-                var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(path), Options);
+                var text = File.ReadAllText(path);
+                var settings = JsonSerializer.Deserialize<AppSettings>(text, Options);
                 if (settings != null)
                 {
+                    settings.CaptureRawMode(text);
                     settings.Clamp();
                     return settings;
                 }
@@ -61,10 +116,43 @@ public sealed class AppSettings
         return new AppSettings();
     }
 
+    /// <summary>
+    /// Keeps an unknown Mode string visible instead of letting the tolerant converter hide it as Bitwarden.
+    /// </summary>
+    private void CaptureRawMode(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty(nameof(Mode), out var mode) &&
+                mode.ValueKind == JsonValueKind.String)
+            {
+                var raw = mode.GetString();
+                if (raw != null && (!Enum.TryParse<AppMode>(raw, ignoreCase: true, out var parsed) || !Enum.IsDefined(parsed)))
+                {
+                    ModeRaw = raw;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Malformed JSON is reported by Load; there is no raw mode to preserve.
+        }
+    }
+
     public void Save()
     {
         Clamp();
-        SecureFile.WriteAtomic(AppPaths.File(FileName), JsonSerializer.SerializeToUtf8Bytes(this, Options));
+        var json = JsonSerializer.SerializeToUtf8Bytes(this, Options);
+        if (ModeRaw != null)
+        {
+            // A newer build picked this mode; do not silently rewrite it while the user edits other settings.
+            var node = JsonNode.Parse(json)!.AsObject();
+            node[nameof(Mode)] = ModeRaw;
+            json = JsonSerializer.SerializeToUtf8Bytes(node, Options);
+        }
+        SecureFile.WriteAtomic(AppPaths.File(FileName), json);
     }
 
     private void Clamp()

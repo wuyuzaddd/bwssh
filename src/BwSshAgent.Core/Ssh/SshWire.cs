@@ -19,6 +19,7 @@ public ref struct SshReader
 
     public int Remaining => _data.Length - _pos;
     public bool End => _pos >= _data.Length;
+    public int Position => _pos;
 
     public byte ReadByte()
     {

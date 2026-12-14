@@ -45,6 +45,15 @@ public sealed class PublicKeyEntry
     public string BlobBase64 { get; set; } = "";
     public string Fingerprint { get; set; } = "";
 
+    /// <summary>
+    /// Certificate <c>valid_before</c> for CA-mode entries. Null for ordinary vault keys, and nullable so
+    /// existing <c>pubkeys.dat</c> caches keep loading unchanged.
+    /// </summary>
+    public DateTimeOffset? CertificateValidBefore { get; set; }
+
+    [JsonIgnore]
+    public bool IsCertificate => CertificateValidBefore != null;
+
     [JsonIgnore]
     public byte[] Blob => _blob ??= Convert.FromBase64String(BlobBase64);
 

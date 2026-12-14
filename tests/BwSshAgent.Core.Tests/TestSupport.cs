@@ -44,8 +44,12 @@ internal static class TestEnv
         AppPaths.Root = Path.Combine(Root, "appdata-" + Guid.NewGuid().ToString("N"));
     }
 
-    public static string SshKeygenPath => Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-keygen.exe");
-    public static string SshAddPath => Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-add.exe");
+    public static string SshKeygenPath => OperatingSystem.IsWindows()
+        ? Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-keygen.exe")
+        : "ssh-keygen";
+    public static string SshAddPath => OperatingSystem.IsWindows()
+        ? Path.Combine(Environment.SystemDirectory, "OpenSSH", "ssh-add.exe")
+        : "ssh-add";
 
     public static (string PrivatePem, string PublicLine, string Path) GenerateKey(string type, int bits = 0, string comment = "test")
     {

@@ -4,6 +4,7 @@ using System.Text;
 using BwSshAgent.Core.Approval;
 using BwSshAgent.Core.Audit;
 using BwSshAgent.Core.Bitwarden;
+using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Crypto;
 using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Settings;
@@ -167,7 +168,7 @@ public class ApprovalPolicyTests
         TestEnv.ResetAppData();
         var (session, _, _) = await VaultTests.LoggedInSessionAsync();
         var settings = new AppSettings { PromptMode = mode };
-        var agent = new AgentService(session, () => settings, new AuditLog());
+        var agent = new AgentService(new BitwardenCredentialProvider(session), () => settings, new AuditLog());
         var presenter = new FakePresenter();
         agent.Presenter = presenter;
         return (agent, presenter, session, settings, session.PublicKeys.Single());
@@ -189,14 +190,14 @@ public class ApprovalPolicyTests
     {
         var (agent, presenter, _, _, key) = await SetupAsync(PromptMode.Always);
         presenter.OnApproval = p => agent.Respond(p.Id, UserChoice.Approve);
-        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:host"), default));
-        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:host"), default));
+        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:host"), TestContext.Current.CancellationToken));
+        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:host"), TestContext.Current.CancellationToken));
         Assert.Equal(2, presenter.Approvals.Count);
         Assert.Equal("claude.exe → git.exe → ssh.exe", presenter.Approvals[0].ProcessChain);
         Assert.Equal("git@github.com", presenter.Approvals[0].Destination);
 
         presenter.OnApproval = p => agent.Respond(p.Id, UserChoice.Deny);
-        Assert.Null(await agent.SignAsync(Client(), Auth(key, "SHA256:host"), default));
+        Assert.Null(await agent.SignAsync(Client(), Auth(key, "SHA256:host"), TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -204,16 +205,16 @@ public class ApprovalPolicyTests
     {
         var (agent, presenter, session, _, key) = await SetupAsync(PromptMode.RememberUntilLock);
         presenter.OnApproval = p => agent.Respond(p.Id, UserChoice.Approve);
-        await agent.SignAsync(Client(), Auth(key, "SHA256:a"), default);
-        await agent.SignAsync(Client(200, "other.exe"), Auth(key, "SHA256:a"), default);
+        await agent.SignAsync(Client(), Auth(key, "SHA256:a"), TestContext.Current.CancellationToken);
+        await agent.SignAsync(Client(200, "other.exe"), Auth(key, "SHA256:a"), TestContext.Current.CancellationToken);
         Assert.Single(presenter.Approvals);
 
-        await agent.SignAsync(Client(), Auth(key, "SHA256:b"), default);
+        await agent.SignAsync(Client(), Auth(key, "SHA256:b"), TestContext.Current.CancellationToken);
         Assert.Equal(2, presenter.Approvals.Count);
 
         session.Lock("test");
         await session.UnlockWithMasterPasswordAsync(VaultFixture.Password);
-        await agent.SignAsync(Client(), Auth(key, "SHA256:a"), default);
+        await agent.SignAsync(Client(), Auth(key, "SHA256:a"), TestContext.Current.CancellationToken);
         Assert.Equal(3, presenter.Approvals.Count);
     }
 
@@ -221,7 +222,7 @@ public class ApprovalPolicyTests
     public async Task NeverModeDoesNotPrompt()
     {
         var (agent, presenter, _, _, key) = await SetupAsync(PromptMode.Never);
-        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:x"), default));
+        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:x"), TestContext.Current.CancellationToken));
         Assert.Empty(presenter.Approvals);
     }
 
@@ -230,21 +231,21 @@ public class ApprovalPolicyTests
     {
         var (agent, presenter, _, settings, key) = await SetupAsync(PromptMode.Always);
         presenter.OnApproval = p => agent.Respond(p.Id, UserChoice.ApproveForProcess);
-        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:a"), default));
+        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:a"), TestContext.Current.CancellationToken));
         presenter.OnApproval = p => agent.Respond(p.Id, UserChoice.Deny);
 
         // Same claude.exe instance, different host and different ssh child: covered.
-        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:other"), default));
+        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:other"), TestContext.Current.CancellationToken));
         Assert.Single(presenter.Approvals);
         Assert.Single(agent.ActiveGrants);
 
         // A different root process is not covered.
-        Assert.Null(await agent.SignAsync(Client(300, "claude.exe"), Auth(key, "SHA256:a"), default));
+        Assert.Null(await agent.SignAsync(Client(300, "claude.exe"), Auth(key, "SHA256:a"), TestContext.Current.CancellationToken));
         Assert.Equal(2, presenter.Approvals.Count);
 
         // Forwarded requests never match a grant.
         var forwarded = new SignRequest { KeyBlob = key.Blob, Data = [1], Kind = SignKind.SshAuth, IsForwarding = true, HostFingerprint = "SHA256:a" };
-        Assert.Null(await agent.SignAsync(Client(), forwarded, default));
+        Assert.Null(await agent.SignAsync(Client(), forwarded, TestContext.Current.CancellationToken));
         Assert.Equal(3, presenter.Approvals.Count);
         Assert.Equal(15, settings.GrantMinutes);
     }
@@ -259,7 +260,7 @@ public class ApprovalPolicyTests
             agent.MarkUnlockRequested(p.Id);
             _ = session.UnlockWithMasterPasswordAsync(VaultFixture.Password);
         };
-        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:a"), default));
+        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:a"), TestContext.Current.CancellationToken));
         Assert.Single(presenter.UnlockPrompts);
         Assert.Empty(presenter.Approvals);
     }
@@ -271,7 +272,7 @@ public class ApprovalPolicyTests
         session.Lock("test");
         presenter.OnUnlock = p => _ = session.UnlockWithMasterPasswordAsync(VaultFixture.Password);
         presenter.OnApproval = p => agent.Respond(p.Id, UserChoice.Approve);
-        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:a"), default));
+        Assert.NotNull(await agent.SignAsync(Client(), Auth(key, "SHA256:a"), TestContext.Current.CancellationToken));
         Assert.Single(presenter.Approvals);
     }
 
@@ -280,7 +281,7 @@ public class ApprovalPolicyTests
     {
         var (agent, presenter, _, _, _) = await SetupAsync(PromptMode.Always);
         var request = new SignRequest { KeyBlob = [1, 2, 3], Data = [1] };
-        Assert.Null(await agent.SignAsync(Client(), request, default));
+        Assert.Null(await agent.SignAsync(Client(), request, TestContext.Current.CancellationToken));
         Assert.Empty(presenter.Approvals);
     }
 
@@ -290,7 +291,7 @@ public class ApprovalPolicyTests
         var (agent, presenter, _, _, key) = await SetupAsync(PromptMode.Always);
         var audit = new AuditLog();
         presenter.OnApproval = p => agent.Respond(p.Id, UserChoice.Approve);
-        await agent.SignAsync(Client(), Auth(key, "SHA256:a"), default);
+        await agent.SignAsync(Client(), Auth(key, "SHA256:a"), TestContext.Current.CancellationToken);
         var entry = audit.ReadRecent().First();
         Assert.Equal("已批准", entry.Decision);
         Assert.Equal("SSH 登录", entry.Operation);
@@ -347,7 +348,7 @@ public class LoginFlowTests
         using var manager = new AccountManager(session, new BitwardenApi(server));
         var env = ServerEnvironment.SelfHosted("vault.example.test");
 
-        var step = await manager.LoginWithPasswordAsync(env, "  User@Example.com ", VaultFixture.Password);
+        var step = await manager.LoginWithPasswordAsync(env, "  User@Example.com ", VaultFixture.Password, TestContext.Current.CancellationToken);
         var tf = Assert.IsType<LoginStep.TwoFactor>(step);
         Assert.Equal(new[] { TwoFactorProvider.Authenticator }, tf.Providers);
 
@@ -357,10 +358,10 @@ public class LoginFlowTests
         Assert.Contains("deviceType=6", tokenBody);
         Assert.Contains("password=" + Uri.EscapeDataString(expectedHash), tokenBody);
 
-        step = await manager.SubmitTwoFactorAsync(TwoFactorProvider.Authenticator, "000000", remember: true);
+        step = await manager.SubmitTwoFactorAsync(TwoFactorProvider.Authenticator, "000000", remember: true, ct: TestContext.Current.CancellationToken);
         Assert.Contains("invalid", Assert.IsType<LoginStep.Error>(step).Message);
 
-        step = await manager.SubmitTwoFactorAsync(TwoFactorProvider.Authenticator, "123 456", remember: true);
+        step = await manager.SubmitTwoFactorAsync(TwoFactorProvider.Authenticator, "123 456", remember: true, ct: TestContext.Current.CancellationToken);
         Assert.IsType<LoginStep.Done>(step);
         Assert.Equal(VaultState.Unlocked, session.State);
         Assert.Equal("server", session.PublicKeys.Single().Name);
@@ -368,7 +369,7 @@ public class LoginFlowTests
         Assert.Equal("rt", session.Account!.RefreshToken);
 
         // Background sync keeps working with the stored token.
-        Assert.True(await manager.SyncAsync());
+        Assert.True(await manager.SyncAsync(TestContext.Current.CancellationToken));
         Assert.Null(manager.LastSyncError);
     }
 
@@ -400,16 +401,16 @@ public class LoginFlowTests
         session.Initialize();
         using var manager = new AccountManager(session, new BitwardenApi(server));
         var env = ServerEnvironment.SelfHosted("https://vault.example.test/");
-        Assert.IsType<LoginStep.NewDeviceOtp>(await manager.LoginWithPasswordAsync(env, VaultFixture.Email, VaultFixture.Password));
-        Assert.IsType<LoginStep.Done>(await manager.SubmitNewDeviceOtpAsync("99887766"));
+        Assert.IsType<LoginStep.NewDeviceOtp>(await manager.LoginWithPasswordAsync(env, VaultFixture.Email, VaultFixture.Password, TestContext.Current.CancellationToken));
+        Assert.IsType<LoginStep.Done>(await manager.SubmitNewDeviceOtpAsync("99887766", TestContext.Current.CancellationToken));
 
         // Token expires almost immediately, so sync refreshes it.
-        Assert.True(await manager.SyncAsync());
+        Assert.True(await manager.SyncAsync(TestContext.Current.CancellationToken));
         Assert.Equal("at2", session.Account!.AccessToken);
 
         refreshFails = true;
         session.Account.AccessTokenExpiry = DateTimeOffset.UtcNow;
-        Assert.False(await manager.SyncAsync());
+        Assert.False(await manager.SyncAsync(TestContext.Current.CancellationToken));
         Assert.True(session.Account.NeedsReauth);
         Assert.NotNull(manager.LastSyncError);
         Assert.Single(session.PublicKeys);
@@ -433,8 +434,8 @@ public class LoginFlowTests
         session.Initialize();
         using var manager = new AccountManager(session, new BitwardenApi(server));
         var env = ServerEnvironment.SelfHosted("https://vault.example.test");
-        Assert.Equal("邮箱或主密码不正确。", Assert.IsType<LoginStep.Error>(await manager.LoginWithPasswordAsync(env, "a@b.c", "pw")).Message);
-        Assert.Contains("Duo", Assert.IsType<LoginStep.Error>(await manager.LoginWithPasswordAsync(env, "duo", "pw")).Message);
+        Assert.Equal("邮箱或主密码不正确。", Assert.IsType<LoginStep.Error>(await manager.LoginWithPasswordAsync(env, "a@b.c", "pw", TestContext.Current.CancellationToken)).Message);
+        Assert.Contains("Duo", Assert.IsType<LoginStep.Error>(await manager.LoginWithPasswordAsync(env, "duo", "pw", TestContext.Current.CancellationToken)).Message);
     }
 
     [Fact]

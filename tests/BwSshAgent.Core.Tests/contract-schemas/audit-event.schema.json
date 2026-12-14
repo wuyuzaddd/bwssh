@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AuditEvent",
+  "description": "Immutable audit record written by ssh-cert-authority and shipped to WORM/SIEM storage. Flattens AuditContext for columnar storage and adds issuance, approval and tamper-evidence fields. Never contains private keys or bearer tokens.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "SchemaVersion",
+    "EventID",
+    "RequestID",
+    "EventType",
+    "Subject_UUID",
+    "Subject_Account",
+    "Subject_Type",
+    "EventTime",
+    "RecordedAt",
+    "ConnectionMode",
+    "Initiator_UUID",
+    "Initiator_Hostname",
+    "Initiator_IP",
+    "Target_UUID",
+    "Target_Hostname",
+    "Target_IP",
+    "App_Context",
+    "App_Context_Source",
+    "Principals",
+    "TTL_Seconds",
+    "Request_Origin"
+  ],
+  "properties": {
+    "SchemaVersion": { "const": "1.0" },
+    "EventID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "RequestID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "REQUEST_RECEIVED",
+        "APPROVAL_GRANTED",
+        "APPROVAL_DENIED",
+        "APPROVAL_ROUTING_DENIED",
+        "CERTIFICATE_ISSUED",
+        "ISSUANCE_FAILED",
+        "REQUEST_EXPIRED",
+        "REQUEST_CANCELLED",
+        "CERTIFICATE_REVOKED"
+      ]
+    },
+    "EventTime": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "RecordedAt": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "ConnectionMode": { "$ref": "./common.schema.json#/$defs/ConnectionMode" },
+    "Subject_UUID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "Subject_Account": { "type": "string", "maxLength": 256 },
+    "Subject_Type": { "$ref": "./common.schema.json#/$defs/SubjectType" },
+    "Subject_Owner_UUID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "Approver_Device_UUID": {
+      "description": "GUI device that received/decided the approval. The CA always populates this for APPROVAL_GRANTED and APPROVAL_DENIED, including LOCAL_GRANT auto-sign; the schema requires it only for APPROVAL_ROUTING_DENIED. Omit only for events with no approval attempt.",
+      "$ref": "./common.schema.json#/$defs/Uuid"
+    },
+    "Initiator_UUID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "Initiator_Hostname": { "$ref": "./common.schema.json#/$defs/Hostname" },
+    "Initiator_IP": { "$ref": "./common.schema.json#/$defs/IpAddress" },
+    "Initiator_Platform": { "$ref": "./common.schema.json#/$defs/Platform" },
+    "Initiator_Account": { "type": "string", "maxLength": 256 },
+    "Target_UUID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "Target_Hostname": { "$ref": "./common.schema.json#/$defs/Hostname" },
+    "Target_IP": { "$ref": "./common.schema.json#/$defs/IpAddress" },
+    "App_Context": { "$ref": "./common.schema.json#/$defs/AppContext" },
+    "App_Context_Source": { "$ref": "./common.schema.json#/$defs/AppContextSource" },
+    "TransportHop_UUID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "TransportHop_Hostname": { "$ref": "./common.schema.json#/$defs/Hostname" },
+    "TransportHop_IP": { "$ref": "./common.schema.json#/$defs/IpAddress" },
+    "TransportHop_Session_ID": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+    },
+    "Observed_Source_IP": {
+      "description": "Transport source IP observed by the CA / trusted reverse proxy. Used to reconcile Initiator_IP (DIRECT) or TransportHop_IP (VIA_TRANSPORT_HOP).",
+      "$ref": "./common.schema.json#/$defs/IpAddress"
+    },
+    "Declared_Initiator_IP": {
+      "description": "Client-declared initiator IP, preserved for audit; never overwritten by the observed value.",
+      "$ref": "./common.schema.json#/$defs/IpAddress"
+    },
+    "Declared_TransportHop_IP": {
+      "description": "Client-declared TransportHop IP, preserved for audit; only applicable to VIA_TRANSPORT_HOP.",
+      "$ref": "./common.schema.json#/$defs/IpAddress"
+    },
+    "Effective_Public_IP": {
+      "description": "Public IP selected after private/public/VPN reconciliation per data dictionary §3.5.",
+      "$ref": "./common.schema.json#/$defs/IpAddress"
+    },
+    "IP_Resolution": { "$ref": "./common.schema.json#/$defs/IPResolution" },
+    "Declared_IP_Class": { "$ref": "./common.schema.json#/$defs/IPClass" },
+    "Observed_IP_Class": { "$ref": "./common.schema.json#/$defs/IPClass" },
+    "Principals": {
+      "type": "array",
+      "items": { "$ref": "./common.schema.json#/$defs/Principal" },
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "Certificate_Purpose": {
+      "type": "string",
+      "enum": ["STANDARD", "BREAK_GLASS_CACHE"]
+    },
+    "TTL_Seconds": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 604800,
+      "description": "Effective TTL after policy clamping (not necessarily the requested TTL)."
+    },
+    "PublicKey_Algorithm": {
+      "type": "string",
+      "enum": ["ssh-ed25519", "ecdsa-sha2-nistp256", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"]
+    },
+    "PublicKey_Fingerprint_SHA256": { "$ref": "./common.schema.json#/$defs/Sha256Fingerprint" },
+    "Certificate_Serial": {
+      "type": "string",
+      "description": "OpenSSH certificate serial number, decimal string to avoid JSON number precision loss.",
+      "pattern": "^[0-9]{1,40}$"
+    },
+    "Certificate_Key_ID": {
+      "type": "string",
+      "description": "Certificate KeyID. Convention: sshca:<RequestID>. Never contains a device UUID as a principal.",
+      "maxLength": 128
+    },
+    "CA_Key_ID": { "type": "string", "maxLength": 128 },
+    "Certificate_Valid_After": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "Certificate_Valid_Before": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "Approver_UUID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "Approver_Account": { "type": "string", "maxLength": 256 },
+    "Approval_Method": { "$ref": "./common.schema.json#/$defs/AuthMethod" },
+    "ApprovedAt": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "AttemptedAt": {
+      "description": "Time the approver attempted an approval action that routing/eligibility rejected. Used by APPROVAL_ROUTING_DENIED; distinct from ApprovedAt, which records an accepted human decision.",
+      "$ref": "./common.schema.json#/$defs/Timestamp"
+    },
+    "Decision_Reason": { "type": "string", "maxLength": 1024 },
+    "Routing_Denial_Reason": {
+      "description": "Stable machine code for the routing/eligibility denial, never prose (for example APPROVER_ROUTING_DENIED). Used by APPROVAL_ROUTING_DENIED instead of Decision_Reason; diagnostic prose belongs in service logs.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+    },
+    "Remembered_Authorization": {
+      "type": "boolean",
+      "description": "Whether bwssh chose to remember this approval locally. Audit-only; it never changes certificate TTL or CA policy."
+    },
+    "Policy_ID": { "type": "string", "maxLength": 128 },
+    "Policy_Decision": { "type": "string", "enum": ["ALLOW", "DENY"] },
+    "Policy_Reasons": {
+      "type": "array",
+      "items": { "type": "string", "maxLength": 256 },
+      "maxItems": 32
+    },
+    "Request_Origin": {
+      "type": "string",
+      "enum": ["CLI", "WINDOWS_APPROVAL", "SYSTEM"]
+    },
+    "Attestation_Verified": { "type": "boolean" },
+    "Attestation": { "$ref": "./common.schema.json#/$defs/Attestation" },
+    "Prev_Record_Hash": {
+      "type": "string",
+      "description": "Hex SHA-256 of the previous record for hash-chain tamper evidence.",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Record_Hash": {
+      "type": "string",
+      "description": "Hex SHA-256 over this record's canonical JSON plus Prev_Record_Hash.",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["Subject_Type"],
+        "properties": { "Subject_Type": { "const": "SERVICE" } }
+      },
+      "then": { "required": ["Subject_Owner_UUID"] },
+      "else": {
+        "not": { "required": ["Subject_Owner_UUID"] }
+      }
+    },
+    {
+      "if": {
+        "required": ["ConnectionMode", "App_Context_Source"],
+        "properties": {
+          "ConnectionMode": { "const": "VIA_TRANSPORT_HOP" },
+          "App_Context_Source": { "const": "UNAVAILABLE" }
+        }
+      },
+      "then": {
+        "properties": { "App_Context": { "const": "unknown" } }
+      }
+    },
+    {
+      "if": {
+        "required": ["ConnectionMode"],
+        "properties": { "ConnectionMode": { "const": "VIA_TRANSPORT_HOP" } }
+      },
+      "then": {
+        "required": ["TransportHop_UUID", "TransportHop_Hostname", "TransportHop_IP"]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            { "required": ["TransportHop_UUID"] },
+            { "required": ["TransportHop_Hostname"] },
+            { "required": ["TransportHop_IP"] }
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["EventType"],
+        "properties": { "EventType": { "const": "CERTIFICATE_ISSUED" } }
+      },
+      "then": {
+        "required": [
+          "Certificate_Serial",
+          "Certificate_Key_ID",
+          "CA_Key_ID",
+          "Certificate_Valid_After",
+          "Certificate_Valid_Before",
+          "PublicKey_Algorithm",
+          "PublicKey_Fingerprint_SHA256"
+        ]
+      }
+    },
+    {
+      "if": {
+        "required": ["EventType"],
+        "properties": {
+          "EventType": { "enum": ["APPROVAL_GRANTED", "APPROVAL_DENIED"] }
+        }
+      },
+      "then": {
+        "required": ["Approver_UUID", "Approver_Account", "Approval_Method", "ApprovedAt"]
+      }
+    },
+    {
+      "if": {
+        "required": ["EventType"],
+        "properties": { "EventType": { "const": "APPROVAL_ROUTING_DENIED" } }
+      },
+      "then": {
+        "required": [
+          "Approver_UUID",
+          "Approver_Account",
+          "Approver_Device_UUID",
+          "Approval_Method",
+          "AttemptedAt",
+          "Routing_Denial_Reason"
+        ],
+        "not": {
+          "anyOf": [
+            { "required": ["ApprovedAt"] },
+            { "required": ["Decision_Reason"] }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -171,6 +171,17 @@ To undo, click "Remove bwssh SSH configuration…". This removes only bwssh's ad
 - Closing the main window leaves bwssh running in the tray or menu bar. Choose Quit from that menu to exit completely; the next SSH connection can start it again.
 - Git push/pull must use an SSH remote URL. HTTPS remotes do not use the SSH agent.
 
+## CA mode (enterprise)
+
+bwssh can also act as an SSH certificate client for an enterprise CA: MDM provisions a manifest, a pinned TLS root fingerprint and a one-time enrollment token. After enrolling the device, bwssh requests short-lived (about five minute) certificates per target, while the CA handles approval and audit.
+
+- The ephemeral Ed25519 private key stays in memory; the mTLS device key and device token are stored only as DPAPI ciphertext.
+- Certificate principals, Key ID and Comment never contain the device UUID.
+- Issuance/denial/timeout events go to a local audit outbox that is signed and uploaded in batches.
+- The default Bitwarden mode is unchanged; CA mode is available in the Windows app.
+
+See [CA mode configuration and operations](docs/ca-mode.en.md) for the manifest, `targets.json`, certificate lifecycle, audit upload and troubleshooting. The full documentation index is in [docs](docs/README.md).
+
 ## Notes
 
 - **Windows pipe conflicts**: only one program can own `\\.\pipe\openssh-ssh-agent` at a time.
@@ -220,7 +231,13 @@ python3 macos/package.py --arch arm64 --version 0.4.0
 # On Intel Macs, replace arm64 with x86_64.
 ```
 
-Packages are written to `artifacts/macos/<arch>/`. The unified [CI](.github/workflows/ci.yml) and [Release](.github/workflows/release.yml) workflows test and build Windows (`x64`, `arm64`) and macOS (`arm64`, `x86_64`) packages together, uploading installers and archives when a Release is published. See the [macOS development notes](macos/README.md) for more build and debugging details.
+Packages are written to `artifacts/macos/<arch>/`. [CI](.github/workflows/ci.yml) automatically tests and builds Windows (`x64`, `arm64`) only; macOS CI is deferred for now and must be started manually:
+
+```sh
+gh workflow run ci.yml -f run_macos=true
+```
+
+The [Release](.github/workflows/release.yml) workflow still builds and uploads macOS (`arm64`, `x86_64`) and Windows (`x64`, `arm64`) packages when a Release is published. See the [macOS development notes](macos/README.md) for more build and debugging details.
 
 ## License
 
