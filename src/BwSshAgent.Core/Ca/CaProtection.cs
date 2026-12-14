@@ -291,21 +291,20 @@ public static class CaSecretFile
 
     /// <summary>
     /// A symlink inside a sticky directory can point at a directory outside the lexical ancestor chain.
-    /// When the path is sticky, every ancestor of the *resolved* file must be owner-trusted as well,
-    /// because the owner of the target directory can replace entries below it.
+    /// The resolved file's direct parent is the directory reached through that boundary, so its owner
+    /// can replace the trust-root entry and must therefore be root or the current user. Ancestors above
+    /// it were already validated for group/other write bits (and for sticky ownership) by
+    /// <see cref="ValidateUnixAncestorChain"/>; a non-sticky admin/service-owned 0755 ancestor is a
+    /// valid MDM deployment and is not a replacement risk here.
     /// </summary>
     [UnsupportedOSPlatform("windows")]
     private static void EnsureUnixResolvedAncestorsOwnerTrusted(string path)
     {
         var directory = Directory.GetParent(path);
-        while (directory != null)
+        if (directory != null && !IsUnixOwnerTrusted(directory.FullName, followLinks: true))
         {
-            if (!IsUnixOwnerTrusted(directory.FullName, followLinks: true))
-            {
-                throw new CaConfigurationException(
-                    $"MDM file '{path}' resolves to a directory below a sticky ancestor that is not owned by the current user or root.");
-            }
-            directory = directory.Parent;
+            throw new CaConfigurationException(
+                $"MDM file '{path}' resolves to a directory below a sticky ancestor that is not owned by the current user or root.");
         }
     }
 
@@ -787,7 +786,7 @@ internal static class CaTokenRules
     internal const int MinLength = 32;
     internal const int MaxLength = 8192;
 
-    /// <summary>Counts text elements by Unicode code point, so an astral character counts once.</summary>
+    /// <summary>Counts Unicode code points (not UTF-16 code units or text elements), so an astral character counts once.</summary>
     internal static int Length(string token) => token.EnumerateRunes().Count();
 
     internal static bool IsValidTokenLength(string token)
@@ -801,5 +800,5 @@ internal static class CaTokenRules
         !string.IsNullOrEmpty(token) && token.All(c => c > 0x20 && c < 0x7f);
 
     internal static bool IsPrintable(string token) =>
-        IsValidTokenLength(token) && IsBearerSafe(token);
+        !string.IsNullOrEmpty(token) && IsValidTokenLength(token) && IsBearerSafe(token);
 }
