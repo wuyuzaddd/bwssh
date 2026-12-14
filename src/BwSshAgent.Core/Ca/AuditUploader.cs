@@ -110,7 +110,7 @@ public sealed class CaAuditUploader
                 // An earlier partial success already deleted some events. Drop the stale marker and
                 // never upload a partial batch under the original batch_id.
                 _diagnostics?.Invoke("Discarding an in-flight audit batch with missing events.");
-                _outbox.ClearBatch();
+                _outbox.ClearBatch(state.BatchId);
             }
             else
             {
@@ -183,7 +183,7 @@ public sealed class CaAuditUploader
                 case CaAuditFailure.TooLarge:
                     // 413 is not a stored batch, so the marker must go before the split; each half
                     // gets its own batch_id.
-                    _outbox.ClearBatch();
+                    _outbox.ClearBatch(batchId);
                     if (events.Count == 1)
                     {
                         Reject(events, batchId, "EVENT_TOO_LARGE", ex);
@@ -203,7 +203,7 @@ public sealed class CaAuditUploader
                 case CaAuditFailure.Permanent:
                     Reject(events, batchId, PermanentCode(ex), ex);
                     _outbox.Remove(events.Select(e => e.EventId).ToArray());
-                    _outbox.ClearBatch();
+                    _outbox.ClearBatch(batchId);
                     return result with { Rejected = result.Rejected + events.Count };
 
                 default:
@@ -241,7 +241,7 @@ public sealed class CaAuditUploader
             result = result with { Rejected = result.Rejected + rejections.Count };
         }
         _outbox.Remove(events.Select(e => e.EventId).ToArray());
-        _outbox.ClearBatch();
+        _outbox.ClearBatch(batchId);
         return result;
     }
 

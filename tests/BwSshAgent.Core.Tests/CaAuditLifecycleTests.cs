@@ -1,5 +1,6 @@
 using BwSshAgent.Core.Approval;
 using BwSshAgent.Core.Ca;
+using BwSshAgent.Core.Credentials;
 using BwSshAgent.Core.Native;
 using BwSshAgent.Core.Ssh;
 
@@ -142,6 +143,78 @@ public class CaAuditLifecycleTests
         var cancelled = Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestCancelled);
         Assert.Contains("lock", cancelled.DecisionReason, StringComparison.OrdinalIgnoreCase);
         AuditSchema.ValidateEvent(cancelled);
+    }
+
+    [Fact]
+    public async Task LockDuringTheApprovalPollRecordsExactlyOneCancellation()
+    {
+        using var harness = await Harness.CreateAsync();
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.PollEntered = entered;
+        harness.Ca.PollGate = gate;
+        // The first poll stays PENDING, so this exercises the long poll-abort path (not the publish
+        // window): Lock() disposes the client while the approval request is still waiting.
+        harness.Ca.StatusSequence(CaRequestStatus.Pending);
+
+        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        harness.Provider.Lock();
+        gate.Set();
+        await pending;
+        await harness.FlushAsync();
+
+        var events = harness.Ca.AuditBatches.SelectMany(b => b.Events).ToList();
+        Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestReceived);
+        var cancelled = Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestCancelled);
+        Assert.Contains("lock", cancelled.DecisionReason, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(events, e =>
+            e.EventType is CaAuditEventTypes.CertificateIssued or CaAuditEventTypes.IssuanceFailed
+                or CaAuditEventTypes.RequestExpired);
+        AuditSchema.ValidateEvent(cancelled);
+        Assert.Empty(harness.Provider.PublicKeys);
+        Assert.Equal(CredentialState.Locked, harness.Provider.State);
+    }
+
+    [Fact]
+    public async Task ReloadIdentityWaitsForAnInFlightAuditFlushBeforeDisposingTheOldPipeline()
+    {
+        using var harness = await Harness.CreateAsync();
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(7));
+
+        var flush = Task.Run(() => harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30)));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        var reload = Task.Run(harness.Provider.ReloadIdentity);
+        // The old pipeline must stay alive until its blocked uploader returns; otherwise a late
+        // ClearBatch() could delete a marker written by the new pipeline.
+        Assert.False(reload.Wait(TimeSpan.FromMilliseconds(500)));
+
+        gate.Set();
+        Assert.True(reload.Wait(TimeSpan.FromSeconds(10)));
+        Assert.NotNull(await flush);
+
+        Assert.Single(harness.Ca.AuditBatches);
+        await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10));
+        Assert.Single(harness.Ca.AuditBatches);
+    }
+
+    [Fact]
+    public void DisposingTheAuditSignerZeroesTheCopiedPrivateKey()
+    {
+        var identity = AuditTestSupport.Identity();
+        var signer = new CaAuditSigner(identity);
+        var d = signer.SigningKeyDForTest;
+        Assert.NotEqual(0, d.SignValue);
+
+        signer.Dispose();
+
+        Assert.Equal(0, d.SignValue);
+        Assert.Equal(new byte[] { 0 }, d.ToByteArray());
     }
 
     [Fact]

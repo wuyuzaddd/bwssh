@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -33,7 +34,9 @@ public sealed class DpapiSecretProtector : ISecretProtector
 /// Owner-only handling for MDM secrets (enrollment tokens) and trusted-configuration validation for
 /// manifest/targets/TLS bundle files. Tokens are hardened to the owning account on Windows and rejected
 /// if group/other can read them on Unix; config files may be admin-owned but must not be writable by
-/// untrusted principals, their parent directory, or reached through a symlink/reparse point.
+/// untrusted principals or their parent directory. The final file must not be a link; on Unix trusted
+/// system symlink ancestors are resolved and the real chain is validated, while Windows reparse-point
+/// ancestors are rejected.
 /// </summary>
 public static class CaSecretFile
 {
@@ -101,11 +104,23 @@ public static class CaSecretFile
         {
             throw new CaConfigurationException($"MDM file '{fullPath}' does not exist.");
         }
+        // The final file itself must not be a link. Ancestors may be system links (for example macOS
+        // /var -> /private/var), so on Unix the path is resolved once and the real chain is validated.
+        var trustPath = fullPath;
         try
         {
             EnsureNotLink(fullPath);
-            EnsureParentNotWritableByUntrusted(fullPath);
-            EnsureNotWritableByUntrusted(fullPath);
+            if (OperatingSystem.IsWindows())
+            {
+                EnsureParentNotWritableByUntrusted(fullPath);
+            }
+            else
+            {
+                trustPath = ResolveUnixRealPath(fullPath);
+                EnsureUnixAncestorChainTrusted(fullPath);
+                EnsureUnixAncestorChainTrusted(trustPath);
+            }
+            EnsureNotWritableByUntrusted(trustPath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                        PlatformNotSupportedException or InvalidOperationException)
@@ -117,14 +132,15 @@ public static class CaSecretFile
         try
         {
             // Open exactly once: on Windows FileShare.Read blocks rename/replace while the ACL and
-            // contents are validated through the same handle.
+            // contents are validated through the same handle. On Unix this opens the resolved real
+            // path so a validated symlink ancestor is not traversed again.
             using var stream = new FileStream(
-                fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                trustPath, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (OperatingSystem.IsWindows())
             {
                 try
                 {
-                    VerifyNoBroadWriteAccess(stream.GetAccessControl(), fullPath, isDirectory: false);
+                    VerifyNoBroadWriteAccess(stream.GetAccessControl(), trustPath, isDirectory: false);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                                PlatformNotSupportedException or InvalidOperationException)
@@ -177,10 +193,11 @@ public static class CaSecretFile
     }
 
     /// <summary>
-    /// Walks every ancestor of the trusted file. A writable direct parent is not enough to detect a
-    /// TOCTOU swap: an attacker who can replace any ancestor directory entry can redirect the path.
+    /// Windows ancestor walk. A writable direct parent is not enough to detect a TOCTOU swap: an
+    /// attacker who can replace any ancestor directory entry can redirect the path. Reparse points are
+    /// rejected because Windows has no reliable way to tell an MDM-planted link from a user one here.
     /// Directories that only grant create-subdirectory/append-data (the documented ProgramData ACL)
-    /// are accepted; group/other-writable Unix directories are accepted only when sticky.
+    /// are accepted.
     /// </summary>
     private static void EnsureParentNotWritableByUntrusted(string path)
     {
@@ -188,29 +205,129 @@ public static class CaSecretFile
         while (directory != null)
         {
             if (directory.LinkTarget != null ||
-                (OperatingSystem.IsWindows() &&
-                 (directory.Attributes & FileAttributes.ReparsePoint) != 0))
+                (directory.Attributes & FileAttributes.ReparsePoint) != 0)
             {
                 throw new CaConfigurationException(
                     $"MDM file '{path}' is inside a symlink or reparse-point directory.");
             }
-            if (OperatingSystem.IsWindows())
+            VerifyNoBroadWriteAccess(directory, isDirectory: true);
+            directory = directory.Parent;
+        }
+    }
+
+    /// <summary>
+    /// Unix ancestor walk. Legitimate system symlinks (macOS <c>/var</c> -> <c>/private/var</c>, the
+    /// <c>/tmp</c> link) are allowed, but every directory must be owned by root or the current user and
+    /// must not be group/other writable unless it is sticky (and still trusted). A group/other-writable
+    /// non-sticky directory, or a symlink owned by another user, can redirect the path and is rejected.
+    /// </summary>
+    private static void EnsureUnixAncestorChainTrusted(string path)
+    {
+        var directory = Directory.GetParent(path);
+        while (directory != null)
+        {
+            var name = directory.FullName;
+            if (!IsUnixOwnerTrusted(name, followLinks: true))
             {
-                VerifyNoBroadWriteAccess(directory, isDirectory: true);
+                throw new CaConfigurationException(
+                    $"An ancestor directory of MDM file '{path}' is owned by an untrusted user.");
             }
-            else
+            var mode = File.GetUnixFileMode(name);
+            const UnixFileMode write = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
+            if ((mode & write) != 0 && (mode & UnixFileMode.StickyBit) == 0)
             {
-                var mode = File.GetUnixFileMode(directory.FullName);
-                const UnixFileMode write = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
-                if ((mode & write) != 0 && (mode & UnixFileMode.StickyBit) == 0)
-                {
-                    throw new CaConfigurationException(
-                        $"An ancestor directory of MDM file '{path}' is writable by group/other without the sticky bit.");
-                }
+                throw new CaConfigurationException(
+                    $"An ancestor directory of MDM file '{path}' is writable by group/other without the sticky bit.");
+            }
+            if (directory.LinkTarget != null && !IsUnixOwnerTrusted(name, followLinks: false))
+            {
+                throw new CaConfigurationException(
+                    $"MDM file '{path}' is reached through a symlink owned by an untrusted user.");
             }
             directory = directory.Parent;
         }
     }
+
+    private static string ResolveUnixRealPath(string path)
+    {
+        const int MaxPath = 8192;
+        var buffer = Marshal.AllocHGlobal(MaxPath);
+        try
+        {
+            if (UnixRealPath(path, buffer) == IntPtr.Zero)
+            {
+                throw new CaConfigurationException(
+                    $"MDM file '{path}' could not be resolved to a real path.");
+            }
+            return Marshal.PtrToStringUTF8(buffer) ?? path;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static bool IsUnixOwnerTrusted(string path, bool followLinks)
+    {
+        if (!TryGetUnixOwner(path, followLinks, out var owner))
+        {
+            return false;
+        }
+        return owner == 0 || owner == UnixGetEuid();
+    }
+
+    private static bool TryGetUnixOwner(string path, bool followLinks, out uint owner)
+    {
+        owner = 0;
+        const int Size = 512;
+        var buffer = Marshal.AllocHGlobal(Size);
+        try
+        {
+            for (var offset = 0; offset < Size; offset += sizeof(long))
+            {
+                Marshal.WriteInt64(buffer, offset, 0);
+            }
+            var result = OperatingSystem.IsMacOS()
+                ? followLinks ? UnixStatMac(path, buffer) : UnixLStatMac(path, buffer)
+                : followLinks ? UnixStatLinux(path, buffer) : UnixLStatLinux(path, buffer);
+            if (result != 0)
+            {
+                return false;
+            }
+            var uidOffset = OperatingSystem.IsMacOS()
+                ? 16
+                : RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 24 : 28;
+            owner = (uint)Marshal.ReadInt32(buffer, uidOffset);
+            return true;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "realpath", SetLastError = true)]
+    private static extern IntPtr UnixRealPath(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr resolved);
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint UnixGetEuid();
+
+    [DllImport("libc", EntryPoint = "stat", SetLastError = true)]
+    private static extern int UnixStatLinux(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr buffer);
+
+    [DllImport("libc", EntryPoint = "lstat", SetLastError = true)]
+    private static extern int UnixLStatLinux(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr buffer);
+
+    [DllImport("libc", EntryPoint = "stat$INODE64", SetLastError = true)]
+    private static extern int UnixStatMac(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr buffer);
+
+    [DllImport("libc", EntryPoint = "lstat$INODE64", SetLastError = true)]
+    private static extern int UnixLStatMac(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path, IntPtr buffer);
 
     private static void EnsureNotLink(string path)
     {
@@ -428,7 +545,11 @@ public sealed class CaEnrollmentTokenSource
         string? raw = null;
         if (_file != null)
         {
-            raw = CaSecretFile.ReadOwnerOnlyText(_file);
+            // Detect the UTF-16 BOM before treating the contents as an opaque token. PowerShell 5.1
+            // writes `Set-Content -Encoding Unicode` as UTF-16LE with FF FE; decoding it as UTF-8 used
+            // to produce replacement characters, fall through to the opaque branch, and delete the
+            // one-time token file even though the descriptor was never consumed.
+            raw = DecodeTokenFile(CaSecretFile.ReadOwnerOnly(_file), _file);
         }
         else if (_environment != null)
         {
@@ -482,6 +603,33 @@ public sealed class CaEnrollmentTokenSource
             Environment.SetEnvironmentVariable(_environment, null);
         }
         return new CaEnrollmentToken(token, subject, _file);
+    }
+
+    /// <summary>
+    /// Decodes a token file as UTF-8, or as UTF-16LE/BE when it starts with the corresponding BOM.
+    /// Malformed UTF-16 fails closed before the one-time token file is removed.
+    /// </summary>
+    private static string DecodeTokenFile(byte[] bytes, string path)
+    {
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            if ((bytes.Length - 2) % 2 != 0)
+            {
+                throw new CaConfigurationException(
+                    $"Enrollment token file '{path}' contains a truncated UTF-16LE descriptor.");
+            }
+            return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        }
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            if ((bytes.Length - 2) % 2 != 0)
+            {
+                throw new CaConfigurationException(
+                    $"Enrollment token file '{path}' contains a truncated UTF-16BE descriptor.");
+            }
+            return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        }
+        return Encoding.UTF8.GetString(bytes);
     }
 
     private sealed class CaTokenDescriptor

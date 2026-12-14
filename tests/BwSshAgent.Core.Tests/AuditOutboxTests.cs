@@ -165,6 +165,28 @@ public class AuditOutboxTests
     }
 
     [Fact]
+    public void ClearBatchWithAStaleBatchIdDoesNotDeleteANewerMarker()
+    {
+        using var dir = new CaTempDirectory();
+        using var outbox = AuditTestSupport.CreateOutbox(dir);
+        var newer = Guid.NewGuid().ToString("D");
+        var stale = Guid.NewGuid().ToString("D");
+        outbox.BeginBatch(new CaAuditBatchState
+        {
+            BatchId = newer,
+            SentAt = new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero),
+            EventIds = [AuditTestSupport.Event(2).EventId],
+        });
+
+        // Simulates an uploader from a disposed pipeline finishing after ReloadIdentity().
+        outbox.ClearBatch(stale);
+
+        Assert.Equal(newer, outbox.Inflight()!.BatchId);
+        outbox.ClearBatch(newer);
+        Assert.Null(outbox.Inflight());
+    }
+
+    [Fact]
     public void RetentionCleanupDropsExpiredEvents()
     {
         using var dir = new CaTempDirectory();
