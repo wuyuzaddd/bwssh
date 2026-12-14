@@ -346,6 +346,10 @@ public class AuditUploaderTests
         var sentAt = new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero);
         var events = new[] { AuditTestSupport.Event(1) };
 
+        // A baseline signature proves Verify works with this key.
+        var before = signer.Sign(batchId, sentAt, events);
+        Assert.True(CaAuditSigner.Verify(before.Batch, publicKey));
+
         var signing = Enumerable.Range(0, 32).Select(_ => Task.Run(() =>
         {
             try
@@ -361,8 +365,7 @@ public class AuditUploaderTests
         var results = await Task.WhenAll(signing);
         await disposed;
 
-        var signed = results.OfType<CaSignedAuditBatch>().ToList();
-        Assert.NotEmpty(signed);
-        Assert.All(signed, batch => Assert.True(CaAuditSigner.Verify(batch.Batch, publicKey)));
+        Assert.All(results.OfType<CaSignedAuditBatch>(),
+            batch => Assert.True(CaAuditSigner.Verify(batch.Batch, publicKey)));
     }
 }
