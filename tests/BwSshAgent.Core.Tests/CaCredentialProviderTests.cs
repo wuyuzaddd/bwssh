@@ -293,6 +293,9 @@ public class CaCredentialProviderTests
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
         await harness.Provider.PrepareAsync(harness.AgentClient, default);
         var identity = harness.Store.LoadIdentity()!;
+        // Let the fire-and-forget audit upload finish so it cannot delete inflight.json while the
+        // test enumerates the store (the uploader removes the marker after a 202).
+        await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10));
 
         var storeText = string.Join("\n",
             Directory.GetFiles(Path.Combine(harness.Dir.Path, "store"), "*", SearchOption.AllDirectories)

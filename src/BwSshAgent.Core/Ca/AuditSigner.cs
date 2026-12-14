@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -161,10 +162,38 @@ public sealed class CaAuditSigner : IDisposable
         }
     }
 
+    /// <summary>Test seam: the BouncyCastle signing key so a test can prove Dispose zeroes it.</summary>
+    internal BigInteger SigningKeyDForTest => _signingKey.D;
+
     public void Dispose()
     {
+        // BouncyCastle's ECPrivateKeyParameters has no Clear/Dispose API and its BigInteger keeps the
+        // scalar in an internal uint[]; zero that magnitude and the sign so the copied device key does
+        // not linger in memory until GC. Best effort: a future BouncyCastle layout may move the fields.
+        TryClearBigInteger(_signingKey.D);
         _key.Dispose();
         _certificate.Dispose();
+    }
+
+    internal static bool TryClearBigInteger(BigInteger value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        try
+        {
+            var type = typeof(BigInteger);
+            if (type.GetField("magnitude", BindingFlags.Instance | BindingFlags.NonPublic)
+                    ?.GetValue(value) is Array magnitude)
+            {
+                Array.Clear(magnitude);
+            }
+            type.GetField("sign", BindingFlags.Instance | BindingFlags.NonPublic)?.SetValue(value, 0);
+            return value.SignValue == 0;
+        }
+        catch (Exception ex) when (ex is FieldAccessException or InvalidOperationException or
+                                       NotSupportedException or ArgumentException)
+        {
+            return false;
+        }
     }
 
     private sealed class BatchPayload

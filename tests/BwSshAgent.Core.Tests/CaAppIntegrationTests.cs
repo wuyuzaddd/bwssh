@@ -407,6 +407,50 @@ public class CaRuntimeTests
     }
 
     [Fact]
+    public void Utf16LeTokenDescriptorIsDecodedAndConsumed()
+    {
+        using var fixture = Fixture.Create();
+        WriteUtf16Token(fixture.TokenPath, $$"""
+        {"token":"{{fixture.Ca.EnrollmentToken}}","subject_uuid":"{{CaTestData.SubjectUuid}}"}
+        """);
+
+        var token = CaEnrollmentTokenSource.FromFile(fixture.TokenPath).Consume();
+
+        Assert.Equal(fixture.Ca.EnrollmentToken, token.Value);
+        Assert.Equal(CaTestData.SubjectUuid, token.SubjectUuid);
+        Assert.False(File.Exists(fixture.TokenPath));
+    }
+
+    [Fact]
+    public void TruncatedUtf16TokenDescriptorIsRejectedWithoutDeletingTheTokenFile()
+    {
+        using var fixture = Fixture.Create();
+        // FF FE followed by an odd number of bytes: a truncated PowerShell 5.1 Unicode file.
+        File.WriteAllBytes(fixture.TokenPath, [0xFF, 0xFE, 0x7B, 0x00, 0x22]);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(fixture.TokenPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+
+        var ex = Assert.Throws<CaConfigurationException>(() =>
+            CaEnrollmentTokenSource.FromFile(fixture.TokenPath).Consume());
+
+        Assert.Contains("UTF-16", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(fixture.TokenPath));
+    }
+
+    [Fact]
+    public void MalformedUtf16JsonDescriptorIsRejectedWithoutDeletingTheTokenFile()
+    {
+        using var fixture = Fixture.Create();
+        WriteUtf16Token(fixture.TokenPath, """{"token":""");
+
+        Assert.Throws<CaConfigurationException>(() =>
+            CaEnrollmentTokenSource.FromFile(fixture.TokenPath).Consume());
+        Assert.True(File.Exists(fixture.TokenPath));
+    }
+
+    [Fact]
     public void WrongPinnedDigestIsRejected()
     {
         using var fixture = Fixture.Create(digestOverride: new string('0', 64));
@@ -528,22 +572,10 @@ public class CaRuntimeTests
         try
         {
             var path = Path.Combine(directory, "manifest.json");
+            // No DACL hardening: this must accept exactly what MDM writes, including the ACL the file
+            // inherits from C:\ProgramData (Users CreateFiles/CreateDirectories must not be mistaken
+            // for a directory-replacement right).
             File.WriteAllText(path, "{}");
-            // Harden the file itself so this test isolates the real ProgramData parent/ancestor ACL:
-            // inherited CreateDirectories/AppendData must not be mistaken for a replacement right.
-            var info = new FileInfo(path);
-            var security = info.GetAccessControl();
-            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-            foreach (FileSystemAccessRule rule in security.GetAccessRules(
-                         includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier)))
-            {
-                security.RemoveAccessRule(rule);
-            }
-            security.AddAccessRule(new FileSystemAccessRule(
-                WindowsIdentity.GetCurrent().User!,
-                FileSystemRights.Read,
-                AccessControlType.Allow));
-            info.SetAccessControl(security);
 
             var bytes = CaSecretFile.ReadTrustedConfiguration(path);
 
@@ -675,8 +707,28 @@ public class CaRuntimeTests
     }
 
     [Fact]
-    public void SymlinkedManifestOrParentIsRejected()
+    public void FinalFileSymlinkIsRejected()
     {
+        using var fixture = Fixture.Create();
+        var linkFile = Path.Combine(fixture.Dir.Path, "linked-manifest.json");
+        try
+        {
+            File.CreateSymbolicLink(linkFile, fixture.ManifestPath);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return; // Windows without symlink privilege: the reparse-point check is unit-covered on Windows.
+        }
+        Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(linkFile));
+    }
+
+    [Fact]
+    public void WindowsReparsePointAncestorIsRejected()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
         using var fixture = Fixture.Create();
         var linkDirectory = Path.Combine(fixture.Dir.Path, "linked-parent");
         try
@@ -685,21 +737,61 @@ public class CaRuntimeTests
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
-            return; // Windows without symlink privilege: covered on Unix CI and by the reparse check.
+            return; // Windows without SeCreateSymbolicLinkPrivilege.
         }
         Assert.Throws<CaConfigurationException>(() =>
             CaMdmManifest.LoadFile(Path.Combine(linkDirectory, "manifest.json")));
+    }
 
-        var linkFile = Path.Combine(fixture.Dir.Path, "linked-manifest.json");
-        try
+    [Fact]
+    public void TrustedSymlinkedAncestorIsResolvedOnUnix()
+    {
+        if (OperatingSystem.IsWindows())
         {
-            File.CreateSymbolicLink(linkFile, fixture.ManifestPath);
+            return; // Windows keeps rejecting reparse-point ancestors (no trusted-link distinction).
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        using var fixture = Fixture.Create();
+        // Simulates a legitimate system link such as macOS /var -> /private/var: the link lives in a
+        // directory that ordinary users cannot write.
+        var real = Path.Combine(fixture.Dir.Path, "real-parent");
+        Directory.CreateDirectory(real);
+        File.Copy(fixture.ManifestPath, Path.Combine(real, "manifest.json"));
+        var linkDirectory = Path.Combine(fixture.Dir.Path, "linked-parent");
+        Directory.CreateSymbolicLink(linkDirectory, real);
+
+        var bytes = CaSecretFile.ReadTrustedConfiguration(
+            Path.Combine(linkDirectory, "manifest.json"));
+
+        Assert.NotEmpty(bytes);
+    }
+
+    [Fact]
+    public void SymlinkedAncestorInAWritableDirectoryIsRejectedOnUnix()
+    {
+        if (OperatingSystem.IsWindows())
         {
             return;
         }
-        Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(linkFile));
+        using var fixture = Fixture.Create();
+        var real = Path.Combine(fixture.Dir.Path, "real-target");
+        Directory.CreateDirectory(real);
+        File.Copy(fixture.ManifestPath, Path.Combine(real, "manifest.json"));
+        var writable = Path.Combine(fixture.Dir.Path, "writable-parent");
+        Directory.CreateDirectory(writable);
+        var original = File.GetUnixFileMode(writable);
+        try
+        {
+            File.SetUnixFileMode(writable, original | UnixFileMode.OtherWrite);
+            var linkDirectory = Path.Combine(writable, "linked");
+            Directory.CreateSymbolicLink(linkDirectory, real);
+            // A link planted in a group/other-writable directory can be retargeted by that user.
+            Assert.Throws<CaConfigurationException>(() =>
+                CaSecretFile.ReadTrustedConfiguration(Path.Combine(linkDirectory, "manifest.json")));
+        }
+        finally
+        {
+            File.SetUnixFileMode(writable, original);
+        }
     }
 
     [Fact]
@@ -729,6 +821,20 @@ public class CaRuntimeTests
         using var runtime = CaRuntime.Load(fixture.ManifestPath,
             Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
         Assert.Equal(CaTestData.TargetUuid, runtime.Targets.Targets.Single().Uuid);
+    }
+
+    private static void WriteUtf16Token(string path, string text)
+    {
+        var body = System.Text.Encoding.Unicode.GetBytes(text);
+        var bytes = new byte[body.Length + 2];
+        bytes[0] = 0xFF;
+        bytes[1] = 0xFE;
+        body.CopyTo(bytes, 2);
+        File.WriteAllBytes(path, bytes);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
     }
 
     private static void AddUsersWriteAce(string path) =>

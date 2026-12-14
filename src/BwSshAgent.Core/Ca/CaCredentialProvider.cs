@@ -39,6 +39,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private readonly EphemeralKeyBroker _broker;
     private readonly ConcurrentDictionary<string, Lazy<Task<EphemeralIdentity?>>> _inflight = new();
     private readonly Lock _gate = new();
+    private readonly Lock _reloadGate = new();
+    private readonly HashSet<Task> _inflightFlushes = new();
     private readonly string? _clientVersion;
     private readonly ISecretProtector? _auditProtector;
     private readonly bool _auditPlainText;
@@ -123,8 +125,35 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     /// <summary>Drains buffered audit events, bounded by <paramref name="timeout"/>.</summary>
     public Task<CaAuditUploadResult?> FlushAuditAsync(TimeSpan timeout, CancellationToken ct = default)
     {
-        var audit = SnapshotAudit();
-        return audit?.FlushAsync(timeout, ct) ?? Task.FromResult<CaAuditUploadResult?>(null);
+        Task<CaAuditUploadResult?> task;
+        lock (_gate)
+        {
+            var audit = _audit;
+            if (audit == null)
+            {
+                return Task.FromResult<CaAuditUploadResult?>(null);
+            }
+            // Register while holding the gate so ReloadIdentity() can never miss a flush that was
+            // started against the pipeline it is about to dispose.
+            task = audit.FlushAsync(timeout, ct);
+            _inflightFlushes.Add(task);
+        }
+        return AwaitAndRemoveAsync(task);
+    }
+
+    private async Task<CaAuditUploadResult?> AwaitAndRemoveAsync(Task<CaAuditUploadResult?> task)
+    {
+        try
+        {
+            return await task.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _inflightFlushes.Remove(task);
+            }
+        }
     }
 
     /// <summary>Drops expired buffered events and trims the local rejection log.</summary>
@@ -299,28 +328,71 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     /// </summary>
     public bool ReloadIdentity()
     {
-        CaDeviceIdentity? identity;
-        lock (_gate)
+        lock (_reloadGate)
         {
-            _epoch++;
-            _inflight.Clear();
-            identity = _store.LoadIdentity();
-            _broker.DestroyAll();
-            DisposeClient();
-            _audit?.Dispose();
-            _audit = CreateAudit(identity);
-            _identity = identity;
-            _needsEnrollment = identity == null;
-            if (identity == null)
+            CaAuditPipeline? previous;
+            Task[] pending;
+            lock (_gate)
             {
-                return false;
+                _epoch++;
+                _inflight.Clear();
+                _broker.DestroyAll();
+                DisposeClient();
+                previous = _audit;
+                _audit = null;
+                pending = [.. _inflightFlushes];
             }
-            _locked = false;
-            _lastError = null;
+
+            // Await an in-flight upload outside the gate before the old pipeline disappears. Otherwise
+            // its uploader can finish later and ClearBatch() a marker that the new pipeline wrote,
+            // which would replay an already-accepted batch. Bounded so a hung upload cannot block
+            // enrollment forever; ClearBatch(batchId) fences the remaining window.
+            WaitForInFlightFlushes(pending, TimeSpan.FromSeconds(5));
+            previous?.Dispose();
+
+            CaDeviceIdentity? identity;
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+                identity = _store.LoadIdentity();
+                _audit = CreateAudit(identity);
+                _identity = identity;
+                _needsEnrollment = identity == null;
+                if (identity == null)
+                {
+                    return false;
+                }
+                _locked = false;
+                _lastError = null;
+            }
+            SetStatus(CaRunPhase.Idle, null);
+            Unlocked?.Invoke();
+            return true;
         }
-        SetStatus(CaRunPhase.Idle, null);
-        Unlocked?.Invoke();
-        return true;
+    }
+
+    private static void WaitForInFlightFlushes(Task[] pending, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        foreach (var task in pending)
+        {
+            var remaining = deadline - DateTime.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+            try
+            {
+                task.Wait(remaining);
+            }
+            catch (AggregateException)
+            {
+                // A failed/cancelled flush is already surfaced through its caller; disposal continues.
+            }
+        }
     }
 
     /// <summary>Lock/logout: destroys all keys and certificates immediately; signing returns null.</summary>
@@ -517,119 +589,164 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             // The connection-triggered request is now acknowledged by the CA: record its real request_id.
             RecordAudit(() => CaAuditEventFactory.RequestReceived(
                 audit, receipt.RequestId, principals, ttl, _time.GetUtcNow()));
-            CaCertificateStatus status;
+            // REQUEST_RECEIVED is now on disk. Every later path - success, denial, timeout, or Lock()
+            // /Reload()/Dispose() landing during the poll or the publish window - must close the
+            // request exactly once with a terminal event. The per-request lifecycle is guarded by
+            // _gate so the publish window and the poll-abort path cannot both terminalize it.
+            var lifecycle = new RequestLifecycle();
+            bool Finish(Func<CaAuditEvent> build)
+            {
+                if (!TryFinishRequest(lifecycle, build))
+                {
+                    return false;
+                }
+                FlushAuditSoon();
+                return true;
+            }
             try
             {
-                status = await PollUntilDoneAsync(client, receipt, identity.DeviceToken, ct);
-            }
-            catch (CaIssuanceException ex)
-            {
-                RecordTerminal(audit, receipt.RequestId, principals, ttl, ex);
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                RecordAudit(() => CaAuditEventFactory.IssuanceTimedOut(
-                    audit, receipt.RequestId, principals, ttl, _time.GetUtcNow()));
-                throw;
-            }
+                CaCertificateStatus status;
+                try
+                {
+                    status = await PollUntilDoneAsync(client, receipt, identity.DeviceToken, ct);
+                }
+                catch (CaIssuanceException ex)
+                {
+                    Finish(() => TerminalEvent(audit, receipt.RequestId, principals, ttl, ex));
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    Finish(() => IsReset(epoch)
+                        ? CaAuditEventFactory.RequestCancelled(
+                            audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                            "provider locked or reset while waiting for the CA approval")
+                        : CaAuditEventFactory.IssuanceTimedOut(
+                            audit, receipt.RequestId, principals, ttl, _time.GetUtcNow()));
+                    throw;
+                }
+                catch (Exception)
+                {
+                    // Poll failures other than a CA terminal status include ObjectDisposedException /
+                    // HttpRequestException when Lock() disposes the client mid-flight; never leave the
+                    // acknowledged request dangling.
+                    Finish(() => IsReset(epoch)
+                        ? CaAuditEventFactory.RequestCancelled(
+                            audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                            "provider locked or reset while waiting for the CA approval")
+                        : CaAuditEventFactory.IssuanceFailed(
+                            audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                            "issuance failed: the certificate poll did not complete"));
+                    throw;
+                }
 
-            var issued = status.Certificate
-                         ?? throw new CaProtocolException("ISSUED status has no certificate.");
-            if (issued.CertificateType != CaPolicy.UserCertificateType)
-            {
-                throw new CaProtocolException("The CA returned a non-user certificate.");
-            }
-            if (issued.CertificatePurpose is { } purpose && purpose != "STANDARD")
-            {
-                throw new CaProtocolException($"Unexpected certificate purpose '{purpose}'.");
-            }
-            var metadata = new CaIssuanceMetadata(
-                target.Uuid, target.Hostname, principals, audit.ConnectionMode, audit.TransportHopUuid);
-            var installedIdentity = _broker.Install(key, issued.Certificate, metadata, ttl);
-            installed = true;
+                var issued = status.Certificate
+                             ?? throw new CaProtocolException("ISSUED status has no certificate.");
+                if (issued.CertificateType != CaPolicy.UserCertificateType)
+                {
+                    throw new CaProtocolException("The CA returned a non-user certificate.");
+                }
+                if (issued.CertificatePurpose is { } purpose && purpose != "STANDARD")
+                {
+                    throw new CaProtocolException($"Unexpected certificate purpose '{purpose}'.");
+                }
+                var metadata = new CaIssuanceMetadata(
+                    target.Uuid, target.Hostname, principals, audit.ConnectionMode, audit.TransportHopUuid);
+                var installedIdentity = _broker.Install(key, issued.Certificate, metadata, ttl);
+                installed = true;
 
-            // Lock/Reload may have destroyed broker material between Begin() and here. Never publish a
-            // certificate that a concurrent Lock() has already invalidated.
-            var reset = false;
-            lock (_gate)
-            {
-                if (_disposed || _locked || IsStale(epoch))
+                // Lock/Reload may have destroyed broker material between Begin() and here. Never publish
+                // a certificate that a concurrent Lock() has already invalidated.
+                var reset = false;
+                lock (_gate)
+                {
+                    if (IsReset(epoch))
+                    {
+                        _broker.Destroy(installedIdentity.KeyId);
+                        reset = true;
+                    }
+                }
+                if (reset)
+                {
+                    Finish(() => CaAuditEventFactory.RequestCancelled(
+                        audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                        "provider locked or reset while the certificate was being issued"));
+                    throw new CaProtocolException(
+                        "The provider was locked or reset while the certificate was being issued.");
+                }
+
+                if (!string.Equals(installedIdentity.Certificate.KeyId, issued.KeyId, StringComparison.Ordinal))
                 {
                     _broker.Destroy(installedIdentity.KeyId);
-                    reset = true;
+                    throw new CaProtocolException("Issued certificate key_id does not match the response.");
                 }
-            }
-            if (reset)
-            {
-                RecordAudit(() => CaAuditEventFactory.RequestCancelled(
-                    audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
-                    "provider locked or reset while the certificate was being issued"), flush: false);
-                FlushAuditSoon();
-                throw new CaProtocolException(
-                    "The provider was locked or reset while the certificate was being issued.");
-            }
-
-            if (!string.Equals(installedIdentity.Certificate.KeyId, issued.KeyId, StringComparison.Ordinal))
-            {
-                _broker.Destroy(installedIdentity.KeyId);
-                throw new CaProtocolException("Issued certificate key_id does not match the response.");
-            }
-            if (!string.Equals(installedIdentity.Certificate.Fingerprint, issued.FingerprintSha256,
-                    StringComparison.Ordinal))
-            {
-                _broker.Destroy(installedIdentity.KeyId);
-                throw new CaProtocolException("Issued certificate fingerprint does not match the response.");
-            }
-            var drift = (installedIdentity.Certificate.ValidBefore - issued.ValidBefore).Duration();
-            if (drift > TimeSpan.FromSeconds(2))
-            {
-                _broker.Destroy(installedIdentity.KeyId);
-                throw new CaProtocolException("Issued certificate validity does not match the response.");
-            }
-            if (!installedIdentity.Certificate.Principals
-                    .OrderBy(p => p, StringComparer.Ordinal)
-                    .SequenceEqual(issued.Principals.OrderBy(p => p, StringComparer.Ordinal)))
-            {
-                _broker.Destroy(installedIdentity.KeyId);
-                throw new CaProtocolException("Issued certificate principals do not match the response.");
-            }
-            BeforePublish?.Invoke();
-            // Re-check under the provider gate immediately before publishing. A Lock() that lands in
-            // the install->publish window must never leave a certificate_issued audit event or an
-            // Issued status behind; destroy the just-installed key/certificate and return silently.
-            var cancelled = false;
-            lock (_gate)
-            {
-                if (_disposed || _locked || IsStale(epoch))
+                if (!string.Equals(installedIdentity.Certificate.Fingerprint, issued.FingerprintSha256,
+                        StringComparison.Ordinal))
                 {
                     _broker.Destroy(installedIdentity.KeyId);
-                    cancelled = true;
+                    throw new CaProtocolException("Issued certificate fingerprint does not match the response.");
                 }
-                else
+                var drift = (installedIdentity.Certificate.ValidBefore - issued.ValidBefore).Duration();
+                if (drift > TimeSpan.FromSeconds(2))
                 {
-                    _lastError = null;
-                    _diagnostics?.Invoke($"CA issued a certificate for target {target.Hostname}.");
-                    RecordAudit(() => CaAuditEventFactory.CertificateIssued(
-                        audit, receipt.RequestId, issued, ttl, _time.GetUtcNow()), flush: false);
-                    SetStatus(CaRunPhase.Issued,
-                        L.T($"已为 {target.Hostname} 签发证书，有效期至 {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}。",
-                            $"Issued a certificate for {target.Hostname}, valid until {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}."),
-                        installedIdentity.ValidBefore);
+                    _broker.Destroy(installedIdentity.KeyId);
+                    throw new CaProtocolException("Issued certificate validity does not match the response.");
                 }
-            }
-            if (cancelled)
-            {
-                // The request_received event is already recorded; close it instead of leaving a dangling
-                // request when Lock() wins the install->publish window.
-                RecordAudit(() => CaAuditEventFactory.RequestCancelled(
-                    audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
-                    "provider locked while publishing the certificate"), flush: false);
+                if (!installedIdentity.Certificate.Principals
+                        .OrderBy(p => p, StringComparer.Ordinal)
+                        .SequenceEqual(issued.Principals.OrderBy(p => p, StringComparer.Ordinal)))
+                {
+                    _broker.Destroy(installedIdentity.KeyId);
+                    throw new CaProtocolException("Issued certificate principals do not match the response.");
+                }
+                BeforePublish?.Invoke();
+                // Re-check under the provider gate immediately before publishing. A Lock() that lands in
+                // the install->publish window must never leave a certificate_issued audit event or an
+                // Issued status behind; destroy the just-installed key/certificate and return silently.
+                var cancelled = false;
+                lock (_gate)
+                {
+                    if (IsReset(epoch))
+                    {
+                        _broker.Destroy(installedIdentity.KeyId);
+                        cancelled = true;
+                    }
+                    else
+                    {
+                        _lastError = null;
+                        _diagnostics?.Invoke($"CA issued a certificate for target {target.Hostname}.");
+                        TryFinishRequest(lifecycle, () => CaAuditEventFactory.CertificateIssued(
+                            audit, receipt.RequestId, issued, ttl, _time.GetUtcNow()));
+                        SetStatus(CaRunPhase.Issued,
+                            L.T($"已为 {target.Hostname} 签发证书，有效期至 {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}。",
+                                $"Issued a certificate for {target.Hostname}, valid until {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}."),
+                            installedIdentity.ValidBefore);
+                    }
+                }
+                if (cancelled)
+                {
+                    // The request_received event is already recorded; close it instead of leaving a
+                    // dangling request when Lock() wins the install->publish window.
+                    Finish(() => CaAuditEventFactory.RequestCancelled(
+                        audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                        "provider locked while publishing the certificate"));
+                    return null;
+                }
                 FlushAuditSoon();
-                return null;
+                return installedIdentity;
             }
-            FlushAuditSoon();
-            return installedIdentity;
+            finally
+            {
+                // Any path that has not terminated the request above (install/validation failure, a
+                // Lock() during install, or an unexpected protocol error) closes it exactly once.
+                Finish(() => IsReset(epoch)
+                    ? CaAuditEventFactory.RequestCancelled(
+                        audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                        "provider locked or reset while the certificate was being issued")
+                    : CaAuditEventFactory.IssuanceFailed(
+                        audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                        "issuance failed"));
+            }
         }
         finally
         {
@@ -650,14 +767,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
     }
 
-    private void FlushAuditSoon()
-    {
-        var audit = SnapshotAudit();
-        if (audit != null)
-        {
-            _ = audit.FlushAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
-        }
-    }
+    private void FlushAuditSoon() =>
+        _ = FlushAuditAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
 
     private void RecordAudit(Func<CaAuditEvent> build, bool flush = true)
     {
@@ -679,14 +790,31 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
     }
 
-    private void RecordTerminal(
+    /// <summary>
+    /// Records the one terminal audit event for an acknowledged request. The per-request
+    /// <see cref="RequestLifecycle"/> makes this idempotent, so a poll abort and the publish-window
+    /// cancellation can never both close the same request.
+    /// </summary>
+    private bool TryFinishRequest(RequestLifecycle lifecycle, Func<CaAuditEvent> build)
+    {
+        lock (_gate)
+        {
+            if (!lifecycle.TryFinish())
+            {
+                return false;
+            }
+        }
+        RecordAudit(build, flush: false);
+        return true;
+    }
+
+    private CaAuditEvent TerminalEvent(
         CaAuditContext audit,
         string requestId,
         IReadOnlyList<string> principals,
         int ttl,
-        CaIssuanceException ex)
-    {
-        RecordAudit(() => ex.StatusCode switch
+        CaIssuanceException ex) =>
+        ex.StatusCode switch
         {
             CaRequestStatus.Denied => CaAuditEventFactory.IssuanceFailed(
                 audit, requestId, principals, ttl, _time.GetUtcNow(),
@@ -702,8 +830,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 ex.Failure is { } failure ? $"{failure.Code}: {failure.Message}" : "issuance failed"),
             _ => CaAuditEventFactory.IssuanceFailed(
                 audit, requestId, principals, ttl, _time.GetUtcNow(), "issuance failed: " + ex.StatusCode),
-        });
-    }
+        };
 
     private CaAuditPipeline? CreateAudit(CaDeviceIdentity? identity)
     {
@@ -831,6 +958,31 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     }
 
     private bool IsStale(long epoch) => Volatile.Read(ref _epoch) != epoch;
+
+    /// <summary>True when this issuance must not publish because the provider was locked/reset.</summary>
+    private bool IsReset(long epoch)
+    {
+        lock (_gate)
+        {
+            return _disposed || _locked || IsStale(epoch);
+        }
+    }
+
+    /// <summary>Per-request terminal-event latch; <see cref="TryFinish"/> runs under the provider gate.</summary>
+    private sealed class RequestLifecycle
+    {
+        private bool _finished;
+
+        public bool TryFinish()
+        {
+            if (_finished)
+            {
+                return false;
+            }
+            _finished = true;
+            return true;
+        }
+    }
 
     private void RecordError(string message, CaRunPhase phase = CaRunPhase.Failed)
     {

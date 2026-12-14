@@ -238,6 +238,10 @@ internal sealed class FakeCaServer : IDisposable
     public bool MismatchDeviceCertificate { get; set; }
     public ManualResetEventSlim? CertificateRequestEntered { get; set; }
     public ManualResetEventSlim? CertificateRequestGate { get; set; }
+    public ManualResetEventSlim? PollEntered { get; set; }
+    public ManualResetEventSlim? PollGate { get; set; }
+    public ManualResetEventSlim? AuditRequestEntered { get; set; }
+    public ManualResetEventSlim? AuditRequestGate { get; set; }
     public (HttpStatusCode Status, string Code)? CertificateRequestProblem { get; set; }
     public int TransientCertificateFailures { get; set; }
     public (HttpStatusCode Status, string Code)? AuditProblem { get; set; }
@@ -354,6 +358,8 @@ internal sealed class FakeCaServer : IDisposable
         }
         if (path == "/v1/audit/events")
         {
+            AuditRequestEntered?.Set();
+            AuditRequestGate?.Wait(TimeSpan.FromSeconds(10));
             return UploadAuditBatch(body, headers);
         }
         if (path.StartsWith("/v1/certificates/", StringComparison.Ordinal))
@@ -487,6 +493,8 @@ internal sealed class FakeCaServer : IDisposable
     private HttpResponseMessage PollStatus(HttpRequestMessage request)
     {
         PollCount++;
+        PollEntered?.Set();
+        PollGate?.Wait(TimeSpan.FromSeconds(10));
         if (ReturnNotModified && request.Headers.TryGetValues("If-None-Match", out var values) &&
             values.Contains("\"1\""))
         {
@@ -572,8 +580,10 @@ internal sealed class FakeCaServer : IDisposable
 
     private sealed class HandlerImpl(FakeCaServer server) : HttpMessageHandler
     {
+        // Run the fake transport off the caller's thread: gates in Handle() model a long poll or a
+        // slow upload, and production HttpClient.SendAsync never blocks the thread that awaits it.
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(server.Handle(request));
+            Task.Run(() => server.Handle(request));
     }
 }
