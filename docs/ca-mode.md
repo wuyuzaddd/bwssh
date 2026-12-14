@@ -115,7 +115,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 ### 文件权限
 
 - manifest、targets.json 和 TLS bundle 必须是受信主体可读但**不可被普通用户写入**的文件：
-  - Windows：文件 ACL 不允许 `Everyone`/`Authenticated Users`/`Users`/`Anonymous` 拥有可替换文件内容的权限（`WriteData`/`AppendData`/`Delete`/`ChangePermissions`/`TakeOwnership`/`Modify`/`FullControl` 等）；文件及其所有祖先目录都不能是 symlink/reparse point。对**目录**只把可替换目录项的权限视为危险（`CreateFiles`/`Delete`/`DeleteSubdirectoriesAndFiles`/`ChangePermissions`/`TakeOwnership`/`Modify`/`FullControl`）；`CreateDirectories`/`AppendData` 只能新建子目录，不能替换已有文件，因此 `C:\ProgramData` 继承的这些权限不会被误判。允许管理员或 SYSTEM 拥有并下发文件，`C:\ProgramData\bwssh\` 是正常部署方式；客户端打开文件后按句柄校验 ACL，并向上遍历所有祖先目录，而不是要求文件所有者等于当前登录用户。
+  - Windows：文件 ACL 不允许 `Everyone`/`Authenticated Users`/`Users`/`Anonymous` 拥有可替换文件内容的权限（`WriteData`/`AppendData`/`Delete`/`ChangePermissions`/`TakeOwnership`/`Modify`/`FullControl` 等）；文件及其所有祖先目录都不能是 symlink/reparse point。对**目录**只把可替换目录项的权限视为危险（`Delete`/`DeleteSubdirectoriesAndFiles`/`ChangePermissions`/`TakeOwnership`/`Modify`/`FullControl`）；`CreateFiles`/`WriteData`/`CreateDirectories`/`AppendData` 只能在目录内新建条目，不能删除或重命名目录本身，因此 `C:\Users` 继承的 `WD` 和 `C:\ProgramData` 继承的 `AD` 都不会被误判。允许管理员或 SYSTEM 拥有并下发文件，`C:\ProgramData\bwssh\` 是正常部署方式；客户端打开文件后按句柄校验 ACL，并向上遍历所有祖先目录，而不是要求文件所有者等于当前登录用户。
   - Linux/macOS：文件及其所有祖先目录都不允许 group/other 写位，除非该目录带 sticky 位（文件 `chmod 644` 或更严格，目录 `chmod 755` 或更严格；`/tmp` 这类 sticky 世界可写目录可作为祖先）；token 仍要求 `0600`。
 - bundle 与 manifest/targets 使用同一套“受信配置”规则：允许 MDM 在管理员目录下发，但拒绝不受信主体写入；固定的 `tls_ca_bundle_sha256` 仍然强制。
 - Windows：读取前会把 manifest 引用的 token 文件 ACL 收紧到当前账号；token 仅当前用户可读。
@@ -227,7 +227,7 @@ CA 模式不会猜测目标 UUID 或 IP；没有匹配项时 SSH 直接失败并
 | 界面提示“需要注册”，`ssh-add -L` 为空 | 没有身份、device token 过期、CA 401/403、token 已用 | 让 MDM 重新下发一次性 token；在“设置”中重新注册；不要复用旧 token |
 | 启动进入“配置错误”页 | `Mode` 拼写错误、manifest 路径为空、manifest/targets 不存在或 JSON 非法 | 修正 `settings.json` 的 `Mode`/`CaManifestPath`；查看应用日志中的具体错误 |
 | 报 `Pinned TLS CA bundle digest does not match` | bundle 内容或指纹被改动（CRLF/BOM/证书轮换） | 重新下发 bundle，并用原始字节重新计算 SHA-256 后同步 manifest |
-| 报 bundle 被非受信主体写入 / 无法读取 | 文件或祖先目录权限过宽、是链接，或路径不可读 | Windows 收紧 ACL（目录勿把 `CreateDirectories`/`AppendData` 当作可替换）；Unix 文件 `chmod 644`、祖先目录 `chmod 755` 或加 sticky 位；确认 manifest 路径 |
+| 报 bundle 被非受信主体写入 / 无法读取 | 文件或祖先目录权限过宽、是链接，或路径不可读 | Windows 收紧 ACL（目录只把 `Delete`/`DeleteSubdirectoriesAndFiles`/`ChangePermissions`/`TakeOwnership`/`Modify`/`FullControl` 当作可替换；`CreateFiles`/`CreateDirectories`/`AppendData` 不算）；Unix 文件 `chmod 644`、祖先目录 `chmod 755` 或加 sticky 位；确认 manifest 路径 |
 | 报 `SSH destination ... is not mapped` | 目标不在 targets.json，或使用了未配置的 `-J` | 在 MDM 中补 `match` / `transport_hop`；确认 `host:port` 写法 |
 | 报 `does not match the MDM transport hop` | `-J` 与 `transport_hop.match` 不一致 | 修正 targets.json 或使用配置中的跳板机别名 |
 | 报 `No SSH user and no MDM principal` | 命令没有用户名且目标没有 `principals` | 使用 `user@host` 或补 targets.json `principals` / `principal_map` |

@@ -619,7 +619,7 @@ public class CaRuntimeTests
     }
 
     [Fact]
-    public void WindowsAncestorDirectoryWithCreateFilesIsRejected()
+    public void WindowsAncestorDirectoryWithDeleteChildIsRejected()
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -634,6 +634,26 @@ public class CaRuntimeTests
         AddUsersWriteAce(outer);
 
         Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(manifestPath));
+    }
+
+    [Fact]
+    public void WindowsAncestorDirectoryWithCreateFilesIsAccepted()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var outer = Path.Combine(fixture.Dir.Path, "outer");
+        var inner = Path.Combine(outer, "inner");
+        Directory.CreateDirectory(inner);
+        var manifestPath = Path.Combine(inner, "manifest.json");
+        File.Copy(fixture.ManifestPath, manifestPath);
+        // Windows grants Users (CI)(WD) on C:\Users and this ACE must not be mistaken for a
+        // directory-replacement right: creating a new child cannot replace the directory entry.
+        AddUsersAce(outer, FileSystemRights.CreateFiles);
+
+        Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(manifestPath));
     }
 
     [Fact]
@@ -693,7 +713,12 @@ public class CaRuntimeTests
         Assert.Equal(CaTestData.TargetUuid, runtime.Targets.Targets.Single().Uuid);
     }
 
-    private static void AddUsersWriteAce(string path)
+    private static void AddUsersWriteAce(string path) =>
+        AddUsersAce(path, Directory.Exists(path)
+            ? FileSystemRights.DeleteSubdirectoriesAndFiles
+            : FileSystemRights.WriteData);
+
+    private static void AddUsersAce(string path, FileSystemRights rights)
     {
         var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
         if (Directory.Exists(path))
@@ -701,14 +726,14 @@ public class CaRuntimeTests
             var directory = new DirectoryInfo(path);
             var security = directory.GetAccessControl();
             security.AddAccessRule(new FileSystemAccessRule(
-                users, FileSystemRights.WriteData, AccessControlType.Allow));
+                users, rights, AccessControlType.Allow));
             directory.SetAccessControl(security);
             return;
         }
         var info = new FileInfo(path);
         var fileSecurity = info.GetAccessControl();
         fileSecurity.AddAccessRule(new FileSystemAccessRule(
-            users, FileSystemRights.WriteData, AccessControlType.Allow));
+            users, rights, AccessControlType.Allow));
         info.SetAccessControl(fileSecurity);
     }
 }

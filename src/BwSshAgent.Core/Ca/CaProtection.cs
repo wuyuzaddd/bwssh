@@ -253,12 +253,15 @@ public static class CaSecretFile
     private static void VerifyNoBroadWriteAccess(
         FileSystemSecurity security, string fullName, bool isDirectory)
     {
-        // A directory entry can be replaced by deleting/renaming it, rewriting its DACL/owner, or
-        // adding a file at that name. CreateDirectories/AppendData only add subdirectories and are
-        // granted on ProgramData by design, so they are not replacement rights for a directory.
+        // A directory entry can be replaced by deleting/renaming it (Delete,
+        // DeleteSubdirectoriesAndFiles), rewriting its DACL/owner, or granting an all-in-one right
+        // that includes those. CreateFiles/WriteData and CreateDirectories/AppendData only add
+        // entries inside the directory; they cannot delete or rename the directory itself, and the
+        // file's own DACL is checked separately. Windows grants Users CreateFiles on C:\Users and
+        // CreateDirectories on C:\ProgramData by design, so both are accepted for ancestors.
         // Inherit-only ACEs do not apply to this object and cannot replace it.
         var writeRights = isDirectory
-            ? FileSystemRights.CreateFiles | FileSystemRights.Delete |
+            ? FileSystemRights.Delete |
               FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
               FileSystemRights.TakeOwnership | FileSystemRights.Modify | FileSystemRights.FullControl
             : FileSystemRights.WriteData | FileSystemRights.AppendData |
