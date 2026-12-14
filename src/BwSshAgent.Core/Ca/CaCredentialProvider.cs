@@ -50,6 +50,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private CaAuditPipeline? _audit;
     private long _epoch;
     private long _identityEpoch;
+    // Bumped under _gate every time Unlocked is published. A reload captures it before draining so a
+    // lock/unlock cycle that already notified during that drain is not announced a second time.
+    private long _unlockGeneration;
     private int _auditGenerations;
     private bool _locked;
     private bool _reloading;
@@ -350,6 +353,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             _inflight.Clear();
             _locked = false;
             _lastError = null;
+            _unlockGeneration++;
             Unlocked?.Invoke();
         }
         SetStatus(CaRunPhase.Idle, null);
@@ -372,11 +376,13 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             Task[] pending;
             long epoch;
             long identityEpoch;
+            long unlockGeneration;
             lock (_gate)
             {
                 _epoch++;
                 epoch = _epoch;
                 identityEpoch = _identityEpoch;
+                unlockGeneration = _unlockGeneration;
                 _reloading = true;
                 // Keep the broker, client and identity intact until the old uploader is proven
                 // quiescent: a timed-out reload must be able to keep using the old identity.
@@ -468,9 +474,12 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                         swapped = true;
                         // Lock()/Unlock() may have run while the old flush was awaited, and an audit
                         // 401 may have invalidated the *old* identity generation during the drain.
-                        // Neither may survive the swap: the first keeps the lock, the second is
-                        // superseded by the identity this reload just installed.
+                        // A lock keeps the provider locked; a drain-time 401 is dropped by
+                        // PublishAuthenticationRejected and only ever reaches the caller that reports
+                        // the reload's own failure. Unlock() already notified the user for this drain,
+                        // so the swap must not publish a duplicate Unlocked for the same transition.
                         var rejectedDuringDrain = _identityEpoch != identityEpoch;
+                        var alreadyNotified = _unlockGeneration != unlockGeneration;
                         _identityEpoch = nextIdentityEpoch;
                         _inflight.Clear();
                         _broker.DestroyAll();
@@ -480,18 +489,12 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                         _audit = replacement;
                         _needsEnrollment = identity == null;
                         var stillCurrent = (epoch == _epoch || rejectedDuringDrain) && !_locked;
-                        if (stillCurrent)
-                        {
-                            _locked = false;
-                            // Never leave an unrelated earlier error visible when the reload found no
-                            // readable identity: surface the actual failure instead.
-                            _lastError = identity == null ? identityMissingMessage : null;
-                        }
-                        else if (identity == null)
-                        {
-                            _lastError = identityMissingMessage;
-                        }
-                        unlocked = identity != null && stillCurrent;
+                        // A Lock() that raced the drain keeps the provider locked; the swapped identity
+                        // is authoritative for everything else: an unrelated earlier error (or a
+                        // superseded drain-time 401) must never stay visible, and a readable identity is
+                        // never reported as "re-enrollment required", not even while locked.
+                        _lastError = identity == null ? identityMissingMessage : null;
+                        unlocked = identity != null && stillCurrent && !alreadyNotified;
                         // Clear the drain phase before publishing state: a subscriber may start an
                         // issuance from Unlocked and must not see a rejected audit flush or stale epoch.
                         _reloading = false;
@@ -499,8 +502,15 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                         {
                             // The decision above was made under this gate and nothing can re-lock between
                             // it and the event, so a reload cannot publish Unlocked after a later Lock().
+                            _unlockGeneration++;
                             SetStatus(CaRunPhase.Idle, null);
                             Unlocked?.Invoke();
+                        }
+                        else if (identity != null && _status.Phase == CaRunPhase.EnrollmentRequired)
+                        {
+                            // A rejection that arrived before the reload started, or while locked,
+                            // described an identity this swap has already replaced.
+                            SetStatus(CaRunPhase.Idle, null);
                         }
                         reloadSucceeded = identity != null;
                     }
@@ -1290,25 +1300,46 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 
     /// <summary>
     /// Publishes the re-enrollment state for the identity generation that was just invalidated. The
-    /// publish is dropped when a reload installed a newer generation while this 401 was in flight: that
-    /// swap already published the new identity as <see cref="CaRunPhase.Idle"/>, so the rejection of the
-    /// replaced identity must not overwrite it with a stale error or an "enrollment required" phase.
+    /// publish is dropped when a reload installed a newer generation while this 401 was in flight, or
+    /// when the reload is still draining: that reload owns the next publish and already supersedes the
+    /// rejected identity. A dropped publish is still written to diagnostics so the CA rejection stays
+    /// traceable, but it can never make a fresh identity look like it needs re-enrollment.
     /// </summary>
     private void PublishAuthenticationRejected(string message, long invalidatedEpoch)
     {
         var rejection = L.T(
             "CA 拒绝了设备凭据，需要重新注册。",
             "CA rejected the device credentials; re-enrollment is required.");
+        string? dropped = null;
         lock (_gate)
         {
-            if (_disposed || invalidatedEpoch != _identityEpoch)
+            if (_disposed)
             {
                 return;
             }
-            _lastError = rejection;
-            // Publish under the gate: the reload swap publishes Idle under the same gate, so the two
-            // state transitions can never be reordered relative to each other.
-            SetStatus(CaRunPhase.EnrollmentRequired, rejection);
+            if (invalidatedEpoch != _identityEpoch)
+            {
+                dropped = "CA device credentials were rejected after the identity was replaced; " +
+                          "the superseded rejection was not published.";
+            }
+            else if (_reloading)
+            {
+                dropped = "CA device credentials were rejected while the identity was reloading; " +
+                          "the reload owns the re-enrollment state, so the superseded rejection was " +
+                          "not published.";
+            }
+            else
+            {
+                _lastError = rejection;
+                // Publish under the gate: the reload swap publishes Idle under the same gate, so the two
+                // state transitions can never be reordered relative to each other.
+                SetStatus(CaRunPhase.EnrollmentRequired, rejection);
+            }
+        }
+        if (dropped != null)
+        {
+            _diagnostics?.Invoke(dropped + " " + message);
+            return;
         }
         _diagnostics?.Invoke(message);
         LockedOrLoggedOut?.Invoke();
