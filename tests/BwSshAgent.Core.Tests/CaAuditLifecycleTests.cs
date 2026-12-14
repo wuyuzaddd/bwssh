@@ -451,6 +451,45 @@ public class CaAuditLifecycleTests
     }
 
     [Fact]
+    public async Task LockAndAnAudit401DuringTheReloadDrainLeaveTheNewIdentityWithoutEnrollmentRequired()
+    {
+        using var harness = await Harness.CreateAsync();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(28));
+
+        var flush = harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        harness.Ca.AuditProblem = (HttpStatusCode.Unauthorized, "UNAUTHENTICATED");
+
+        var reload = harness.Provider.ReloadIdentityAsync();
+        await Task.Delay(300);
+        Assert.False(reload.IsCompleted);
+
+        // A manual lock races the drain, and the blocked upload then fails with a 401 that belongs to
+        // the identity the reload is about to replace.
+        harness.Provider.Lock();
+        gate.Set();
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(15)));
+        await flush.WaitAsync(TimeSpan.FromSeconds(15));
+
+        // The swap installed the fresh identity. The lock must survive, but the superseded 401 must
+        // not: a valid identity must never be reported as "re-enrollment required", not even while the
+        // provider stays locked, and the dropped publish must stay visible in diagnostics.
+        Assert.Equal(CredentialState.Locked, harness.Provider.State);
+        Assert.False(harness.Provider.EnrollmentRequired);
+        Assert.NotEqual(CaRunPhase.EnrollmentRequired, harness.Provider.Status.Phase);
+        Assert.Null(harness.Provider.LastError);
+        Assert.Contains(harness.Diagnostics,
+            m => m.Contains("superseded", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
     public async Task DrainDeadlineSucceedsWhenEveryFlushHasAlreadyCompleted()
     {
         // The deadline has already passed, but a completed flush is not a timeout: reload must be
@@ -633,6 +672,43 @@ public class CaAuditLifecycleTests
 
         Assert.Equal(1, Volatile.Read(ref unlocked));
         Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
+    }
+
+    [Fact]
+    public async Task LockUnlockAndAnAudit401DuringTheReloadDrainEmitUnlockedExactlyOnce()
+    {
+        using var harness = await Harness.CreateAsync();
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        harness.Ca.AuditProblem = (HttpStatusCode.Unauthorized, "UNAUTHENTICATED");
+        var unlocked = 0;
+        harness.Provider.Unlocked += () => Interlocked.Increment(ref unlocked);
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(29));
+
+        var flush = harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        var reload = harness.Provider.ReloadIdentityAsync();
+        await Task.Delay(300);
+        Assert.False(reload.IsCompleted);
+
+        // The manual lock/unlock cycle already told the user the provider is unlocked. The 401 that
+        // lands afterwards must not turn that epoch change into a second Unlocked notification.
+        harness.Provider.Lock();
+        harness.Provider.Unlock();
+        Assert.Equal(1, Volatile.Read(ref unlocked));
+
+        gate.Set();
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(15)));
+        await flush.WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.Equal(1, Volatile.Read(ref unlocked));
+        Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
+        Assert.False(harness.Provider.EnrollmentRequired);
+        Assert.Null(harness.Provider.LastError);
+        Assert.Equal(CaRunPhase.Idle, harness.Provider.Status.Phase);
     }
 
     [Fact]
