@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -666,6 +667,96 @@ public class CaRuntimeTests
         {
             File.SetUnixFileMode(outer, original);
         }
+    }
+
+    [Fact]
+    public void StickyAncestorRejectsATrustRootFileOwnedByAnotherUser()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var path = Path.Combine("/tmp",
+            "bwssh-sticky-owner-" + Guid.NewGuid().ToString("N") + ".json");
+        File.Copy(fixture.ManifestPath, path);
+        File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                                   UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+        var name = Path.GetFileName(path);
+        var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
+        try
+        {
+            // Simulates an attacker-owned 0644 file planted directly in sticky /tmp. The sticky
+            // directory itself is root-owned; only the file owner is untrusted.
+            CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                string.Equals(Path.GetFileName(candidate), name, StringComparison.Ordinal)
+                    ? (true, 424242u)
+                    : (false, 0u);
+
+            Assert.Throws<CaConfigurationException>(
+                () => CaSecretFile.ReadTrustedConfiguration(path));
+
+            // Root/current-user ownership makes the same file acceptable.
+            CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                string.Equals(Path.GetFileName(candidate), name, StringComparison.Ordinal)
+                    ? (true, 0u)
+                    : (false, 0u);
+            Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(path));
+        }
+        finally
+        {
+            CaSecretFile.UnixOwnerProbeForTest = originalProbe;
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void NonStickyAncestorOwnedByAServiceAccountIsAccepted()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var outer = Path.Combine(fixture.Dir.Path, "service-owned");
+        Directory.CreateDirectory(outer);
+        var manifestPath = Path.Combine(outer, "manifest.json");
+        File.Copy(fixture.ManifestPath, manifestPath);
+        File.SetUnixFileMode(outer,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
+        try
+        {
+            // Simulates an admin/service-owned 0755 MDM directory: non-sticky ancestors do not require
+            // owner trust, only the absence of group/other write bits.
+            CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(outer),
+                    StringComparison.Ordinal)
+                    ? (true, 424242u)
+                    : (false, 0u);
+
+            Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(manifestPath));
+        }
+        finally
+        {
+            CaSecretFile.UnixOwnerProbeForTest = originalProbe;
+        }
+    }
+
+    [Fact]
+    public void UnixUidOffsetsAreVerifiedPerPlatformAndFailClosedElsewhere()
+    {
+        Assert.Equal(16, CaSecretFile.UnixUidOffset(true, false, Architecture.X64));
+        Assert.Equal(16, CaSecretFile.UnixUidOffset(true, false, Architecture.Arm64));
+        Assert.Equal(28, CaSecretFile.UnixUidOffset(false, true, Architecture.X64));
+        Assert.Equal(24, CaSecretFile.UnixUidOffset(false, true, Architecture.Arm64));
+        Assert.Equal(20, CaSecretFile.UnixUidOffset(false, true, Architecture.X86));
+        Assert.Throws<CaConfigurationException>(
+            () => CaSecretFile.UnixUidOffset(false, false, Architecture.X64));
+        Assert.Throws<CaConfigurationException>(
+            () => CaSecretFile.UnixUidOffset(false, true, Architecture.Arm));
     }
 
     [Fact]

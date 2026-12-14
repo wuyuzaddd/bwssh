@@ -108,6 +108,7 @@ public static class CaSecretFile
         // The final file itself must not be a link. Ancestors may be system links (for example macOS
         // /var -> /private/var), so on Unix the path is resolved once and the real chain is validated.
         var trustPath = fullPath;
+        var stickyAncestor = false;
         try
         {
             EnsureNotLink(fullPath);
@@ -118,10 +119,14 @@ public static class CaSecretFile
             else
             {
                 trustPath = ResolveUnixRealPath(fullPath);
-                EnsureUnixAncestorChainTrusted(fullPath);
-                EnsureUnixAncestorChainTrusted(trustPath);
+                stickyAncestor |= EnsureUnixAncestorChainTrusted(fullPath);
+                stickyAncestor |= EnsureUnixAncestorChainTrusted(trustPath);
             }
             EnsureNotWritableByUntrusted(trustPath);
+            if (!OperatingSystem.IsWindows() && stickyAncestor)
+            {
+                EnsureUnixTrustRootOwnerTrusted(trustPath);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                        PlatformNotSupportedException or InvalidOperationException)
@@ -218,25 +223,35 @@ public static class CaSecretFile
 
     /// <summary>
     /// Unix ancestor walk. Legitimate system symlinks (macOS <c>/var</c> -> <c>/private/var</c>, the
-    /// <c>/tmp</c> link) are allowed, but every directory must be owned by root or the current user and
-    /// must not be group/other writable unless it is sticky (and still trusted). A group/other-writable
-    /// non-sticky directory, or a symlink owned by another user, can redirect the path and is rejected.
+    /// <c>/tmp</c> link) are allowed, but a group/other-writable directory is accepted only when it is
+    /// sticky, and a sticky directory must be owned by root or the current user. Non-sticky ancestors
+    /// only need the group/other write bits clear, so an admin/service-owned 0755 MDM directory is
+    /// valid. A group/other-writable non-sticky directory, or a symlink owned by another user, can
+    /// redirect the path and is rejected. Returns true when any ancestor carried the sticky bit.
     /// </summary>
     [UnsupportedOSPlatform("windows")]
-    private static void EnsureUnixAncestorChainTrusted(string path)
+    private static bool EnsureUnixAncestorChainTrusted(string path)
     {
+        var stickySeen = false;
         var directory = Directory.GetParent(path);
         while (directory != null)
         {
             var name = directory.FullName;
-            if (!IsUnixOwnerTrusted(name, followLinks: true))
-            {
-                throw new CaConfigurationException(
-                    $"An ancestor directory of MDM file '{path}' is owned by an untrusted user.");
-            }
             var mode = File.GetUnixFileMode(name);
+            var sticky = (mode & UnixFileMode.StickyBit) != 0;
             const UnixFileMode write = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
-            if ((mode & write) != 0 && (mode & UnixFileMode.StickyBit) == 0)
+            if (sticky)
+            {
+                stickySeen = true;
+                // A sticky directory that is writable by group/other only protects entries whose owner
+                // matches; a directory owned by an untrusted user could still be renamed/replaced.
+                if (!IsUnixOwnerTrusted(name, followLinks: true))
+                {
+                    throw new CaConfigurationException(
+                        $"A sticky ancestor directory of MDM file '{path}' is owned by an untrusted user.");
+                }
+            }
+            else if ((mode & write) != 0)
             {
                 throw new CaConfigurationException(
                     $"An ancestor directory of MDM file '{path}' is writable by group/other without the sticky bit.");
@@ -247,6 +262,22 @@ public static class CaSecretFile
                     $"MDM file '{path}' is reached through a symlink owned by an untrusted user.");
             }
             directory = directory.Parent;
+        }
+        return stickySeen;
+    }
+
+    /// <summary>
+    /// A sticky ancestor means another account may have planted or replaced the trust-root file itself.
+    /// It must therefore be owned by root or the current user even though it is not writable by
+    /// group/other.
+    /// </summary>
+    [UnsupportedOSPlatform("windows")]
+    private static void EnsureUnixTrustRootOwnerTrusted(string path)
+    {
+        if (!IsUnixOwnerTrusted(path, followLinks: true))
+        {
+            throw new CaConfigurationException(
+                $"MDM file '{path}' is inside a sticky directory but is not owned by the current user or root.");
         }
     }
 
@@ -279,9 +310,24 @@ public static class CaSecretFile
         return owner == 0 || owner == UnixGetEuid();
     }
 
+    /// <summary>
+    /// Test seam: lets a test simulate an attacker-owned file/ancestor without requiring chown. A probe
+    /// returns <c>false</c> for paths it does not care about so the real libc lookup still runs.
+    /// </summary>
+    internal static Func<string, bool, (bool Ok, uint Owner)>? UnixOwnerProbeForTest { get; set; }
+
     private static bool TryGetUnixOwner(string path, bool followLinks, out uint owner)
     {
         owner = 0;
+        if (UnixOwnerProbeForTest is { } probe)
+        {
+            var (ok, probeOwner) = probe(path, followLinks);
+            if (ok)
+            {
+                owner = probeOwner;
+                return true;
+            }
+        }
         const int Size = 512;
         var buffer = Marshal.AllocHGlobal(Size);
         try
@@ -297,9 +343,9 @@ public static class CaSecretFile
             {
                 return false;
             }
-            var uidOffset = OperatingSystem.IsMacOS()
-                ? 16
-                : RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 24 : 28;
+            var uidOffset = UnixUidOffset(
+                OperatingSystem.IsMacOS(), OperatingSystem.IsLinux(),
+                RuntimeInformation.ProcessArchitecture);
             owner = (uint)Marshal.ReadInt32(buffer, uidOffset);
             return true;
         }
@@ -307,6 +353,33 @@ public static class CaSecretFile
         {
             Marshal.FreeHGlobal(buffer);
         }
+    }
+
+    /// <summary>
+    /// Verified offsets of <c>st_uid</c> in the libc <c>struct stat</c>. Unsupported OS/architectures
+    /// fail closed instead of reading a random field and mis-trusting an owner.
+    /// </summary>
+    internal static int UnixUidOffset(bool isMacOs, bool isLinux, Architecture architecture)
+    {
+        if (isMacOs)
+        {
+            // Verified for both x86_64 and arm64 macOS.
+            return 16;
+        }
+        if (!isLinux)
+        {
+            throw new CaConfigurationException(
+                "Unix file ownership cannot be verified on this operating system.");
+        }
+        return architecture switch
+        {
+            Architecture.X64 => 28,
+            Architecture.Arm64 => 24,
+            // Documented 32-bit Linux fallback: i386 struct stat (no LFS) puts st_uid at 20.
+            Architecture.X86 => 20,
+            _ => throw new CaConfigurationException(
+                $"Unix file ownership cannot be verified on architecture '{architecture}'."),
+        };
     }
 
     [DllImport("libc", EntryPoint = "realpath", SetLastError = true)]
@@ -594,7 +667,7 @@ public sealed class CaEnrollmentTokenSource
         {
             token = raw.Trim();
         }
-        if (token.Length < 32 || token.Length > 8192 || token.Any(char.IsWhiteSpace))
+        if (!IsPrintableToken(token))
         {
             throw new CaConfigurationException("Enrollment token format is invalid.");
         }
@@ -607,6 +680,15 @@ public sealed class CaEnrollmentTokenSource
         }
         return new CaEnrollmentToken(token, subject, _file);
     }
+
+    /// <summary>
+    /// An opaque enrollment token is printable ASCII with no whitespace, control characters or
+    /// replacement characters. A corrupt/binary file decoded as UTF-8 or UTF-16 therefore fails closed
+    /// instead of being trimmed, consumed and deleted as if it were a token.
+    /// </summary>
+    internal static bool IsPrintableToken(string token) =>
+        token.Length is >= 32 and <= 8192 &&
+        token.All(c => c is >= (char)0x21 and <= (char)0x7E);
 
     /// <summary>
     /// Decodes a token file as UTF-8, or as UTF-16LE/BE when it starts with the corresponding BOM.

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json.Nodes;
 using BwSshAgent.Core.Ca;
@@ -301,5 +302,67 @@ public class AuditUploaderTests
         Assert.Single(handler.Requests);
         Assert.Equal(2, harness.Outbox.Stats().Pending);
         Assert.NotNull(harness.Outbox.Inflight());
+    }
+
+    [Fact]
+    public void SignAfterDisposeIsRetryableInsteadOfLookingPermanent()
+    {
+        var signer = new CaAuditSigner(AuditTestSupport.Identity());
+        signer.Dispose();
+
+        var ex = Assert.Throws<CaTransientException>(() =>
+            signer.Sign(Guid.NewGuid().ToString("D"), DateTimeOffset.UtcNow, [AuditTestSupport.Event()]));
+
+        // A zeroed key must never produce a "bad signature" that the uploader classifies as a permanent
+        // rejection and deletes.
+        Assert.Equal(CaAuditFailure.Retry, CaAuditUploader.Classify(ex));
+    }
+
+    [Fact]
+    public async Task DisposedSignerKeepsTheBatchBufferedInsteadOfDeletingIt()
+    {
+        await using var harness = await Harness.CreateAsync();
+        harness.Append();
+        harness.Signer.Dispose();
+        var handler = new AuditHttpHandler(Accept);
+
+        await Assert.ThrowsAsync<CaTransientException>(
+            () => harness.Uploader(harness.Client(handler)).RunAsync(CancellationToken.None));
+
+        Assert.Empty(handler.Requests);
+        Assert.Equal(1, harness.Outbox.Stats().Pending);
+        Assert.Empty(harness.Outbox.Rejected());
+        Assert.Null(harness.Outbox.Inflight());
+    }
+
+    [Fact]
+    public async Task DisposingDuringSigningNeverProducesAnInvalidSignature()
+    {
+        var identity = AuditTestSupport.Identity();
+        var signer = new CaAuditSigner(identity);
+        using var certificate = identity.CreateClientCertificate();
+        using var publicKey = certificate.GetECDsaPublicKey()!;
+        var batchId = Guid.NewGuid().ToString("D");
+        var sentAt = new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero);
+        var events = new[] { AuditTestSupport.Event(1) };
+
+        var signing = Enumerable.Range(0, 32).Select(_ => Task.Run(() =>
+        {
+            try
+            {
+                return signer.Sign(batchId, sentAt, events);
+            }
+            catch (CaTransientException)
+            {
+                return null;
+            }
+        })).ToList();
+        var disposed = Task.Run(signer.Dispose);
+        var results = await Task.WhenAll(signing);
+        await disposed;
+
+        var signed = results.OfType<CaSignedAuditBatch>().ToList();
+        Assert.NotEmpty(signed);
+        Assert.All(signed, batch => Assert.True(CaAuditSigner.Verify(batch.Batch, publicKey)));
     }
 }

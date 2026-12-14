@@ -27,6 +27,8 @@ public sealed class CaAuditSigner : IDisposable
     private readonly X509Certificate2 _certificate;
     private readonly ECDsa _key;
     private readonly ECPrivateKeyParameters _signingKey;
+    private readonly Lock _signGate = new();
+    private bool _disposed;
 
     public CaAuditSigner(CaDeviceIdentity identity)
     {
@@ -65,43 +67,55 @@ public sealed class CaAuditSigner : IDisposable
         DateTimeOffset sentAt,
         IReadOnlyList<CaAuditEvent> events)
     {
-        if (!CaAuditEventRules.IsUuid(batchId))
+        // Serialize with Dispose so the key can never be zeroed halfway through a signature. After
+        // disposal Sign must fail retryably: a zeroed key would otherwise produce a "malformed
+        // signature" that the uploader classifies as a permanent rejection and deletes.
+        lock (_signGate)
         {
-            throw new CaConfigurationException("batch_id must be a canonical UUID.");
-        }
-        if (sentAt == default)
-        {
-            throw new CaConfigurationException("sent_at is required.");
-        }
-        if (events.Count is < 1 or > CaAuditUploader.MaxBatchEvents)
-        {
-            throw new CaConfigurationException(
-                $"An audit batch needs 1-{CaAuditUploader.MaxBatchEvents} events.");
-        }
-        foreach (var e in events)
-        {
-            CaAuditEventValidator.Validate(e);
-        }
-        var utc = sentAt.ToUniversalTime();
-        var canonical = CanonicalBatchPayload(batchId, DeviceUuid, utc, events);
-        var hash = SHA256.HashData(canonical);
-        var signature = SignDeterministic(hash);
-        var batch = new CaAuditEventBatch
-        {
-            BatchId = batchId,
-            DeviceUuid = DeviceUuid,
-            SentAt = utc,
-            Events = events,
-            Signature = new CaAuditBatchSignature
+            if (_disposed)
             {
-                Algorithm = Algorithm,
-                KeyId = DeviceUuid,
-                Signature = Convert.ToBase64String(signature),
-                SignedAt = utc,
-                BatchHash = Convert.ToHexStringLower(hash),
-            },
-        };
-        return new CaSignedAuditBatch(batch, canonical);
+                throw new CaTransientException(
+                    "The audit signer was disposed; the batch stays buffered for the next run.",
+                    TimeSpan.Zero);
+            }
+            if (!CaAuditEventRules.IsUuid(batchId))
+            {
+                throw new CaConfigurationException("batch_id must be a canonical UUID.");
+            }
+            if (sentAt == default)
+            {
+                throw new CaConfigurationException("sent_at is required.");
+            }
+            if (events.Count is < 1 or > CaAuditUploader.MaxBatchEvents)
+            {
+                throw new CaConfigurationException(
+                    $"An audit batch needs 1-{CaAuditUploader.MaxBatchEvents} events.");
+            }
+            foreach (var e in events)
+            {
+                CaAuditEventValidator.Validate(e);
+            }
+            var utc = sentAt.ToUniversalTime();
+            var canonical = CanonicalBatchPayload(batchId, DeviceUuid, utc, events);
+            var hash = SHA256.HashData(canonical);
+            var signature = SignDeterministic(hash);
+            var batch = new CaAuditEventBatch
+            {
+                BatchId = batchId,
+                DeviceUuid = DeviceUuid,
+                SentAt = utc,
+                Events = events,
+                Signature = new CaAuditBatchSignature
+                {
+                    Algorithm = Algorithm,
+                    KeyId = DeviceUuid,
+                    Signature = Convert.ToBase64String(signature),
+                    SignedAt = utc,
+                    BatchHash = Convert.ToHexStringLower(hash),
+                },
+            };
+            return new CaSignedAuditBatch(batch, canonical);
+        }
     }
 
     /// <summary>
@@ -167,12 +181,20 @@ public sealed class CaAuditSigner : IDisposable
 
     public void Dispose()
     {
-        // BouncyCastle's ECPrivateKeyParameters has no Clear/Dispose API and its BigInteger keeps the
-        // scalar in an internal uint[]; zero that magnitude and the sign so the copied device key does
-        // not linger in memory until GC. Best effort: a future BouncyCastle layout may move the fields.
-        TryClearBigInteger(_signingKey.D);
-        _key.Dispose();
-        _certificate.Dispose();
+        lock (_signGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            // BouncyCastle's ECPrivateKeyParameters has no Clear/Dispose API and its BigInteger keeps the
+            // scalar in an internal uint[]; zero that magnitude and the sign so the copied device key
+            // does not linger in memory until GC. Best effort: a future BouncyCastle layout may move the fields.
+            TryClearBigInteger(_signingKey.D);
+            _key.Dispose();
+            _certificate.Dispose();
+        }
     }
 
     internal static bool TryClearBigInteger(BigInteger value)

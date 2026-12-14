@@ -182,6 +182,49 @@ public class DeviceIdentityStoreTests
     }
 
     [Fact]
+    public void CorruptBinaryTokenFileIsRejectedWithoutDeletingIt()
+    {
+        using var dir = new CaTempDirectory();
+        var path = Path.Combine(dir.Path, "enroll.token");
+        // Invalid UTF-8 decodes to U+FFFD replacement characters, not a token.
+        File.WriteAllBytes(path, Enumerable.Repeat((byte)0xFF, 64).ToArray());
+        SetOwnerOnly(path);
+
+        Assert.Throws<CaConfigurationException>(
+            () => CaEnrollmentTokenSource.FromFile(path).Consume());
+
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public void Utf16TokenWithControlCharactersIsRejectedWithoutDeletingIt()
+    {
+        using var dir = new CaTempDirectory();
+        var path = Path.Combine(dir.Path, "enroll.token");
+        var text = "token-" + new string('\u0001', 40);
+        var body = System.Text.Encoding.Unicode.GetBytes(text);
+        var bytes = new byte[body.Length + 2];
+        bytes[0] = 0xFF;
+        bytes[1] = 0xFE;
+        body.CopyTo(bytes, 2);
+        File.WriteAllBytes(path, bytes);
+        SetOwnerOnly(path);
+
+        Assert.Throws<CaConfigurationException>(
+            () => CaEnrollmentTokenSource.FromFile(path).Consume());
+
+        Assert.True(File.Exists(path));
+    }
+
+    private static void SetOwnerOnly(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    [Fact]
     public async Task TokenSubjectClaimMustMatchTheMdmProfile()
     {
         using var dir = new CaTempDirectory();
