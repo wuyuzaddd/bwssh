@@ -49,6 +49,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private CaClient? _client;
     private CaAuditPipeline? _audit;
     private long _epoch;
+    private long _identityEpoch;
     private int _auditGenerations;
     private bool _locked;
     private bool _reloading;
@@ -339,22 +340,17 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     {
         lock (_gate)
         {
-            if (_identity == null || EnrollmentRequired)
+            if (_identity == null || EnrollmentRequired || !_locked)
             {
+                // Already unlocked (for example a duplicate toast action) is a no-op: it must not
+                // bump the key generation, drop an in-flight issuance, or clear a reload-drain error.
                 return;
             }
-            var wasLocked = _locked;
-            // Every unlock is a key-generation boundary, not only the locked -> unlocked transition.
-            // Otherwise an issuance started before an explicit Unlock() could still publish into the
-            // new state. Clearing _inflight prevents a later Prepare from joining that stale task.
             _epoch++;
             _inflight.Clear();
             _locked = false;
             _lastError = null;
-            if (wasLocked)
-            {
-                Unlocked?.Invoke();
-            }
+            Unlocked?.Invoke();
         }
         SetStatus(CaRunPhase.Idle, null);
     }
@@ -417,6 +413,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             CaDeviceIdentity? identity;
             bool unlocked;
             bool disposedNow;
+            bool reloadSucceeded;
+            bool swapped = false;
             lock (_gate)
             {
                 if (_disposed)
@@ -424,6 +422,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                     disposedNow = true;
                     identity = null;
                     unlocked = false;
+                    reloadSucceeded = false;
+                    swapped = true;
                     _reloading = false;
                 }
                 else
@@ -433,39 +433,81 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                     // because the epoch is stale, but never swap with a tracked request outstanding.
                     TerminalizeActiveRequestsLocked(
                         "provider reloaded while waiting for the CA approval");
-                    _inflight.Clear();
-                    _broker.DestroyAll();
-                    DisposeClient();
                     identity = _store.LoadIdentity();
-                    _identity?.Clear();
-                    _identity = identity;
-                    _audit = CreateAudit(identity);
-                    _needsEnrollment = identity == null;
-                    // Lock()/Unlock() may have run while the old flush was awaited. Only clear the
-                    // lock when the generation is unchanged and nobody locked in the meantime;
-                    // otherwise keep it locked and do not fire Unlocked.
-                    var stillCurrent = epoch == _epoch && !_locked;
-                    if (stillCurrent)
+                    var identityMissingMessage = L.T(
+                        "注册完成，但无法读取新的设备身份；请重新注册。",
+                        "Enrollment completed, but the new device identity could not be read; re-enrollment is required.");
+                    // A successful swap gets a fresh identity generation even when the token text did
+                    // not change: the replacement pipeline must not inherit callbacks from the old one.
+                    var nextIdentityEpoch = _identityEpoch + 1;
+                    var replacement = CreateAudit(identity, nextIdentityEpoch);
+                    if (identity != null && replacement == null)
                     {
-                        _locked = false;
-                        _lastError = null;
+                        // Fail closed at reload time (rather than succeeding and aborting every later
+                        // Prepare). Keep the drained old pipeline and identity usable until the
+                        // audit directory is repaired.
+                        var auditMessage = L.T(
+                            "无法切换 CA 身份：审计通道不可用，已保留当前身份，请检查审计目录后重试。",
+                            "Could not switch the CA identity: the audit pipeline is unavailable. The current identity was kept; check the audit directory and try again.");
+                        _reloading = false;
+                        if (epoch == _epoch && !_locked)
+                        {
+                            _lastError = auditMessage;
+                        }
+                        _diagnostics?.Invoke(
+                            "CA identity reload aborted: the audit pipeline is unavailable.");
+                        SetStatus(CaRunPhase.Failed, auditMessage);
+                        unlocked = false;
+                        reloadSucceeded = false;
                     }
-                    unlocked = identity != null && stillCurrent;
-                    // Clear the drain phase before publishing state: a subscriber may start an
-                    // issuance from Unlocked and must not see a rejected audit flush or stale epoch.
-                    _reloading = false;
-                    if (unlocked)
+                    else
                     {
-                        // The decision above was made under this gate and nothing can re-lock between
-                        // it and the event, so a reload cannot publish Unlocked after a later Lock().
-                        SetStatus(CaRunPhase.Idle, null);
-                        Unlocked?.Invoke();
+                        swapped = true;
+                        _identityEpoch = nextIdentityEpoch;
+                        _inflight.Clear();
+                        _broker.DestroyAll();
+                        DisposeClient();
+                        _identity?.Clear();
+                        _identity = identity;
+                        _audit = replacement;
+                        _needsEnrollment = identity == null;
+                        // Lock()/Unlock() may have run while the old flush was awaited. Only clear the
+                        // lock when the generation is unchanged and nobody locked in the meantime;
+                        // otherwise keep it locked and do not fire Unlocked.
+                        var stillCurrent = epoch == _epoch && !_locked;
+                        if (stillCurrent)
+                        {
+                            _locked = false;
+                            // Never leave an unrelated earlier error visible when the reload found no
+                            // readable identity: surface the actual failure instead.
+                            _lastError = identity == null ? identityMissingMessage : null;
+                        }
+                        else if (identity == null)
+                        {
+                            _lastError = identityMissingMessage;
+                        }
+                        unlocked = identity != null && stillCurrent;
+                        // Clear the drain phase before publishing state: a subscriber may start an
+                        // issuance from Unlocked and must not see a rejected audit flush or stale epoch.
+                        _reloading = false;
+                        if (unlocked)
+                        {
+                            // The decision above was made under this gate and nothing can re-lock between
+                            // it and the event, so a reload cannot publish Unlocked after a later Lock().
+                            SetStatus(CaRunPhase.Idle, null);
+                            Unlocked?.Invoke();
+                        }
+                        reloadSucceeded = identity != null;
                     }
                 }
             }
-            // Drain and quiesce completed before the swap; the old pipeline has no uploader left.
-            previous?.Dispose();
-            if (disposedNow || identity == null)
+            // Drain and quiesce completed before the swap; the old pipeline has no uploader left. On a
+            // failed reload the old pipeline stays current and must not be disposed.
+            if (swapped)
+            {
+                previous?.Dispose();
+            }
+            if (disposedNow || !reloadSucceeded)
             {
                 return false;
             }
@@ -512,9 +554,10 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     /// <summary>
     /// Waits for every flush registered against the old pipeline plus one final drain. Returns false
     /// when the deadline expires, which means the old uploader may still write inflight.json: callers
-    /// must not swap in a replacement pipeline in that case.
+    /// must not swap in a replacement pipeline in that case. A task that finished by the deadline is
+    /// not a timeout, even when no budget is left to await it.
     /// </summary>
-    private static async Task<bool> WaitForInFlightFlushesAsync(
+    internal static async Task<bool> WaitForInFlightFlushesAsync(
         CaAuditPipeline? pipeline, Task[] pending, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -532,6 +575,10 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             var remaining = deadline - DateTime.UtcNow;
             if (remaining <= TimeSpan.Zero)
             {
+                if (task.IsCompleted)
+                {
+                    continue;
+                }
                 return false;
             }
             try
@@ -628,6 +675,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             }
             _disposed = true;
             _epoch++;
+            _identityEpoch++;
             _inflight.Clear();
             _broker.Dispose();
             DisposeClient();
@@ -1075,7 +1123,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 audit, requestId, principals, ttl, _time.GetUtcNow(), "issuance failed: " + ex.StatusCode),
         };
 
-    private CaAuditPipeline? CreateAudit(CaDeviceIdentity? identity)
+    private CaAuditPipeline? CreateAudit(CaDeviceIdentity? identity, long? identityEpoch = null)
     {
         if (identity == null || string.IsNullOrEmpty(identity.DeviceToken))
         {
@@ -1087,9 +1135,10 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
         try
         {
-            // A 401 from this pipeline may arrive after a later reload/lock generation has already
-            // replaced the identity; it must not force re-enrollment for the current generation.
-            var epoch = Volatile.Read(ref _epoch);
+            // A 401 from this pipeline is only about the identity generation that created it. Lock /
+            // unlock must not stale it (the device token is unchanged), while a later reload or
+            // dispose does: that old uploader no longer speaks for the current identity.
+            var epoch = identityEpoch ?? Volatile.Read(ref _identityEpoch);
             var pipeline = new CaAuditPipeline(new CaAuditPipelineOptions
             {
                 Directory = Path.Combine(_store.DirectoryPath, "audit-outbox"),
@@ -1099,7 +1148,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 Diagnostics = _diagnostics,
                 Protector = _auditProtector,
                 PlainText = _auditPlainText,
-                Unauthorized = () => OnAuthenticationRejected(
+                Unauthorized = () => OnAuthenticationRejectedFromAudit(
                     "The CA rejected the device credentials during audit upload.", epoch),
             });
             Interlocked.Increment(ref _auditGenerations);
@@ -1197,12 +1246,41 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             {
                 return;
             }
-            _epoch++;
-            _inflight.Clear();
-            _needsEnrollment = true;
-            _broker.DestroyAll();
-            DisposeClient();
+            InvalidateIdentityLocked();
         }
+        PublishAuthenticationRejected(message);
+    }
+
+    /// <summary>
+    /// Audit-upload 401. Only the pipeline created for the current identity generation may force
+    /// re-enrollment; a pipeline retained across a lock/unlock keeps the same identity and must still
+    /// report a genuine 401.
+    /// </summary>
+    private void OnAuthenticationRejectedFromAudit(string message, long identityEpoch)
+    {
+        lock (_gate)
+        {
+            if (identityEpoch != _identityEpoch)
+            {
+                return;
+            }
+            InvalidateIdentityLocked();
+        }
+        PublishAuthenticationRejected(message);
+    }
+
+    private void InvalidateIdentityLocked()
+    {
+        _epoch++;
+        _identityEpoch++;
+        _inflight.Clear();
+        _needsEnrollment = true;
+        _broker.DestroyAll();
+        DisposeClient();
+    }
+
+    private void PublishAuthenticationRejected(string message)
+    {
         _lastError = L.T("CA 拒绝了设备凭据，需要重新注册。", "CA rejected the device credentials; re-enrollment is required.");
         _diagnostics?.Invoke(message);
         SetStatus(CaRunPhase.EnrollmentRequired, _lastError);

@@ -348,7 +348,7 @@ public class CaAuditLifecycleTests
     }
 
     [Fact]
-    public async Task A401FromTheRetainedPipelineAfterATimedOutReloadDoesNotForceReenrollment()
+    public async Task A401FromTheRetainedPipelineAfterATimedOutReloadStillRequiresReenrollment()
     {
         using var harness = await Harness.CreateAsync();
         await harness.Provider.PrepareAsync(harness.AgentClient, default);
@@ -371,12 +371,63 @@ public class CaAuditLifecycleTests
         gate.Set();
         await flush.WaitAsync(TimeSpan.FromSeconds(15));
 
-        // The 401 belongs to the reload generation that was abandoned; it must not mark the retained
-        // identity as needing re-enrollment or destroy its still-valid certificate.
-        Assert.False(harness.Provider.EnrollmentRequired);
-        Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
-        Assert.Equal(0, Volatile.Read(ref loggedOut));
-        Assert.Single(harness.Provider.PublicKeys);
+        // A timed-out reload keeps the old identity *and* its pipeline. A genuine 401 from that
+        // retained pipeline is still about the current device token, so it must force re-enrollment.
+        Assert.True(harness.Provider.EnrollmentRequired);
+        Assert.Equal(CredentialState.LoggedOut, harness.Provider.State);
+        Assert.Equal(1, Volatile.Read(ref loggedOut));
+        Assert.Empty(harness.Provider.PublicKeys);
+    }
+
+    [Fact]
+    public async Task A401FromThePipelineRetainedAcrossLockUnlockStillRequiresReenrollment()
+    {
+        using var harness = await Harness.CreateAsync();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(24));
+
+        var flush = harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        // A manual lock/unlock is a signing-key generation boundary, not an identity change. The
+        // pipeline created before it still represents the same device token.
+        harness.Provider.Lock();
+        harness.Provider.Unlock();
+
+        var loggedOut = 0;
+        harness.Provider.LockedOrLoggedOut += () => Interlocked.Increment(ref loggedOut);
+        harness.Ca.AuditProblem = (HttpStatusCode.Unauthorized, "UNAUTHENTICATED");
+        gate.Set();
+        await flush.WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.True(harness.Provider.EnrollmentRequired);
+        Assert.Equal(CredentialState.LoggedOut, harness.Provider.State);
+        Assert.Equal(1, Volatile.Read(ref loggedOut));
+    }
+
+    [Fact]
+    public async Task DrainDeadlineSucceedsWhenEveryFlushHasAlreadyCompleted()
+    {
+        // The deadline has already passed, but a completed flush is not a timeout: reload must be
+        // allowed to swap the pipeline once every task it waited for has finished.
+        Assert.True(await CaCredentialProvider.WaitForInFlightFlushesAsync(
+            null, [Task.CompletedTask], TimeSpan.Zero));
+    }
+
+    [Fact]
+    public async Task DrainDeadlineFailsWhileAFlushTaskIsStillRunning()
+    {
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.False(await CaCredentialProvider.WaitForInFlightFlushesAsync(
+            null, [pending.Task], TimeSpan.Zero));
+        pending.SetResult();
+        await pending.Task;
     }
 
     [Fact]
@@ -399,22 +450,25 @@ public class CaAuditLifecycleTests
     }
 
     [Fact]
-    public async Task PrepareAbortsWhenTheAuditPipelineIsUnavailable()
+    public async Task ReloadFailsWhenTheAuditPipelineCannotBeCreated()
     {
         using var harness = await Harness.CreateAsync();
+        var generations = harness.Provider.AuditPipelineGenerations;
+        var oldOutbox = harness.Provider.AuditOutbox;
         harness.Provider.AuditFactoryForTest = _ => null;
-        Assert.True(await harness.Provider.ReloadIdentityAsync().WaitAsync(TimeSpan.FromSeconds(15)));
-        Assert.Null(harness.Provider.AuditOutbox);
 
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        Assert.False(await harness.Provider.ReloadIdentityAsync().WaitAsync(TimeSpan.FromSeconds(15)));
 
-        Assert.Equal(1, harness.Ca.CertificateRequestCount);
-        Assert.Equal(0, harness.Ca.PollCount);
-        Assert.Empty(harness.Provider.PublicKeys);
-        Assert.Equal(0, harness.Provider.ActiveRequestCount);
-        Assert.Equal(0, harness.Provider.Broker.PendingKeyCount);
-        Assert.Equal(CaRunPhase.Failed, harness.Provider.Status.Phase);
-        Assert.Contains("audit", harness.Provider.LastError, StringComparison.OrdinalIgnoreCase);
+        // Fail closed at reload time instead of pretending the reload succeeded and letting every
+        // later Prepare abort with an audit-unavailable error.
+        Assert.Equal(generations, harness.Provider.AuditPipelineGenerations);
+        Assert.Same(oldOutbox, harness.Provider.AuditOutbox);
+        Assert.NotNull(harness.Provider.LastError);
+        Assert.True(
+            harness.Provider.LastError.Contains("audit", StringComparison.OrdinalIgnoreCase) ||
+            harness.Provider.LastError.Contains("审计", StringComparison.Ordinal),
+            harness.Provider.LastError);
+        Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
     }
 
     [Fact]

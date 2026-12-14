@@ -258,9 +258,9 @@ public sealed class DeviceIdentityStore
         {
             throw new CaProtocolException("Enrollment response device_uuid does not match the request.");
         }
-        if (string.IsNullOrWhiteSpace(response.DeviceToken) || response.DeviceToken.Length < 32)
+        if (!CaTokenRules.IsPrintable(response.DeviceToken))
         {
-            throw new CaProtocolException("Enrollment response device_token is missing or too short.");
+            throw new CaProtocolException("Enrollment response device_token is malformed.");
         }
         if (response.MtlsCaChainPem is not { Count: > 0 })
         {

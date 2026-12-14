@@ -810,6 +810,84 @@ public class CaRuntimeTests
         }
     }
 
+    [Fact]
+    public void AdminOwnedAncestorAboveAStickySymlinkTargetIsAccepted()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var outer = CreateNonStickyDirectory();
+        var target = Path.Combine(outer, "target");
+        var link = Path.Combine(Path.GetTempPath(),
+            "bwssh-sticky-link-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(target);
+            var manifestPath = Path.Combine(target, "manifest.json");
+            File.Copy(fixture.ManifestPath, manifestPath);
+            File.SetUnixFileMode(target,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            File.SetUnixFileMode(outer,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            try
+            {
+                Directory.CreateSymbolicLink(link, target);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                           PlatformNotSupportedException)
+            {
+                return;
+            }
+
+            var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
+            try
+            {
+                // The link is planted in sticky /tmp, so its resolved direct parent (target) must be
+                // owner-trusted. The non-sticky ancestor above it may be an admin/service-owned 0755
+                // directory: it cannot be replaced through the sticky boundary, and it is not
+                // writable by group/other.
+                CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                    string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(outer),
+                        StringComparison.Ordinal)
+                        ? (true, 424242u)
+                        : (false, 0u);
+
+                Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(
+                    Path.Combine(link, "manifest.json")));
+            }
+            finally
+            {
+                CaSecretFile.UnixOwnerProbeForTest = originalProbe;
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(link) && Directory.ResolveLinkTarget(link, returnFinalTarget: false) != null)
+                {
+                    Directory.Delete(link);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+            try
+            {
+                Directory.Delete(outer, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
     private static string CreateNonStickyDirectory()
     {
         var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);

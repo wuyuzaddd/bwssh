@@ -375,7 +375,7 @@ public class CaCredentialProviderTests
     }
 
     [Fact]
-    public async Task UnlockWhileAlreadyUnlockedCancelsAnInFlightIssuance()
+    public async Task RepeatedUnlockWhileAlreadyUnlockedKeepsTheInFlightIssuance()
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
         using var entered = new ManualResetEventSlim();
@@ -386,19 +386,36 @@ public class CaCredentialProviderTests
         var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default));
         Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
 
-        // Unlock is a generation boundary even when the provider is already unlocked; a certificate
-        // issued for the previous generation must not be installed.
+        // A duplicate Unlock (for example a second toast action) is a no-op: it must not bump the key
+        // generation or drop the in-flight issuance that the first Unlock already authorized.
         harness.Provider.Unlock();
         gate.Set();
         await pending;
 
-        Assert.Empty(harness.Provider.PublicKeys);
-        Assert.Equal(0, harness.Provider.Broker.PendingKeyCount);
-        Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
-
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
         Assert.Single(harness.Provider.PublicKeys);
-        Assert.Equal(2, harness.Ca.CertificateRequestCount);
+        Assert.Equal(1, harness.Ca.CertificateRequestCount);
+        Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
+    }
+
+    [Fact]
+    public async Task ReloadWithoutAReadableIdentityReportsASpecificError()
+    {
+        using var harness = await Harness.CreateAsync(new TestSecretProtector());
+        harness.Ca.StatusSequence(CaRequestStatus.Denied);
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        var stale = harness.Provider.LastError;
+        Assert.NotNull(stale);
+
+        File.Delete(harness.Store.IdentityPath);
+        Assert.False(await harness.Provider.ReloadIdentityAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+
+        Assert.True(harness.Provider.EnrollmentRequired);
+        Assert.NotNull(harness.Provider.LastError);
+        Assert.NotEqual(stale, harness.Provider.LastError);
+        Assert.True(
+            harness.Provider.LastError.Contains("identity", StringComparison.OrdinalIgnoreCase) ||
+            harness.Provider.LastError.Contains("身份", StringComparison.Ordinal),
+            harness.Provider.LastError);
     }
 
     [Fact]

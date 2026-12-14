@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using BwSshAgent.Core.Ca;
 
@@ -123,6 +124,51 @@ public class DeviceIdentityStoreTests
             new CaEnrollmentService(ca.CreateClient(), store)
                 .EnrollAsync(CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), default));
         Assert.False(store.HasIdentity);
+    }
+
+    [Fact]
+    public void CompleteEnrollmentUsesTheSharedBearerTokenRules()
+    {
+        using var dir = new CaTempDirectory();
+        var store = new DeviceIdentityStore(Path.Combine(dir.Path, "store"), new TestSecretProtector());
+        var pending = store.BeginEnrollment(CaTestData.Spec());
+        using var laptop = ECDsa.Create();
+        laptop.ImportPkcs8PrivateKey(pending.PrivateKeyPkcs8, out _);
+        var request = new CertificateRequest("CN=bwssh-device", laptop, HashAlgorithmName.SHA256);
+        using var certificate = request.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddHours(1));
+        var certificatePem = certificate.ExportCertificatePem();
+
+        CaDeviceEnrollmentResponse Response(string token) => new()
+        {
+            DeviceUuid = pending.DeviceUuid,
+            ClientType = "WINDOWS_GUI",
+            ApprovalCapable = true,
+            MtlsCertificatePem = certificatePem,
+            MtlsCaChainPem = [certificatePem],
+            DeviceToken = token,
+            TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(8),
+            RegisteredAt = DateTimeOffset.UtcNow,
+        };
+
+        // The store must not keep a drifted UTF-16 length check: 32 astral code points are 64 UTF-16
+        // code units, and 8193 ASCII characters exceed the shared maximum.
+        foreach (var token in new string?[]
+                 {
+                     null,
+                     new string('a', 31),
+                     new string('a', 8193),
+                     string.Concat(Enumerable.Repeat("😀", 32)),
+                     "令牌-" + new string('密', 40),
+                 })
+        {
+            Assert.Throws<CaProtocolException>(() => store.CompleteEnrollment(pending, Response(token!)));
+            Assert.False(store.HasIdentity);
+        }
+
+        var identity = store.CompleteEnrollment(pending, Response(new string('a', 32)));
+        Assert.Equal(new string('a', 32), identity.DeviceToken);
+        Assert.True(store.HasIdentity);
     }
 
     [Fact]
