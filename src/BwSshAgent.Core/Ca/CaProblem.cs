@@ -50,6 +50,12 @@ public class CaException(string message, Exception? inner = null) : Exception(me
 /// <summary>Malformed or contract-violating response. Never retried.</summary>
 public sealed class CaProtocolException(string message, Exception? inner = null) : CaException(message, inner);
 
+/// <summary>
+/// The local audit pipeline could not record a required event. Issuance fails closed rather than
+/// polling or installing a certificate that would have no audit trail.
+/// </summary>
+public sealed class CaAuditException(string message, Exception? inner = null) : CaException(message, inner);
+
 /// <summary>The CA answered with an RFC 9457 problem document.</summary>
 public class CaProblemException(CaProblem problem, HttpStatusCode status)
     : CaException(problem.Describe())

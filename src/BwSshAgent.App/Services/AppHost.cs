@@ -396,7 +396,7 @@ public sealed class AppHost
             var identity = await Task.Run(() => runtime.EnrollAsync(ct), ct).ConfigureAwait(true);
             if (_caProvider != null && !await _caProvider.ReloadIdentityAsync().ConfigureAwait(true))
             {
-                throw new CaConfigurationException(
+                throw new CaConfigurationException(_caProvider.LastError ??
                     L.T("注册已返回，但本机无法读取新的设备身份。", "Enrollment returned, but the new device identity could not be read."));
             }
             RaiseStateChanged();

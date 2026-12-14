@@ -939,6 +939,77 @@ public class CaRuntimeTests
     }
 
     [Fact]
+    public void StickyAncestorAppliesOwnerTrustToTheResolvedSymlinkChain()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var target = CreateNonStickyDirectory();
+        var link = Path.Combine(Path.GetTempPath(),
+            "bwssh-sticky-link-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var manifestPath = Path.Combine(target, "manifest.json");
+            File.Copy(fixture.ManifestPath, manifestPath);
+            try
+            {
+                Directory.CreateSymbolicLink(link, target);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                           PlatformNotSupportedException)
+            {
+                return;
+            }
+            var linkedManifest = Path.Combine(link, "manifest.json");
+            var targetFull = Path.GetFullPath(target);
+            var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
+            try
+            {
+                // The link lives under a sticky directory (/tmp), so the directory it resolves to
+                // must also be owner-trusted; otherwise its owner could replace the manifest file.
+                CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                    string.Equals(Path.GetFullPath(candidate), targetFull, StringComparison.Ordinal)
+                        ? (true, 424242u)
+                        : (false, 0u);
+                Assert.Throws<CaConfigurationException>(
+                    () => CaSecretFile.ReadTrustedConfiguration(linkedManifest));
+
+                CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                    string.Equals(Path.GetFullPath(candidate), targetFull, StringComparison.Ordinal)
+                        ? (true, 0u)
+                        : (false, 0u);
+                Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(linkedManifest));
+            }
+            finally
+            {
+                CaSecretFile.UnixOwnerProbeForTest = originalProbe;
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(link) && Directory.ResolveLinkTarget(link, returnFinalTarget: false) != null)
+                {
+                    Directory.Delete(link);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+            try
+            {
+                Directory.Delete(target, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    [Fact]
     public void SymlinkedAncestorInAWritableDirectoryIsRejectedOnUnix()
     {
         if (OperatingSystem.IsWindows())

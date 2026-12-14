@@ -217,18 +217,36 @@ public class DeviceIdentityStoreTests
     }
 
     [Fact]
-    public void VisibleNonAsciiOpaqueTokenIsAccepted()
+    public void VisibleNonAsciiOpaqueTokenIsRejectedWithoutDeletingIt()
     {
         using var dir = new CaTempDirectory();
         var path = Path.Combine(dir.Path, "enroll.token");
+        // The token is sent verbatim in an ASCII Authorization header, so anything the transport
+        // cannot carry must fail before the one-time file is consumed.
         var value = "令牌-" + new string('密', 40);
         File.WriteAllText(path, value);
         SetOwnerOnly(path);
 
-        var token = CaEnrollmentTokenSource.FromFile(path).Consume();
+        Assert.Throws<CaConfigurationException>(
+            () => CaEnrollmentTokenSource.FromFile(path).Consume());
 
-        Assert.Equal(value, token.Value);
-        Assert.False(File.Exists(path));
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public void OpaqueTokenLengthIsCountedInCodePointsNotUtf16CodeUnits()
+    {
+        // 31 astral code points are 62 UTF-16 code units: counting units would wrongly accept them.
+        var astral31 = string.Concat(Enumerable.Repeat("😀", 31));
+        var astral32 = string.Concat(Enumerable.Repeat("😀", 32));
+        Assert.False(CaEnrollmentTokenSource.IsValidTokenLength(astral31));
+        Assert.True(CaEnrollmentTokenSource.IsValidTokenLength(astral32));
+        Assert.True(CaEnrollmentTokenSource.IsValidTokenLength(new string('a', 32)));
+        Assert.False(CaEnrollmentTokenSource.IsValidTokenLength(new string('a', 31)));
+        Assert.False(CaEnrollmentTokenSource.IsValidTokenLength(new string('a', 8193)));
+
+        // Even a valid-length astral token is rejected because it cannot be sent in the header.
+        Assert.False(CaEnrollmentTokenSource.IsPrintableToken(astral32));
     }
 
     [Fact]

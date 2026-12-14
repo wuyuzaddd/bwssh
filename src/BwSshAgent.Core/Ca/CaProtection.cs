@@ -125,6 +125,10 @@ public static class CaSecretFile
             EnsureNotWritableByUntrusted(trustPath);
             if (!OperatingSystem.IsWindows() && stickyAncestor)
             {
+                // A symlink planted in a sticky directory may resolve outside the lexical chain. The
+                // owner rule must follow that resolved chain too, or an attacker-owned target
+                // directory could replace the file even though the link itself is trusted.
+                EnsureUnixResolvedAncestorsOwnerTrusted(trustPath);
                 EnsureUnixTrustRootOwnerTrusted(trustPath);
             }
         }
@@ -283,6 +287,26 @@ public static class CaSecretFile
             }
         }
         return true;
+    }
+
+    /// <summary>
+    /// A symlink inside a sticky directory can point at a directory outside the lexical ancestor chain.
+    /// When the path is sticky, every ancestor of the *resolved* file must be owner-trusted as well,
+    /// because the owner of the target directory can replace entries below it.
+    /// </summary>
+    [UnsupportedOSPlatform("windows")]
+    private static void EnsureUnixResolvedAncestorsOwnerTrusted(string path)
+    {
+        var directory = Directory.GetParent(path);
+        while (directory != null)
+        {
+            if (!IsUnixOwnerTrusted(directory.FullName, followLinks: true))
+            {
+                throw new CaConfigurationException(
+                    $"MDM file '{path}' resolves to a directory below a sticky ancestor that is not owned by the current user or root.");
+            }
+            directory = directory.Parent;
+        }
     }
 
     /// <summary>
@@ -671,7 +695,8 @@ public sealed class CaEnrollmentTokenSource
             {
                 throw new CaConfigurationException("Enrollment token descriptor is not valid JSON.", ex);
             }
-            if (descriptor == null || string.IsNullOrWhiteSpace(descriptor.Token) || descriptor.Token.Length < 32)
+            if (descriptor == null || string.IsNullOrWhiteSpace(descriptor.Token) ||
+                !IsValidTokenLength(descriptor.Token))
             {
                 throw new CaConfigurationException("Enrollment token descriptor has no usable token.");
             }
@@ -701,29 +726,17 @@ public sealed class CaEnrollmentTokenSource
     }
 
     /// <summary>
-    /// An opaque enrollment token is 32-8192 non-whitespace visible characters with no control,
-    /// replacement or format characters. Visible non-ASCII characters are allowed as documented; a
-    /// corrupt/binary file decoded as UTF-8 or UTF-16 (which produces U+FFFD) therefore still fails
-    /// closed instead of being trimmed, consumed and deleted as if it were a token.
+    /// An opaque enrollment token is 32-8192 printable ASCII visible characters. The token is sent
+    /// verbatim in the HTTP <c>Authorization</c> header, which cannot carry arbitrary Unicode, so a
+    /// non-ASCII token is rejected instead of being accepted locally and failing at send time. The
+    /// length is counted in Unicode code points, not UTF-16 code units. A corrupt/binary file decoded
+    /// as UTF-8 or UTF-16 (which produces U+FFFD) therefore still fails closed instead of being
+    /// trimmed, consumed and deleted as if it were a token.
     /// </summary>
-    internal static bool IsPrintableToken(string token)
-    {
-        if (token.Length is < 32 or > 8192)
-        {
-            return false;
-        }
-        foreach (var rune in token.EnumerateRunes())
-        {
-            if (rune.Value == 0xFFFD ||
-                Rune.IsControl(rune) ||
-                Rune.IsWhiteSpace(rune) ||
-                Rune.GetUnicodeCategory(rune) == System.Globalization.UnicodeCategory.Format)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
+    internal static bool IsPrintableToken(string token) => CaTokenRules.IsPrintable(token);
+
+    /// <summary>Length check shared with the bearer-header rule; counts code points.</summary>
+    internal static bool IsValidTokenLength(string token) => CaTokenRules.IsValidTokenLength(token);
 
     /// <summary>
     /// Decodes a token file as UTF-8, or as UTF-16LE/BE when it starts with the corresponding BOM.
@@ -763,4 +776,30 @@ public sealed class CaEnrollmentTokenSource
         [JsonPropertyName("expires_at")]
         public DateTimeOffset? ExpiresAt { get; init; }
     }
+}
+
+/// <summary>
+/// Token rules shared by enrollment and the CA client. Bearer tokens must be printable ASCII so
+/// every accepted value can actually be transmitted in the HTTP header.
+/// </summary>
+internal static class CaTokenRules
+{
+    internal const int MinLength = 32;
+    internal const int MaxLength = 8192;
+
+    /// <summary>Counts text elements by Unicode code point, so an astral character counts once.</summary>
+    internal static int Length(string token) => token.EnumerateRunes().Count();
+
+    internal static bool IsValidTokenLength(string token)
+    {
+        var length = Length(token);
+        return length is >= MinLength and <= MaxLength;
+    }
+
+    /// <summary>Visible printable ASCII only (0x21-0x7E), the subset an HTTP header can carry verbatim.</summary>
+    internal static bool IsBearerSafe(string token) =>
+        !string.IsNullOrEmpty(token) && token.All(c => c > 0x20 && c < 0x7f);
+
+    internal static bool IsPrintable(string token) =>
+        IsValidTokenLength(token) && IsBearerSafe(token);
 }
