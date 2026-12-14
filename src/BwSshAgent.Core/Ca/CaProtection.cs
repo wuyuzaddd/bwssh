@@ -260,14 +260,20 @@ public static class CaSecretFile
         // file's own DACL is checked separately. Windows grants Users CreateFiles on C:\Users and
         // CreateDirectories on C:\ProgramData by design, so both are accepted for ancestors.
         // Inherit-only ACEs do not apply to this object and cannot replace it.
-        var writeRights = isDirectory
-            ? FileSystemRights.Delete |
-              FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
-              FileSystemRights.TakeOwnership | FileSystemRights.Modify | FileSystemRights.FullControl
-            : FileSystemRights.WriteData | FileSystemRights.AppendData |
-              FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes |
-              FileSystemRights.Delete | FileSystemRights.ChangePermissions |
-              FileSystemRights.TakeOwnership | FileSystemRights.Modify | FileSystemRights.FullControl;
+        //
+        // The mask must contain only primitive rights: OR-ing the composite Modify/FullControl
+        // values would re-add WriteData/AppendData (and read bits) to the mask and misclassify a
+        // CreateFiles-only ACE. Modify and FullControl are still rejected because they include
+        // Delete, ChangePermissions and TakeOwnership.
+        const FileSystemRights dangerousDirectoryRights =
+            FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+        const FileSystemRights dangerousFileRights =
+            FileSystemRights.WriteData | FileSystemRights.AppendData |
+            FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes |
+            FileSystemRights.Delete | FileSystemRights.ChangePermissions |
+            FileSystemRights.TakeOwnership;
+        var writeRights = isDirectory ? dangerousDirectoryRights : dangerousFileRights;
         foreach (FileSystemAccessRule rule in security.GetAccessRules(
                      includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier)))
         {
@@ -284,7 +290,8 @@ public static class CaSecretFile
                 sid.IsWellKnown(WellKnownSidType.AnonymousSid))
             {
                 throw new CaConfigurationException(
-                    $"MDM path '{fullName}' is writable by an untrusted Windows group.");
+                    $"MDM path '{fullName}' is writable by an untrusted Windows group " +
+                    $"(SID {sid}, rights {rule.FileSystemRights & writeRights}).");
             }
         }
     }

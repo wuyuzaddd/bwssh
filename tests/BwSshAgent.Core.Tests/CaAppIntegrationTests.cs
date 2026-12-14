@@ -494,6 +494,24 @@ public class CaRuntimeTests
     }
 
     [Fact]
+    public void WindowsParentDirectoryWithModifyIsRejected()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        using var fixture = Fixture.Create();
+        var parent = Path.Combine(fixture.Dir.Path, "shared-modify");
+        Directory.CreateDirectory(parent);
+        var manifestPath = Path.Combine(parent, "manifest.json");
+        File.Copy(fixture.ManifestPath, manifestPath);
+        // The primitive mask must still reject the composite Modify right (it includes Delete).
+        AddUsersAce(parent, FileSystemRights.Modify);
+
+        Assert.Throws<CaConfigurationException>(() => CaMdmManifest.LoadFile(manifestPath));
+    }
+
+    [Fact]
     public void WindowsProgramDataInheritedAclIsAcceptedForTrustedConfiguration()
     {
         if (!OperatingSystem.IsWindows())
