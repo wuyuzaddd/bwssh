@@ -216,6 +216,51 @@ public class DeviceIdentityStoreTests
         Assert.True(File.Exists(path));
     }
 
+    [Fact]
+    public void VisibleNonAsciiOpaqueTokenIsAccepted()
+    {
+        using var dir = new CaTempDirectory();
+        var path = Path.Combine(dir.Path, "enroll.token");
+        var value = "令牌-" + new string('密', 40);
+        File.WriteAllText(path, value);
+        SetOwnerOnly(path);
+
+        var token = CaEnrollmentTokenSource.FromFile(path).Consume();
+
+        Assert.Equal(value, token.Value);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public void ReplacementCharacterTokenIsRejectedWithoutDeletingIt()
+    {
+        using var dir = new CaTempDirectory();
+        var path = Path.Combine(dir.Path, "enroll.token");
+        var text = "token-" + new string('\uFFFD', 40);
+        File.WriteAllText(path, text);
+        SetOwnerOnly(path);
+
+        Assert.Throws<CaConfigurationException>(
+            () => CaEnrollmentTokenSource.FromFile(path).Consume());
+
+        Assert.True(File.Exists(path));
+    }
+
+    [Fact]
+    public void TokenWithInternalWhitespaceIsRejectedWithoutDeletingIt()
+    {
+        using var dir = new CaTempDirectory();
+        var path = Path.Combine(dir.Path, "enroll.token");
+        var text = "token-" + new string('a', 30) + " whitespace " + new string('b', 10);
+        File.WriteAllText(path, text);
+        SetOwnerOnly(path);
+
+        Assert.Throws<CaConfigurationException>(
+            () => CaEnrollmentTokenSource.FromFile(path).Consume());
+
+        Assert.True(File.Exists(path));
+    }
+
     private static void SetOwnerOnly(string path)
     {
         if (!OperatingSystem.IsWindows())

@@ -711,38 +711,120 @@ public class CaRuntimeTests
     }
 
     [Fact]
-    public void NonStickyAncestorOwnedByAServiceAccountIsAccepted()
+    public void StickyAncestorRejectsAnIntermediateDirectoryOwnedByAnotherUser()
     {
         if (OperatingSystem.IsWindows())
         {
             return;
         }
         using var fixture = Fixture.Create();
-        var outer = Path.Combine(fixture.Dir.Path, "service-owned");
-        Directory.CreateDirectory(outer);
-        var manifestPath = Path.Combine(outer, "manifest.json");
-        File.Copy(fixture.ManifestPath, manifestPath);
-        File.SetUnixFileMode(outer,
+        var sticky = Path.Combine(fixture.Dir.Path, "sticky");
+        var inner = Path.Combine(sticky, "inner");
+        Directory.CreateDirectory(inner);
+        File.SetUnixFileMode(sticky,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute |
+            UnixFileMode.StickyBit);
+        // A 0755 intermediate directory below a sticky boundary is still replaceable by its owner.
+        File.SetUnixFileMode(inner,
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
             UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
             UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var manifestPath = Path.Combine(inner, "manifest.json");
+        File.Copy(fixture.ManifestPath, manifestPath);
         var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
         try
         {
-            // Simulates an admin/service-owned 0755 MDM directory: non-sticky ancestors do not require
-            // owner trust, only the absence of group/other write bits.
             CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
-                string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(outer),
+                string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(inner),
                     StringComparison.Ordinal)
                     ? (true, 424242u)
                     : (false, 0u);
 
+            Assert.Throws<CaConfigurationException>(
+                () => CaSecretFile.ReadTrustedConfiguration(manifestPath));
+
+            // The same chain is valid once every component below the sticky boundary is trusted.
+            CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(inner),
+                    StringComparison.Ordinal)
+                    ? (true, 0u)
+                    : (false, 0u);
             Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(manifestPath));
         }
         finally
         {
             CaSecretFile.UnixOwnerProbeForTest = originalProbe;
         }
+    }
+
+    [Fact]
+    public void NonStickyAncestorOwnedByAServiceAccountIsAccepted()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        // Keep this chain outside a sticky directory such as /tmp: while any ancestor is sticky,
+        // every component below it must be owned by the current user or root.
+        var outer = CreateNonStickyDirectory();
+        try
+        {
+            var manifestPath = Path.Combine(outer, "manifest.json");
+            File.WriteAllText(manifestPath, "{}");
+            File.SetUnixFileMode(manifestPath,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            File.SetUnixFileMode(outer,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
+            try
+            {
+                // Simulates an admin/service-owned 0755 MDM directory: a plain non-sticky chain does
+                // not require owner trust, only the absence of group/other write bits.
+                CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                    string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(outer),
+                        StringComparison.Ordinal)
+                        ? (true, 424242u)
+                        : (false, 0u);
+
+                Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(manifestPath));
+            }
+            finally
+            {
+                CaSecretFile.UnixOwnerProbeForTest = originalProbe;
+            }
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(outer, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    private static string CreateNonStickyDirectory()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrEmpty(home))
+        {
+            home = Path.GetTempPath();
+        }
+        var path = Path.Combine(home, ".bwssh-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(path);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(path,
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        return path;
     }
 
     [Fact]

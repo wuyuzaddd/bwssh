@@ -217,6 +217,116 @@ public class CaAuditLifecycleTests
     }
 
     [Fact]
+    public async Task ReloadBeforeAnAcknowledgedRequestIsRegisteredStillRecordsReceivedAndCancellation()
+    {
+        using var harness = await Harness.CreateAsync();
+        harness.Provider.BeforeRegisterActive = () =>
+            Assert.True(harness.Provider.ReloadIdentityAsync().GetAwaiter().GetResult());
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        var events = harness.Ca.AuditBatches.SelectMany(b => b.Events).ToList();
+        Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestReceived);
+        var cancelled = Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestCancelled);
+        Assert.Contains("reload", cancelled.DecisionReason, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(events, e => e.EventType == CaAuditEventTypes.CertificateIssued);
+        Assert.Equal(0, harness.Provider.ActiveRequestCount);
+        AuditSchema.ValidateEvent(cancelled);
+    }
+
+    [Fact]
+    public async Task ReloadInThePublishWindowClosesTheRequestExactlyOnce()
+    {
+        using var harness = await Harness.CreateAsync();
+        harness.Provider.BeforePublish = () =>
+            Assert.True(harness.Provider.ReloadIdentityAsync().GetAwaiter().GetResult());
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        var events = harness.Ca.AuditBatches.SelectMany(b => b.Events).ToList();
+        Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestReceived);
+        var cancelled = Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestCancelled);
+        Assert.Contains("reload", cancelled.DecisionReason, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(events, e => e.EventType == CaAuditEventTypes.CertificateIssued);
+        Assert.Equal(0, harness.Provider.ActiveRequestCount);
+        AuditSchema.ValidateEvent(cancelled);
+    }
+
+    [Fact]
+    public async Task ReloadAfterTerminalizationDoesNotDuplicateTheTerminalEvent()
+    {
+        using var harness = await Harness.CreateAsync();
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+        var before = harness.Ca.AuditBatches.SelectMany(b => b.Events).Count();
+        Assert.Equal(0, harness.Provider.ActiveRequestCount);
+
+        Assert.True(await harness.Provider.ReloadIdentityAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+        await harness.FlushAsync();
+
+        Assert.Equal(before, harness.Ca.AuditBatches.SelectMany(b => b.Events).Count());
+        Assert.Equal(0, harness.Provider.ActiveRequestCount);
+    }
+
+    [Fact]
+    public async Task ReloadDoesNotCreateTheNextPipelineUntilTheOldUploadDrains()
+    {
+        using var harness = await Harness.CreateAsync();
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(9));
+
+        var flush = harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        var generations = harness.Provider.AuditPipelineGenerations;
+
+        var reload = harness.Provider.ReloadIdentityAsync();
+        await Task.Delay(300);
+        Assert.False(reload.IsCompleted);
+        Assert.Equal(generations, harness.Provider.AuditPipelineGenerations);
+
+        gate.Set();
+        Assert.NotNull(await flush.WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.Equal(generations + 1, harness.Provider.AuditPipelineGenerations);
+        Assert.Equal(0, harness.Provider.ActiveRequestCount);
+    }
+
+    [Fact]
+    public async Task UnlockDuringTheReloadFlushWaitDoesNotEmitASecondUnlockedEvent()
+    {
+        using var harness = await Harness.CreateAsync();
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        var unlocked = 0;
+        harness.Provider.Unlocked += () => Interlocked.Increment(ref unlocked);
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(11));
+
+        harness.Provider.Lock();
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        var reload = harness.Provider.ReloadIdentityAsync();
+        await Task.Delay(300);
+        Assert.False(reload.IsCompleted);
+
+        // Unlock lands while reload is waiting on the old upload. Reload must observe the new lock
+        // generation and not emit a second Unlocked event after it completes.
+        harness.Provider.Unlock();
+        gate.Set();
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(15)));
+
+        Assert.Equal(1, Volatile.Read(ref unlocked));
+        Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
+    }
+
+    [Fact]
     public async Task ReloadDuringTheApprovalPollRecordsExactlyOneCancellation()
     {
         using var harness = await Harness.CreateAsync();
