@@ -817,6 +817,9 @@ public class CaRuntimeTests
         {
             return;
         }
+        var temp = Path.GetTempPath();
+        Assert.SkipWhen(!HasStickyBit(temp),
+            $"TMPDIR '{temp}' has no sticky bit, so the sticky-link case cannot be exercised.");
         using var fixture = Fixture.Create();
         var outer = CreateNonStickyDirectory();
         var target = Path.Combine(outer, "target");
@@ -848,11 +851,87 @@ public class CaRuntimeTests
             var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
             try
             {
-                // The link is planted in sticky /tmp, so its resolved direct parent (target) must be
-                // owner-trusted. The non-sticky ancestor above it may be an admin/service-owned 0755
-                // directory: it cannot be replaced through the sticky boundary, and it is not
-                // writable by group/other.
+                // Sticky detection follows the resolved chain, so this non-sticky target is judged by
+                // the plain rules: an admin/service-owned 0755 ancestor only has to be free of
+                // group/other write bits. That is an accepted trade-off (its owner may rename its own
+                // directory entries), not a claim that no replacement is possible.
                 CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                    string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(outer),
+                        StringComparison.Ordinal)
+                        ? (true, 424242u)
+                        : (false, 0u);
+
+                Assert.NotEmpty(CaSecretFile.ReadTrustedConfiguration(
+                    Path.Combine(link, "manifest.json")));
+            }
+            finally
+            {
+                CaSecretFile.UnixOwnerProbeForTest = originalProbe;
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(link) && Directory.ResolveLinkTarget(link, returnFinalTarget: false) != null)
+                {
+                    Directory.Delete(link);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+            try
+            {
+                Directory.Delete(outer, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public void StickyLexicalLinkToAnAdminOwnedExternalFileIsAccepted()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+        var temp = Path.GetTempPath();
+        Assert.SkipWhen(!HasStickyBit(temp),
+            $"TMPDIR '{temp}' has no sticky bit, so the sticky-link case cannot be exercised.");
+        using var fixture = Fixture.Create();
+        var outer = CreateNonStickyDirectory();
+        var target = Path.Combine(outer, "target");
+        var link = Path.Combine(temp, "bwssh-sticky-link-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(target);
+            var manifestPath = Path.Combine(target, "manifest.json");
+            File.Copy(fixture.ManifestPath, manifestPath);
+            SetMode(target, "755");
+            SetMode(outer, "755");
+            try
+            {
+                Directory.CreateSymbolicLink(link, target);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                                           PlatformNotSupportedException)
+            {
+                Assert.Skip("This platform cannot create symbolic links.");
+                return;
+            }
+
+            var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
+            try
+            {
+                // The link itself lives in /tmp, but the manifest resolves to a non-sticky chain
+                // outside it. An admin/service-owned 0755 directory outside a sticky boundary is a
+                // supported MDM deployment and must not be judged as "inside sticky".
+                CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
+                    string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(target),
+                        StringComparison.Ordinal) ||
                     string.Equals(Path.GetFullPath(candidate), Path.GetFullPath(outer),
                         StringComparison.Ordinal)
                         ? (true, 424242u)
@@ -904,6 +983,12 @@ public class CaRuntimeTests
         }
         return path;
     }
+
+    private static bool HasStickyBit(string path) =>
+        (File.GetUnixFileMode(path) & UnixFileMode.StickyBit) != 0;
+
+    private static void SetMode(string path, string octal) =>
+        File.SetUnixFileMode(path, (UnixFileMode)Convert.ToInt32(octal, 8));
 
     [Fact]
     public void UnixUidOffsetsAreVerifiedPerPlatformAndFailClosedElsewhere()
@@ -1023,12 +1108,20 @@ public class CaRuntimeTests
         {
             return;
         }
+        var temp = Path.GetTempPath();
+        Assert.SkipWhen(!HasStickyBit(temp),
+            $"TMPDIR '{temp}' has no sticky bit, so the sticky-target case cannot be exercised.");
         using var fixture = Fixture.Create();
-        var target = CreateNonStickyDirectory();
-        var link = Path.Combine(Path.GetTempPath(),
-            "bwssh-sticky-link-" + Guid.NewGuid().ToString("N"));
+        // The target must genuinely resolve inside the sticky temp directory: only then does the
+        // owner rule apply to the chain the link resolves to (a non-sticky target is trusted like
+        // any other admin/service-owned 0755 MDM directory).
+        var target = Path.Combine(temp, "bwssh-sticky-target-" + Guid.NewGuid().ToString("N"));
+        var linkRoot = CreateNonStickyDirectory();
+        var link = Path.Combine(linkRoot, "linked-target");
         try
         {
+            Directory.CreateDirectory(target);
+            SetMode(target, "755");
             var manifestPath = Path.Combine(target, "manifest.json");
             File.Copy(fixture.ManifestPath, manifestPath);
             try
@@ -1038,6 +1131,7 @@ public class CaRuntimeTests
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                            PlatformNotSupportedException)
             {
+                Assert.Skip("This platform cannot create symbolic links.");
                 return;
             }
             var linkedManifest = Path.Combine(link, "manifest.json");
@@ -1045,8 +1139,8 @@ public class CaRuntimeTests
             var originalProbe = CaSecretFile.UnixOwnerProbeForTest;
             try
             {
-                // The link lives under a sticky directory (/tmp), so the directory it resolves to
-                // must also be owner-trusted; otherwise its owner could replace the manifest file.
+                // The resolved chain passes through sticky /tmp, so the directory it resolves to must
+                // also be owner-trusted; otherwise its owner could replace the manifest file.
                 CaSecretFile.UnixOwnerProbeForTest = (candidate, _) =>
                     string.Equals(Path.GetFullPath(candidate), targetFull, StringComparison.Ordinal)
                         ? (true, 424242u)
@@ -1080,6 +1174,13 @@ public class CaRuntimeTests
             try
             {
                 Directory.Delete(target, recursive: true);
+            }
+            catch (IOException)
+            {
+            }
+            try
+            {
+                Directory.Delete(linkRoot, recursive: true);
             }
             catch (IOException)
             {

@@ -119,16 +119,19 @@ public static class CaSecretFile
             else
             {
                 trustPath = ResolveUnixRealPath(fullPath);
-                stickyAncestor |= ValidateUnixAncestorChain(fullPath);
-                stickyAncestor |= ValidateUnixAncestorChain(trustPath);
+                // The lexical chain still validates every directory and link the caller's path
+                // traverses, but "is the file inside a sticky directory" is decided by the resolved
+                // chain: a link planted in /tmp that resolves to an external MDM path is not inside
+                // sticky, so the owner rule must not be imposed on that external path.
+                ValidateUnixAncestorChain(fullPath);
+                stickyAncestor = ValidateUnixAncestorChain(trustPath);
             }
             EnsureNotWritableByUntrusted(trustPath);
             if (!OperatingSystem.IsWindows() && stickyAncestor)
             {
-                // A symlink planted in a sticky directory may resolve outside the lexical chain. The
-                // owner rule must follow that resolved chain too, or an attacker-owned target
-                // directory could replace the file even though the link itself is trusted.
-                EnsureUnixResolvedAncestorsOwnerTrusted(trustPath);
+                // The owner rule follows the *resolved* chain, so a trusted link inside a sticky
+                // directory cannot smuggle in an untrusted target. Only the trust-root file itself is
+                // outside the ancestor walk and needs this separate check.
                 EnsureUnixTrustRootOwnerTrusted(trustPath);
             }
         }
@@ -233,7 +236,9 @@ public static class CaSecretFile
     /// root file) must also be owned by root or the current user: another account could otherwise
     /// replace an intermediate directory entry inside the sticky directory. Plain non-sticky chains
     /// only need the group/other write bits clear, so an admin/service-owned 0755 MDM directory is
-    /// valid. Returns true when any ancestor carried the sticky bit.
+    /// valid (an accepted trade-off: that owner can still rename its own directory entries). Returns
+    /// true when any ancestor carried the sticky bit; the caller decides whether the lexical or the
+    /// resolved chain supplies that answer.
     /// </summary>
     [UnsupportedOSPlatform("windows")]
     private static bool ValidateUnixAncestorChain(string path)
@@ -290,28 +295,10 @@ public static class CaSecretFile
     }
 
     /// <summary>
-    /// A symlink inside a sticky directory can point at a directory outside the lexical ancestor chain.
-    /// The resolved file's direct parent is the directory reached through that boundary, so its owner
-    /// can replace the trust-root entry and must therefore be root or the current user. Ancestors above
-    /// it were already validated for group/other write bits (and for sticky ownership) by
-    /// <see cref="ValidateUnixAncestorChain"/>; a non-sticky admin/service-owned 0755 ancestor is a
-    /// valid MDM deployment and is not a replacement risk here.
-    /// </summary>
-    [UnsupportedOSPlatform("windows")]
-    private static void EnsureUnixResolvedAncestorsOwnerTrusted(string path)
-    {
-        var directory = Directory.GetParent(path);
-        if (directory != null && !IsUnixOwnerTrusted(directory.FullName, followLinks: true))
-        {
-            throw new CaConfigurationException(
-                $"MDM file '{path}' resolves to a directory below a sticky ancestor that is not owned by the current user or root.");
-        }
-    }
-
-    /// <summary>
     /// A sticky ancestor means another account may have planted or replaced the trust-root file itself.
     /// It must therefore be owned by root or the current user even though it is not writable by
-    /// group/other.
+    /// group/other. The ancestor chain (including the resolved direct parent) is already owner-checked
+    /// by <see cref="ValidateUnixAncestorChain"/> on the resolved path.
     /// </summary>
     [UnsupportedOSPlatform("windows")]
     private static void EnsureUnixTrustRootOwnerTrusted(string path)

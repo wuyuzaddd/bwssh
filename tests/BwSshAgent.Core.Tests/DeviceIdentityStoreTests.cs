@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using BwSshAgent.Core.Ca;
 
 namespace BwSshAgent.Core.Tests;
@@ -111,6 +113,43 @@ public class DeviceIdentityStoreTests
 
         var raw = File.ReadAllBytes(store.IdentityPath);
         Assert.DoesNotContain(identity.DeviceToken, Encoding.Latin1.GetString(raw), StringComparison.Ordinal);
+        Assert.NotNull(store.LoadIdentity());
+    }
+
+    [Fact]
+    public async Task LoadIdentityRejectsAPersistedDeviceTokenTheClientCannotSend()
+    {
+        var protector = new TestSecretProtector();
+        var (dir, ca, store, identity) = await EnrolledAsync(protector);
+        using var _ = dir;
+        using var __ = ca;
+
+        // The token is written by CompleteEnrollment through CaTokenRules, but a tampered, hand-edited
+        // or legacy blob must be treated as an unsupported record instead of being loaded and then
+        // failing every request at the HTTP layer.
+        var record = JsonNode.Parse(protector.Unprotect(File.ReadAllBytes(store.IdentityPath)))!
+            .AsObject();
+        Assert.Equal(identity.DeviceToken, (string?)record["device_token"]);
+        foreach (var token in new[]
+                 {
+                     "",
+                     "short",
+                     new string('a', 31),
+                     new string('a', 8193),
+                     "令牌-" + new string('密', 40),
+                     new string('a', 40) + " b",
+                     new string('a', 40) + "\n",
+                 })
+        {
+            record["device_token"] = token;
+            File.WriteAllBytes(store.IdentityPath,
+                protector.Protect(JsonSerializer.SerializeToUtf8Bytes(record)));
+            Assert.Null(store.LoadIdentity());
+        }
+
+        record["device_token"] = identity.DeviceToken;
+        File.WriteAllBytes(store.IdentityPath,
+            protector.Protect(JsonSerializer.SerializeToUtf8Bytes(record)));
         Assert.NotNull(store.LoadIdentity());
     }
 

@@ -116,7 +116,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 
 - manifest、targets.json 和 TLS bundle 必须是受信主体可读但**不可被普通用户写入**的文件：
   - Windows：文件本身不能是 symlink/reparse point，祖先目录也不能是 reparse point。文件 ACL 不允许 `Everyone`/`Authenticated Users`/`Users`/`Anonymous` 拥有可替换文件内容的权限（`WriteData`/`AppendData`/`Delete`/`ChangePermissions`/`TakeOwnership` 等）。对**目录**只把可替换目录项的权限视为危险（`Delete`/`DeleteSubdirectoriesAndFiles`/`ChangePermissions`/`TakeOwnership`）；`CreateFiles`/`WriteData`/`CreateDirectories`/`AppendData` 只能在目录内新建条目，不能删除或重命名目录本身，因此 `C:\Users` 继承的 `WD` 和 `C:\ProgramData` 继承的 `AD` 都不会被误判。`Modify`/`FullControl` 是**复合权限**，它们被拒绝是因为其中包含 `Delete`/`ChangePermissions` 等危险原始权限，而不是因为把复合位与原始权限位混为一谈。允许管理员或 SYSTEM 拥有并下发文件，`C:\ProgramData\bwssh\` 是正常部署方式；客户端打开文件后按句柄校验 ACL，并向上遍历所有祖先目录，而不是要求文件所有者等于当前登录用户。
-  - Linux/macOS：文件本身不能是 symlink；合法的系统符号链接祖先（例如 macOS `/var` → `/private/var`、`/tmp` 链接）会被解析为真实路径后再校验。祖先目录不允许 group/other 写位，除非该目录带 sticky 位；sticky 祖先必须属于当前用户或 root。只要链路上存在 sticky 祖先（例如 `/tmp`），sticky 边界之下（含所有中间目录与信任根**文件本身**）的所有组件都必须属于当前用户或 root，防止其他账号替换其控制的目录项或文件内容。sticky 目录内的符号链接解析到外部时，解析后文件的直接父目录也必须属于当前用户或 root。非 sticky 祖先只要求 group/other 不可写，因此 root、管理员或 service 账号拥有的 `0755` MDM 目录是允许的；由其他用户拥有的符号链接仍会被拒绝，防止链接被重定向（文件 `chmod 644` 或更严格，目录 `chmod 755` 或更严格）。token 仍要求 `0600`。
+  - Linux/macOS：文件本身不能是 symlink；合法的系统符号链接祖先（例如 macOS `/var` → `/private/var`、`/tmp` 链接）会被解析为真实路径后再校验。祖先目录不允许 group/other 写位，除非该目录带 sticky 位；sticky 祖先必须属于当前用户或 root。**sticky 判定以解析后的真实链为准**：只有解析链上存在 sticky 祖先（例如 `/tmp`）时，才要求 sticky 边界之下（含所有中间目录与信任根**文件本身**）的所有组件属于当前用户或 root，防止其他账号替换其控制的目录项或文件内容；`/tmp` 内的符号链接若解析到外部非 sticky 路径，则只按非 sticky 规则校验，不会因为链接本身位于 `/tmp` 就要求外部路径也属于当前用户/root。非 sticky 祖先只要求 group/other 不可写，因此 root、管理员或 service 账号拥有的 `0755` MDM 目录是允许的——这是**有意的权衡**：该目录的 owner（通常是管理员或 service 账号）仍可重命名或替换自己拥有的目录项，客户端把“由管理员/服务账号拥有并下发”视为可信部署，而不是声称不存在替换风险。由其他用户拥有的符号链接仍会被拒绝，防止链接被重定向（文件 `chmod 644` 或更严格，目录 `chmod 755` 或更严格）。token 仍要求 `0600`。
 - bundle 与 manifest/targets 使用同一套“受信配置”规则：允许 MDM 在管理员目录下发，但拒绝不受信主体写入；固定的 `tls_ca_bundle_sha256` 仍然强制。
 - Windows：读取前会把 manifest 引用的 token 文件 ACL 收紧到当前账号；token 仅当前用户可读。
 - Linux/macOS（测试与排查时）：token 必须是 `0600`，否则直接失败关闭。
@@ -143,6 +143,8 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
    - 文件编码：UTF-8（可带 BOM），也支持带 `FF FE`/`FE FF` BOM 的 UTF-16LE/BE，便于 PowerShell 5.1 的 `Set-Content -Encoding Unicode` 直接写出 descriptor；截断或非法 UTF-16 会明确报错，且不会删除 token 文件。
    - 两种格式都是一次性的：读取后立即删除文件/清空环境变量，不落日志、不写入设置。
    - 客户端不支持 token 刷新、撤销或重复使用；401/403 或过期后只能由 MDM 重新下发。
+
+> **客户端 token 字符集限制（与契约的已知差异）**：注册 token 和 CA 下发的 device token 都会原样放进 HTTP `Authorization: Bearer` 请求头，因此客户端只接受 **可打印 ASCII 可见字符（`0x21`–`0x7E`、32–8192 个码点）**。CA 返回的 `device_token` 若含非 ASCII、空白或控制字符，客户端会在写入身份前拒绝注册（`device_token is malformed`）；`ca-identity.dat` 中已有的畸形 token 也会被当作不支持的记录忽略并要求重新注册。契约 v1.3.0 目前**没有**对 `device_token` 字符集做规范性描述，此限制是客户端实现约定，已在 `wuyuzaddd/ssh-ca-center` 开 follow-up issue（wuyuzaddd/ssh-ca-center#107）请求补充 description-only 说明（不改契约版本）。
 
 ### 注册 token 生命周期
 
