@@ -412,6 +412,45 @@ public class CaAuditLifecycleTests
     }
 
     [Fact]
+    public async Task Audit401DuringTheReloadDrainDoesNotLeaveTheNewIdentityShowingEnrollmentRequired()
+    {
+        using var harness = await Harness.CreateAsync();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(26));
+
+        var flush = harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        // The 401 is delivered while the reload is draining the *old* pipeline, so it belongs to the
+        // identity that is about to be replaced by the successful swap.
+        harness.Ca.AuditProblem = (HttpStatusCode.Unauthorized, "UNAUTHENTICATED");
+
+        var unlocked = 0;
+        harness.Provider.Unlocked += () => Interlocked.Increment(ref unlocked);
+
+        var reload = harness.Provider.ReloadIdentityAsync();
+        await Task.Delay(300);
+        Assert.False(reload.IsCompleted);
+
+        gate.Set();
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(15)));
+        await flush.WaitAsync(TimeSpan.FromSeconds(15));
+
+        // The successful reload installs a current identity generation, so the drain-time 401 must not
+        // survive as a stale error or as an "enrollment required" UI phase.
+        Assert.False(harness.Provider.EnrollmentRequired);
+        Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
+        Assert.Null(harness.Provider.LastError);
+        Assert.Equal(CaRunPhase.Idle, harness.Provider.Status.Phase);
+        Assert.Equal(1, Volatile.Read(ref unlocked));
+    }
+
+    [Fact]
     public async Task DrainDeadlineSucceedsWhenEveryFlushHasAlreadyCompleted()
     {
         // The deadline has already passed, but a completed flush is not a timeout: reload must be
@@ -450,6 +489,27 @@ public class CaAuditLifecycleTests
     }
 
     [Fact]
+    public async Task AuditUnavailableReloadClearsTheIdentityItLoadedBeforeDiscardingIt()
+    {
+        using var harness = await Harness.CreateAsync();
+        Assert.NotEmpty(harness.Identity.Pfx);
+        CaDeviceIdentity? loaded = null;
+        harness.Provider.AuditFactoryForTest = identity =>
+        {
+            loaded = identity;
+            return null;
+        };
+
+        Assert.False(await harness.Provider.ReloadIdentityAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+
+        // The reloaded copy is discarded because no pipeline could be created; its mTLS private key
+        // must not stay in memory now that no live identity references it.
+        Assert.NotNull(loaded);
+        Assert.Equal(harness.Identity.DeviceUuid, loaded.DeviceUuid);
+        Assert.True(loaded.Pfx.All(b => b == 0));
+    }
+
+    [Fact]
     public async Task ReloadFailsWhenTheAuditPipelineCannotBeCreated()
     {
         using var harness = await Harness.CreateAsync();
@@ -469,6 +529,45 @@ public class CaAuditLifecycleTests
             harness.Provider.LastError.Contains("审计", StringComparison.Ordinal),
             harness.Provider.LastError);
         Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
+    }
+
+    [Fact]
+    public async Task AuditUnavailableReloadReportsItsOwnErrorAfterARacingLockUnlock()
+    {
+        using var harness = await Harness.CreateAsync();
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.FlushAsync();
+
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(27));
+
+        var flush = harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        var reload = harness.Provider.ReloadIdentityAsync();
+        await Task.Delay(300);
+        Assert.False(reload.IsCompleted);
+
+        // Lock/unlock while the reload drains bumps the signing generation and clears the error text.
+        // The reload abort is still the event the user must see, not a stale "nothing is wrong".
+        harness.Provider.Lock();
+        harness.Provider.Unlock();
+        Assert.Null(harness.Provider.LastError);
+        harness.Provider.AuditFactoryForTest = _ => null;
+
+        gate.Set();
+        Assert.False(await reload.WaitAsync(TimeSpan.FromSeconds(15)));
+        await flush.WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.NotNull(harness.Provider.LastError);
+        Assert.True(
+            harness.Provider.LastError.Contains("audit", StringComparison.OrdinalIgnoreCase) ||
+            harness.Provider.LastError.Contains("审计", StringComparison.Ordinal),
+            harness.Provider.LastError);
+        Assert.Equal(CaRunPhase.Failed, harness.Provider.Status.Phase);
     }
 
     [Fact]

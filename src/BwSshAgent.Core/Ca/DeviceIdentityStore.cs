@@ -221,6 +221,15 @@ public sealed class DeviceIdentityStore
             Log.Warn("CA device identity has an unsupported format.");
             return null;
         }
+        if (!CaTokenRules.IsPrintable(record.DeviceToken ?? ""))
+        {
+            // CompleteEnrollment writes only tokens that fit the shared bearer-header rules. A blob
+            // carrying anything else (tampered, hand-edited or written by an older build) cannot be
+            // sent verbatim in the Authorization header, so it is an unsupported record rather than a
+            // usable identity that would fail every request later.
+            Log.Warn("CA device identity has an unsupported device token.");
+            return null;
+        }
         try
         {
             return new CaDeviceIdentity
