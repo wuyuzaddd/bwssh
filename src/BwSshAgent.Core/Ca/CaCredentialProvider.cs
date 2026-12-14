@@ -118,17 +118,15 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     public CaRunStatus Status => _status;
 
     /// <summary>True when MDM must re-enroll (no identity, expired token, or CA rejected the token).</summary>
-    public bool EnrollmentRequired
-    {
-        get
-        {
-            if (_identity == null || _needsEnrollment)
-            {
-                return true;
-            }
-            return _identity.TokenExpired(_time.GetUtcNow());
-        }
-    }
+    public bool EnrollmentRequired => !IsIdentityUsable(_identity);
+
+    /// <summary>
+    /// Single identity-usability predicate: the identity must exist, must not have been invalidated
+    /// by a CA rejection, and its device token must not be expired. Every usability decision (state,
+    /// reload messaging, issuance) uses this so an expired token can never be reported as usable.
+    /// </summary>
+    private bool IsIdentityUsable(CaDeviceIdentity? identity) =>
+        identity != null && !_needsEnrollment && !identity.TokenExpired(_time.GetUtcNow());
 
     /// <summary>Last safe-to-display issuance error (never contains key material or tokens).</summary>
     public string? LastError => _lastError;
@@ -420,7 +418,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                     _inflight.Clear();
                     _diagnostics?.Invoke(
                         "CA identity reload aborted: the previous audit upload did not drain in time.");
-                    loggedOut = FailReloadLocked(keptMessage, invalidatedMessage, identityEpoch);
+                    loggedOut = FailReloadLocked(keptMessage, invalidatedMessage);
                 }
                 if (loggedOut)
                 {
@@ -441,7 +439,6 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 {
                     disposedNow = true;
                     identity = null;
-                    unlocked = false;
                     reloadSucceeded = false;
                     swapped = true;
                     _reloading = false;
@@ -457,6 +454,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                     var identityMissingMessage = L.T(
                         "注册完成，但无法读取新的设备身份；请重新注册。",
                         "Enrollment completed, but the new device identity could not be read; re-enrollment is required.");
+                    var identityExpiredMessage = L.T(
+                        "注册完成，但设备身份令牌已过期；请重新注册。",
+                        "Enrollment completed, but the device identity token has expired; re-enrollment is required.");
                     // A successful swap gets a fresh identity generation even when the token text did
                     // not change: the replacement pipeline must not inherit callbacks from the old one.
                     var nextIdentityEpoch = _identityEpoch + 1;
@@ -479,8 +479,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                             "CA identity reload aborted: the audit pipeline is unavailable.");
                         // Set the error unconditionally (like the identity-null path): a Lock/Unlock
                         // that raced the drain must not leave an unrelated stale error visible.
-                        notifyLoggedOut = FailReloadLocked(keptMessage, invalidatedMessage, identityEpoch);
-                        unlocked = false;
+                        notifyLoggedOut = FailReloadLocked(keptMessage, invalidatedMessage);
                         reloadSucceeded = false;
                     }
                     else
@@ -503,13 +502,19 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                         _identity = identity;
                         _audit = replacement;
                         _needsEnrollment = identity == null;
+                        var identityUsable = IsIdentityUsable(identity);
+                        var enrollmentWasPublished = _enrollmentRequiredPublished;
                         var stillCurrent = (epoch == _epoch || rejectedDuringDrain) && !_locked;
                         // A Lock() that raced the drain keeps the provider locked; the swapped identity
                         // is authoritative for everything else: an unrelated earlier error (or a
-                        // superseded drain-time 401) must never stay visible, and a readable identity is
-                        // never reported as "re-enrollment required", not even while locked.
-                        _lastError = identity == null ? identityMissingMessage : null;
-                        unlocked = identity != null && stillCurrent && !alreadyNotified;
+                        // superseded drain-time 401) must never stay visible, and a readable, unexpired
+                        // identity is never reported as "re-enrollment required", not even while locked.
+                        _lastError = identity == null
+                            ? identityMissingMessage
+                            : !identityUsable
+                                ? identityExpiredMessage
+                                : null;
+                        unlocked = identityUsable && stillCurrent && !alreadyNotified;
                         // Clear the drain phase before publishing state: a subscriber may start an
                         // issuance from Unlocked and must not see a rejected audit flush or stale epoch.
                         _reloading = false;
@@ -520,6 +525,14 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                             _unlockGeneration++;
                             SetStatus(CaRunPhase.Idle, null);
                             Unlocked?.Invoke();
+                        }
+                        else if (identity != null && !identityUsable)
+                        {
+                            // A readable identity with an expired token cannot sign: report the same
+                            // re-enrollment phase a published 401 would instead of leaving a stale
+                            // Issued/Idle status next to LoggedOut state.
+                            SetStatus(CaRunPhase.EnrollmentRequired, identityExpiredMessage);
+                            notifyLoggedOut = hadIdentity && !_locked && !enrollmentWasPublished;
                         }
                         else if (identity != null && _enrollmentRequiredPublished)
                         {
@@ -535,7 +548,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                             SetStatus(CaRunPhase.EnrollmentRequired, identityMissingMessage);
                             notifyLoggedOut = hadIdentity && !_locked;
                         }
-                        reloadSucceeded = identity != null;
+                        reloadSucceeded = identityUsable;
                     }
                 }
             }
@@ -576,33 +589,55 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         "CA 拒绝了设备凭据，需要重新注册。",
         "CA rejected the device credentials; re-enrollment is required.");
 
+    /// <summary>User-facing reason when the device token expired on its own.</summary>
+    private static string TokenExpiredReenrollment => L.T(
+        "设备令牌已过期，需要重新注册。",
+        "The device token has expired; re-enrollment is required.");
+
     /// <summary>
-    /// Publishes a failed identity reload. When <see cref="_needsEnrollment"/> is already true the
-    /// current identity is not usable, so the reload must not claim it was kept: the message and phase
-    /// say re-enrollment is required (appending the shared rejection reason for a rejected identity),
-    /// exactly like a published 401 would. Returns true when the caller must raise
+    /// Publishes a failed identity reload. When the loaded identity is not usable
+    /// (<see cref="IsIdentityUsable"/>), the reload must not claim it was kept: the message and phase
+    /// say re-enrollment is required, using the specific reason (rejected credentials or an expired
+    /// token), exactly like a published 401 would. Returns true when the caller must raise
     /// <see cref="LockedOrLoggedOut"/> after releasing the gate.
     /// </summary>
-    private bool FailReloadLocked(string keptMessage, string invalidatedMessage, long identityEpoch)
+    private bool FailReloadLocked(string keptMessage, string invalidatedMessage)
     {
-        if (!_needsEnrollment)
+        if (IsIdentityUsable(_identity))
         {
             _lastError = keptMessage;
             SetStatus(CaRunPhase.Failed, keptMessage);
             return false;
         }
-        // With an identity still loaded, _needsEnrollment can only come from InvalidateIdentityLocked:
-        // the device credentials were rejected, so append the rejection reason instead of a retry hint.
-        var failure = _identity != null
-            ? invalidatedMessage + " " + ReenrollmentRejection
-            : L.T(
+
+        string failure;
+        if (_identity == null)
+        {
+            failure = L.T(
                 "无法切换 CA 身份：本机没有可用的设备身份，请重新注册。",
                 "Could not switch the CA identity: there is no usable device identity; re-enrollment is required.");
+        }
+        else if (_needsEnrollment)
+        {
+            // With an identity still loaded, _needsEnrollment can only come from InvalidateIdentityLocked:
+            // the device credentials were rejected, so append the rejection reason instead of a retry hint.
+            failure = invalidatedMessage + " " + ReenrollmentRejection;
+        }
+        else
+        {
+            // The identity exists and was not rejected, so the only remaining reason it is unusable is
+            // an expired device token. "The identity was kept; try again later" would be a lie.
+            failure = L.T("无法切换 CA 身份：", "Could not switch the CA identity: ") +
+                TokenExpiredReenrollment;
+        }
+
+        // A rejection published before the reload already notified subscribers; a 401 dropped during
+        // this drain did not, so this failure is then the only notification. Capture the marker before
+        // SetStatus flips it for the status being published here.
+        var alreadyPublished = _enrollmentRequiredPublished;
         _lastError = failure;
         SetStatus(CaRunPhase.EnrollmentRequired, failure);
-        // A 401 dropped during this drain never published LockedOrLoggedOut; the reload failure is then
-        // the only notification. A rejection published before the reload already notified subscribers.
-        return _identityEpoch != identityEpoch && !_locked;
+        return !_locked && !alreadyPublished;
     }
 
     /// <summary>
@@ -1387,9 +1422,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         {
             if (_disposed)
             {
-                return;
+                dropped = "CA device credentials were rejected after the provider was disposed;";
             }
-            if (invalidatedEpoch != _identityEpoch)
+            else if (invalidatedEpoch != _identityEpoch)
             {
                 dropped = "CA device credentials were rejected after the identity was replaced;";
             }
