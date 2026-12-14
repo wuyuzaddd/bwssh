@@ -350,22 +350,30 @@ public class AuditUploaderTests
         var before = signer.Sign(batchId, sentAt, events);
         Assert.True(CaAuditSigner.Verify(before.Batch, publicKey));
 
+        using var firstSigned = new ManualResetEventSlim();
         var signing = Enumerable.Range(0, 32).Select(_ => Task.Run(() =>
         {
             try
             {
-                return signer.Sign(batchId, sentAt, events);
+                var signed = signer.Sign(batchId, sentAt, events);
+                firstSigned.Set();
+                return signed;
             }
             catch (CaTransientException)
             {
                 return null;
             }
         })).ToList();
+        // Force at least one concurrent Sign to complete before Dispose starts, so the assertion
+        // below cannot pass vacuously when every racing call loses to the dispose.
+        Assert.True(firstSigned.Wait(TimeSpan.FromSeconds(10)));
         var disposed = Task.Run(signer.Dispose);
         var results = await Task.WhenAll(signing);
         await disposed;
 
-        Assert.All(results.OfType<CaSignedAuditBatch>(),
+        var signedBatches = results.OfType<CaSignedAuditBatch>().ToList();
+        Assert.NotEmpty(signedBatches);
+        Assert.All(signedBatches,
             batch => Assert.True(CaAuditSigner.Verify(batch.Batch, publicKey)));
     }
 }

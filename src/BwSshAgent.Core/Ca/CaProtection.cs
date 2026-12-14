@@ -119,8 +119,8 @@ public static class CaSecretFile
             else
             {
                 trustPath = ResolveUnixRealPath(fullPath);
-                stickyAncestor |= EnsureUnixAncestorChainTrusted(fullPath);
-                stickyAncestor |= EnsureUnixAncestorChainTrusted(trustPath);
+                stickyAncestor |= ValidateUnixAncestorChain(fullPath);
+                stickyAncestor |= ValidateUnixAncestorChain(trustPath);
             }
             EnsureNotWritableByUntrusted(trustPath);
             if (!OperatingSystem.IsWindows() && stickyAncestor)
@@ -224,15 +224,17 @@ public static class CaSecretFile
     /// <summary>
     /// Unix ancestor walk. Legitimate system symlinks (macOS <c>/var</c> -> <c>/private/var</c>, the
     /// <c>/tmp</c> link) are allowed, but a group/other-writable directory is accepted only when it is
-    /// sticky, and a sticky directory must be owned by root or the current user. Non-sticky ancestors
+    /// sticky, and a sticky directory must be owned by root or the current user. Once the chain crosses
+    /// a sticky boundary, every component below that boundary (intermediate directories and the trust
+    /// root file) must also be owned by root or the current user: another account could otherwise
+    /// replace an intermediate directory entry inside the sticky directory. Plain non-sticky chains
     /// only need the group/other write bits clear, so an admin/service-owned 0755 MDM directory is
-    /// valid. A group/other-writable non-sticky directory, or a symlink owned by another user, can
-    /// redirect the path and is rejected. Returns true when any ancestor carried the sticky bit.
+    /// valid. Returns true when any ancestor carried the sticky bit.
     /// </summary>
     [UnsupportedOSPlatform("windows")]
-    private static bool EnsureUnixAncestorChainTrusted(string path)
+    private static bool ValidateUnixAncestorChain(string path)
     {
-        var stickySeen = false;
+        var chain = new List<(string Path, bool Sticky)>();
         var directory = Directory.GetParent(path);
         while (directory != null)
         {
@@ -242,7 +244,6 @@ public static class CaSecretFile
             const UnixFileMode write = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
             if (sticky)
             {
-                stickySeen = true;
                 // A sticky directory that is writable by group/other only protects entries whose owner
                 // matches; a directory owned by an untrusted user could still be renamed/replaced.
                 if (!IsUnixOwnerTrusted(name, followLinks: true))
@@ -261,9 +262,27 @@ public static class CaSecretFile
                 throw new CaConfigurationException(
                     $"MDM file '{path}' is reached through a symlink owned by an untrusted user.");
             }
+            chain.Add((name, sticky));
             directory = directory.Parent;
         }
-        return stickySeen;
+
+        var lastSticky = chain.FindLastIndex(entry => entry.Sticky);
+        if (lastSticky < 0)
+        {
+            return false;
+        }
+        // chain[0] is the direct parent, chain[lastSticky] the outermost sticky directory. Everything
+        // at or below that boundary must be owner-trusted; an attacker-owned 0755 directory planted
+        // inside /tmp can be renamed/replaced even though the sticky bit stops name squatting in /tmp.
+        for (var i = 0; i <= lastSticky; i++)
+        {
+            if (!IsUnixOwnerTrusted(chain[i].Path, followLinks: true))
+            {
+                throw new CaConfigurationException(
+                    $"An ancestor directory of MDM file '{path}' is below a sticky directory but is not owned by the current user or root.");
+            }
+        }
+        return true;
     }
 
     /// <summary>
@@ -682,13 +701,29 @@ public sealed class CaEnrollmentTokenSource
     }
 
     /// <summary>
-    /// An opaque enrollment token is printable ASCII with no whitespace, control characters or
-    /// replacement characters. A corrupt/binary file decoded as UTF-8 or UTF-16 therefore fails closed
-    /// instead of being trimmed, consumed and deleted as if it were a token.
+    /// An opaque enrollment token is 32-8192 non-whitespace visible characters with no control,
+    /// replacement or format characters. Visible non-ASCII characters are allowed as documented; a
+    /// corrupt/binary file decoded as UTF-8 or UTF-16 (which produces U+FFFD) therefore still fails
+    /// closed instead of being trimmed, consumed and deleted as if it were a token.
     /// </summary>
-    internal static bool IsPrintableToken(string token) =>
-        token.Length is >= 32 and <= 8192 &&
-        token.All(c => c is >= (char)0x21 and <= (char)0x7E);
+    internal static bool IsPrintableToken(string token)
+    {
+        if (token.Length is < 32 or > 8192)
+        {
+            return false;
+        }
+        foreach (var rune in token.EnumerateRunes())
+        {
+            if (rune.Value == 0xFFFD ||
+                Rune.IsControl(rune) ||
+                Rune.IsWhiteSpace(rune) ||
+                Rune.GetUnicodeCategory(rune) == System.Globalization.UnicodeCategory.Format)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /// <summary>
     /// Decodes a token file as UTF-8, or as UTF-16LE/BE when it starts with the corresponding BOM.

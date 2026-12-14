@@ -116,7 +116,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 
 - manifest、targets.json 和 TLS bundle 必须是受信主体可读但**不可被普通用户写入**的文件：
   - Windows：文件本身不能是 symlink/reparse point，祖先目录也不能是 reparse point。文件 ACL 不允许 `Everyone`/`Authenticated Users`/`Users`/`Anonymous` 拥有可替换文件内容的权限（`WriteData`/`AppendData`/`Delete`/`ChangePermissions`/`TakeOwnership` 等）。对**目录**只把可替换目录项的权限视为危险（`Delete`/`DeleteSubdirectoriesAndFiles`/`ChangePermissions`/`TakeOwnership`）；`CreateFiles`/`WriteData`/`CreateDirectories`/`AppendData` 只能在目录内新建条目，不能删除或重命名目录本身，因此 `C:\Users` 继承的 `WD` 和 `C:\ProgramData` 继承的 `AD` 都不会被误判。`Modify`/`FullControl` 是**复合权限**，它们被拒绝是因为其中包含 `Delete`/`ChangePermissions` 等危险原始权限，而不是因为把复合位与原始权限位混为一谈。允许管理员或 SYSTEM 拥有并下发文件，`C:\ProgramData\bwssh\` 是正常部署方式；客户端打开文件后按句柄校验 ACL，并向上遍历所有祖先目录，而不是要求文件所有者等于当前登录用户。
-  - Linux/macOS：文件本身不能是 symlink；合法的系统符号链接祖先（例如 macOS `/var` → `/private/var`、`/tmp` 链接）会被解析为真实路径后再校验。祖先目录不允许 group/other 写位，除非该目录带 sticky 位；sticky 祖先必须属于当前用户或 root。只要链路上存在 sticky 祖先（例如 `/tmp`），信任根**文件本身**也必须属于当前用户或 root，防止其他账号替换文件内容。非 sticky 祖先只要求 group/other 不可写，因此 root、管理员或 service 账号拥有的 `0755` MDM 目录是允许的；由其他用户拥有的符号链接仍会被拒绝，防止链接被重定向（文件 `chmod 644` 或更严格，目录 `chmod 755` 或更严格）。token 仍要求 `0600`。
+  - Linux/macOS：文件本身不能是 symlink；合法的系统符号链接祖先（例如 macOS `/var` → `/private/var`、`/tmp` 链接）会被解析为真实路径后再校验。祖先目录不允许 group/other 写位，除非该目录带 sticky 位；sticky 祖先必须属于当前用户或 root。只要链路上存在 sticky 祖先（例如 `/tmp`），sticky 边界之下（含所有中间目录与信任根**文件本身**）的所有组件都必须属于当前用户或 root，防止其他账号替换其控制的目录项或文件内容。非 sticky 祖先只要求 group/other 不可写，因此 root、管理员或 service 账号拥有的 `0755` MDM 目录是允许的；由其他用户拥有的符号链接仍会被拒绝，防止链接被重定向（文件 `chmod 644` 或更严格，目录 `chmod 755` 或更严格）。token 仍要求 `0600`。
 - bundle 与 manifest/targets 使用同一套“受信配置”规则：允许 MDM 在管理员目录下发，但拒绝不受信主体写入；固定的 `tls_ca_bundle_sha256` 仍然强制。
 - Windows：读取前会把 manifest 引用的 token 文件 ACL 收紧到当前账号；token 仅当前用户可读。
 - Linux/macOS（测试与排查时）：token 必须是 `0600`，否则直接失败关闭。
@@ -126,7 +126,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 
 支持两种形式：
 
-1. **不透明 token**：单个字符串（32–8192 个非空白可见字符），不含内部结构。
+1. **不透明 token**：单个字符串（32–8192 个非空白可见字符），不含内部结构。允许可见的非 ASCII 字符；控制字符、空白、U+FFFD 替换字符和不可见格式字符会被拒绝。
 2. **JSON token descriptor**：MDM 需要同时绑定 Subject 时使用：
 
    ```json
