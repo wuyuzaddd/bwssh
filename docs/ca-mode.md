@@ -126,7 +126,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 
 支持两种形式：
 
-1. **不透明 token**：单个字符串（32–8192 个非空白可见字符），不含内部结构。允许可见的非 ASCII 字符；控制字符、空白、U+FFFD 替换字符和不可见格式字符会被拒绝。
+1. **不透明 token**：单个字符串（32–8192 个可打印 ASCII 可见字符，即 `0x21`–`0x7E`），不含内部结构。token 会原样放进 HTTP `Authorization` 请求头，因此非 ASCII 字符、控制字符、空白、U+FFFD 替换字符和不可见格式字符都会被拒绝；长度按 Unicode 码点计算，而不是 UTF-16 code unit。
 2. **JSON token descriptor**：MDM 需要同时绑定 Subject 时使用：
 
    ```json

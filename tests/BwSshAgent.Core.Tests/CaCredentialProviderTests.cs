@@ -375,6 +375,33 @@ public class CaCredentialProviderTests
     }
 
     [Fact]
+    public async Task UnlockWhileAlreadyUnlockedCancelsAnInFlightIssuance()
+    {
+        using var harness = await Harness.CreateAsync(new TestSecretProtector());
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.CertificateRequestEntered = entered;
+        harness.Ca.CertificateRequestGate = gate;
+
+        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        // Unlock is a generation boundary even when the provider is already unlocked; a certificate
+        // issued for the previous generation must not be installed.
+        harness.Provider.Unlock();
+        gate.Set();
+        await pending;
+
+        Assert.Empty(harness.Provider.PublicKeys);
+        Assert.Equal(0, harness.Provider.Broker.PendingKeyCount);
+        Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
+
+        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        Assert.Single(harness.Provider.PublicKeys);
+        Assert.Equal(2, harness.Ca.CertificateRequestCount);
+    }
+
+    [Fact]
     public async Task FailedIssuanceReleasesThePendingBrokerKey()
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());

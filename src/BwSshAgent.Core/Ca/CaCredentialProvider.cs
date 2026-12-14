@@ -63,6 +63,15 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     /// <summary>Test seam: runs after the CA acknowledged a request and before it is registered for audit.</summary>
     internal Action? BeforeRegisterActive { get; set; }
 
+    /// <summary>Test seam: lets a test fail audit pipeline creation without touching real storage.</summary>
+    internal Func<CaDeviceIdentity, CaAuditPipeline?>? AuditFactoryForTest { get; set; }
+
+    /// <summary>Test seam: lets a test make the cancellation-event factory throw under the provider gate.</summary>
+    internal Func<string, CaAuditEvent>? ActiveRequestCancelFactoryForTest { get; set; }
+
+    /// <summary>Bounded drain before an identity reload swaps the audit pipeline; test seam.</summary>
+    internal TimeSpan ReloadDrainTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     public CaCredentialProvider(
         DeviceIdentityStore store,
         CaMdmProfile profile,
@@ -335,12 +344,11 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 return;
             }
             var wasLocked = _locked;
-            if (wasLocked)
-            {
-                // The same generation guards reload's lock rollback: a reload waiting on the old
-                // audit upload must not fire Unlocked after this state transition.
-                _epoch++;
-            }
+            // Every unlock is a key-generation boundary, not only the locked -> unlocked transition.
+            // Otherwise an issuance started before an explicit Unlock() could still publish into the
+            // new state. Clearing _inflight prevents a later Prepare from joining that stale task.
+            _epoch++;
+            _inflight.Clear();
             _locked = false;
             _lastError = null;
             if (wasLocked)
@@ -363,7 +371,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         await _reloadGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            var deadline = DateTime.UtcNow + ReloadDrainTimeout;
             CaAuditPipeline? previous;
             Task[] pending;
             long epoch;
@@ -372,9 +380,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 _epoch++;
                 epoch = _epoch;
                 _reloading = true;
-                _inflight.Clear();
-                _broker.DestroyAll();
-                DisposeClient();
+                // Keep the broker, client and identity intact until the old uploader is proven
+                // quiescent: a timed-out reload must be able to keep using the old identity.
                 // Keep _audit pointing at the old pipeline while it drains. Every acknowledged request
                 // is terminalized here, under the same gate, so its received/terminal pair can never
                 // straddle a pipeline swap.
@@ -385,8 +392,27 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 
             // Drain the old pipeline *before* the replacement exists. FlushAuditAsync() is a no-op
             // while _reloading, so no new uploader can start on the old outbox after this point.
-            await WaitForInFlightFlushesAsync(previous, pending, Remaining(deadline))
+            var drained = await WaitForInFlightFlushesAsync(previous, pending, Remaining(deadline))
                 .ConfigureAwait(false);
+            if (!drained)
+            {
+                // Never create a second pipeline while the old uploader may still own inflight.json:
+                // the new pipeline would resume the marker with a different device key. Fail the
+                // reload and keep the old identity/pipeline usable.
+                var message = L.T(
+                    "无法切换 CA 身份：上一次审计上传尚未完成，已保留当前身份，请稍后重试。",
+                    "Could not switch the CA identity: the previous audit upload did not finish. The current identity was kept; try again later.");
+                lock (_gate)
+                {
+                    _reloading = false;
+                    _inflight.Clear();
+                    _lastError = message;
+                    _diagnostics?.Invoke(
+                        "CA identity reload aborted: the previous audit upload did not drain in time.");
+                    SetStatus(CaRunPhase.Failed, message);
+                }
+                return false;
+            }
 
             CaDeviceIdentity? identity;
             bool unlocked;
@@ -398,6 +424,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                     disposedNow = true;
                     identity = null;
                     unlocked = false;
+                    _reloading = false;
                 }
                 else
                 {
@@ -406,6 +433,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                     // because the epoch is stale, but never swap with a tracked request outstanding.
                     TerminalizeActiveRequestsLocked(
                         "provider reloaded while waiting for the CA approval");
+                    _inflight.Clear();
+                    _broker.DestroyAll();
+                    DisposeClient();
                     identity = _store.LoadIdentity();
                     _identity?.Clear();
                     _identity = identity;
@@ -421,6 +451,9 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                         _lastError = null;
                     }
                     unlocked = identity != null && stillCurrent;
+                    // Clear the drain phase before publishing state: a subscriber may start an
+                    // issuance from Unlocked and must not see a rejected audit flush or stale epoch.
+                    _reloading = false;
                     if (unlocked)
                     {
                         // The decision above was made under this gate and nothing can re-lock between
@@ -429,7 +462,6 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                         Unlocked?.Invoke();
                     }
                 }
-                _reloading = false;
             }
             // Drain and quiesce completed before the swap; the old pipeline has no uploader left.
             previous?.Dispose();
@@ -471,13 +503,18 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             }
             if (pipeline != null)
             {
-                TryRecordLocked(pipeline, active.Cancel(reason));
+                TryRecordLocked(pipeline, () => active.Cancel(reason));
             }
         }
         _activeRequests.Clear();
     }
 
-    private static async Task WaitForInFlightFlushesAsync(
+    /// <summary>
+    /// Waits for every flush registered against the old pipeline plus one final drain. Returns false
+    /// when the deadline expires, which means the old uploader may still write inflight.json: callers
+    /// must not swap in a replacement pipeline in that case.
+    /// </summary>
+    private static async Task<bool> WaitForInFlightFlushesAsync(
         CaAuditPipeline? pipeline, Task[] pending, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -495,17 +532,22 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             var remaining = deadline - DateTime.UtcNow;
             if (remaining <= TimeSpan.Zero)
             {
-                return;
+                return false;
             }
             try
             {
                 await task.WaitAsync(remaining).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return false;
             }
             catch (Exception)
             {
                 // A failed/cancelled flush is surfaced through its own caller; disposal continues.
             }
         }
+        return true;
     }
 
     /// <summary>Lock/logout: destroys all keys and certificates immediately; signing returns null.</summary>
@@ -716,7 +758,13 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             // arrives before registration, in which case this stale request is closed immediately on
             // the current pipeline instead of leaving a dangling REQUEST_RECEIVED behind.
             var active = RegisterActiveRequest(
-                audit, receipt.RequestId, principals, ttl, epoch, out var aborted);
+                audit, receipt.RequestId, principals, ttl, epoch, out var aborted,
+                out var auditUnavailable);
+            if (auditUnavailable)
+            {
+                throw new CaAuditException(
+                    "The certificate request was aborted because its audit record could not be written.");
+            }
             if (aborted)
             {
                 throw new CaProtocolException(
@@ -914,38 +962,45 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         IReadOnlyList<string> principals,
         int ttl,
         long epoch,
-        out bool aborted)
+        out bool aborted,
+        out bool auditUnavailable)
     {
         aborted = false;
+        auditUnavailable = false;
         lock (_gate)
         {
             var pipeline = _audit;
             if (pipeline == null)
             {
+                // Without a pipeline REQUEST_RECEIVED cannot be recorded. Continue polling/installing
+                // would create an unaudited certificate, so fail this request closed.
                 aborted = IsResetLocked(epoch);
+                auditUnavailable = !aborted;
                 return null;
             }
-            var active = new ActiveRequest(new RequestLifecycle(), reason =>
-                CaAuditEventFactory.RequestCancelled(
-                    audit, requestId, principals, ttl, _time.GetUtcNow(), reason));
+            var active = new ActiveRequest(new RequestLifecycle(),
+                ActiveRequestCancelFactoryForTest ?? (reason =>
+                    CaAuditEventFactory.RequestCancelled(
+                        audit, requestId, principals, ttl, _time.GetUtcNow(), reason)));
             if (IsResetLocked(epoch))
             {
                 aborted = true;
-                var received = CaAuditEventFactory.RequestReceived(
-                    audit, requestId, principals, ttl, _time.GetUtcNow());
-                if (TryRecordLocked(pipeline, received))
+                if (TryRecordLocked(pipeline, () => CaAuditEventFactory.RequestReceived(
+                        audit, requestId, principals, ttl, _time.GetUtcNow())))
                 {
-                    TryRecordLocked(pipeline, active.Cancel(
+                    TryRecordLocked(pipeline, () => active.Cancel(
                         "provider locked or reloaded before the request was tracked"));
                 }
                 return null;
             }
             _activeRequests.Add(active);
-            var receivedEvent = CaAuditEventFactory.RequestReceived(
-                audit, requestId, principals, ttl, _time.GetUtcNow());
-            if (!TryRecordLocked(pipeline, receivedEvent))
+            if (!TryRecordLocked(pipeline, () => CaAuditEventFactory.RequestReceived(
+                    audit, requestId, principals, ttl, _time.GetUtcNow())))
             {
+                // No half-registered request: the caller aborts without polling or installing, and
+                // the terminal latch is never left behind in _activeRequests.
                 _activeRequests.Remove(active);
+                auditUnavailable = true;
                 return null;
             }
             return active;
@@ -953,14 +1008,15 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     }
 
     /// <summary>Records on the pipeline that was current under <see cref="_gate"/>; never throws.</summary>
-    private bool TryRecordLocked(CaAuditPipeline pipeline, CaAuditEvent auditEvent)
+    private bool TryRecordLocked(CaAuditPipeline pipeline, Func<CaAuditEvent> build)
     {
         try
         {
-            return pipeline.Record(auditEvent);
+            // The event factory also runs inside the try: a throwing factory must not escape while
+            // the provider gate is held (for example from Lock()/ReloadIdentityAsync()).
+            return pipeline.Record(build());
         }
-        catch (Exception ex) when (ex is CaException or InvalidOperationException or
-                                       CryptographicException or ObjectDisposedException)
+        catch (Exception ex)
         {
             _diagnostics?.Invoke("Audit event was not recorded: " + CaRedaction.Redact(ex.Message));
             return false;
@@ -988,7 +1044,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             var pipeline = _audit;
             if (pipeline != null)
             {
-                TryRecordLocked(pipeline, build());
+                TryRecordLocked(pipeline, build);
             }
             _activeRequests.Remove(active);
             return true;
@@ -1025,8 +1081,15 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         {
             return null;
         }
+        if (AuditFactoryForTest is { } factory)
+        {
+            return factory(identity);
+        }
         try
         {
+            // A 401 from this pipeline may arrive after a later reload/lock generation has already
+            // replaced the identity; it must not force re-enrollment for the current generation.
+            var epoch = Volatile.Read(ref _epoch);
             var pipeline = new CaAuditPipeline(new CaAuditPipelineOptions
             {
                 Directory = Path.Combine(_store.DirectoryPath, "audit-outbox"),
@@ -1037,7 +1100,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 Protector = _auditProtector,
                 PlainText = _auditPlainText,
                 Unauthorized = () => OnAuthenticationRejected(
-                    "The CA rejected the device credentials during audit upload."),
+                    "The CA rejected the device credentials during audit upload.", epoch),
             });
             Interlocked.Increment(ref _auditGenerations);
             return pipeline;

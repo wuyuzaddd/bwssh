@@ -235,6 +235,7 @@ internal sealed class FakeCaServer : IDisposable
     public bool IncludeEtag { get; set; } = true;
     public bool ApprovalCapable { get; set; } = true;
     public string? EnrollmentDeviceUuidOverride { get; set; }
+    public string? DeviceTokenOverride { get; set; }
     public bool MismatchDeviceCertificate { get; set; }
     public ManualResetEventSlim? CertificateRequestEntered { get; set; }
     public ManualResetEventSlim? CertificateRequestGate { get; set; }
@@ -320,7 +321,8 @@ internal sealed class FakeCaServer : IDisposable
             ApprovalCapable = ApprovalCapable,
             MtlsCertificatePem = certificate.ExportCertificatePem(),
             MtlsCaChainPem = [_root.ExportCertificatePem()],
-            DeviceToken = "device-" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"),
+            DeviceToken = DeviceTokenOverride ??
+                          "device-" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"),
             TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(8),
             RegisteredAt = DateTimeOffset.UtcNow,
         };

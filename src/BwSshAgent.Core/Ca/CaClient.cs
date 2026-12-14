@@ -181,7 +181,8 @@ public sealed class CaClient : IDisposable
             () =>
             {
                 var request = new HttpRequestMessage(HttpMethod.Get, path);
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", deviceToken);
+                request.Headers.Authorization = new AuthenticationHeaderValue(
+                    "Bearer", Authorization(deviceToken));
                 if (!string.IsNullOrEmpty(etag))
                 {
                     request.Headers.TryAddWithoutValidation("If-None-Match", etag);
@@ -320,6 +321,13 @@ public sealed class CaClient : IDisposable
         {
             throw new CaValidationException("A bearer token is required.");
         }
+        if (!CaTokenRules.IsBearerSafe(token))
+        {
+            // The header can only carry visible ASCII; accepting a token here would fail later in the
+            // transport with an error that does not tell the operator what to fix.
+            throw new CaValidationException(
+                "A bearer token must contain only printable ASCII characters (0x21-0x7E).");
+        }
         return token;
     }
 
@@ -385,8 +393,8 @@ public sealed class CaClient : IDisposable
             throw new CaProtocolException("Enrollment response mTLS CA chain is malformed.");
         }
         if (string.IsNullOrWhiteSpace(response.DeviceToken) ||
-            response.DeviceToken.Length is < 32 or > 8192 ||
-            response.DeviceToken.Any(char.IsWhiteSpace))
+            !CaTokenRules.IsValidTokenLength(response.DeviceToken) ||
+            !CaTokenRules.IsBearerSafe(response.DeviceToken))
         {
             throw new CaProtocolException("Enrollment response device_token is malformed.");
         }

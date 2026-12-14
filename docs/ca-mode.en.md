@@ -126,7 +126,7 @@ Path fields resolve relative to the manifest directory.
 
 Two forms are accepted:
 
-1. **Opaque token**: a single string (32–8192 non-whitespace visible characters) with no internal structure. Visible non-ASCII characters are accepted; control characters, whitespace, U+FFFD replacement characters and invisible format characters are rejected.
+1. **Opaque token**: a single string (32–8192 printable ASCII visible characters, `0x21`–`0x7E`) with no internal structure. The token is sent verbatim in the HTTP `Authorization` header, so non-ASCII characters, control characters, whitespace, U+FFFD replacement characters and invisible format characters are rejected; the length is counted in Unicode code points, not UTF-16 code units.
 2. **JSON token descriptor**, for MDM that also binds a Subject:
 
    ```json

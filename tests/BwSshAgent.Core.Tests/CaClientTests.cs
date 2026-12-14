@@ -31,6 +31,41 @@ public class CaClientTests
     };
 
     [Fact]
+    public async Task NonAsciiBearerTokenIsRejectedBeforeAnyRequestIsSent()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path);
+        using var client = ca.CreateClient();
+        const string idempotency = "0123456789abcdef0123456789abcdef";
+        var token = "令牌" + new string('密', 40);
+
+        await Assert.ThrowsAsync<CaValidationException>(() =>
+            client.EnrollAsync(EnrollmentRequest(), token, idempotency, default));
+        await Assert.ThrowsAsync<CaValidationException>(() =>
+            client.RequestCertificateAsync(CertificateRequest(), token, idempotency, default));
+
+        Assert.Empty(ca.Requests);
+    }
+
+    [Fact]
+    public async Task EnrollmentRejectsANonAsciiDeviceTokenTheClientCannotSend()
+    {
+        using var dir = new CaTempDirectory();
+        using var ca = new FakeCaServer(dir.Path)
+        {
+            DeviceTokenOverride = "令牌" + new string('密', 40),
+        };
+        using var client = ca.CreateClient();
+
+        await Assert.ThrowsAsync<CaProtocolException>(() =>
+            client.EnrollAsync(
+                EnrollmentRequest(),
+                ca.EnrollmentToken,
+                "0123456789abcdef0123456789abcdef",
+                default));
+    }
+
+    [Fact]
     public async Task EnrollSendsBearerOneTimeTokenAndIdempotencyKey()
     {
         using var dir = new CaTempDirectory();
