@@ -18,7 +18,15 @@ python3 macos/package.py --arch arm64 --version 0.4.0
 输出目录为 `artifacts/macos/<arch>/`，包含 `bwssh.app` 和 DMG。
 打包脚本使用临时签名，不包含 Developer ID 签名和 Apple 公证。
 
-统一的 [CI](../.github/workflows/ci.yml) 和 [Release](../.github/workflows/release.yml) 工作流会分别在 ARM 和 Intel runner 上运行测试、检查按需启动、构建 DMG，并校验签名和架构。CI 每次提交自动上传 Debug DMG（保留 14 天）；发布 GitHub Release 时，两种架构的 DMG 会随 Windows 安装包一起上传到该 Release。
+[CI](../.github/workflows/ci.yml) 和 [Release](../.github/workflows/release.yml) 工作流都会在 ARM 和 Intel runner 上运行测试、检查按需启动、构建 DMG，并校验签名和架构。
+
+CI 中的 macOS 任务目前为手动触发，普通提交和 PR 只自动跑 Windows。需要验证 macOS 时在仓库根目录执行：
+
+```sh
+gh workflow run ci.yml -f run_macos=true
+```
+
+该任务运行时会为两种架构上传 Debug DMG（保留 14 天）。发布 GitHub Release 时，[Release](../.github/workflows/release.yml) 工作流仍会自动构建两种架构的 DMG，并随 Windows 安装包一起上传到该 Release。
 
 ## 本地验证
 
