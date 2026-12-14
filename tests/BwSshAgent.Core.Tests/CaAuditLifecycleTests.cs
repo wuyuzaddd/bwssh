@@ -661,6 +661,39 @@ public class CaAuditLifecycleTests
     }
 
     [Fact]
+    public async Task FailedReloadWithAnExpiredDeviceTokenReportsReenrollmentInsteadOfKeepingTheIdentity()
+    {
+        using var harness = await Harness.CreateAsync();
+        var loggedOut = 0;
+        harness.Provider.LockedOrLoggedOut += () => Interlocked.Increment(ref loggedOut);
+
+        // The token expires without a CA rejection: nothing has invalidated the identity generation,
+        // but it can no longer be used. A failed reload must not claim that identity was kept.
+        harness.Time.Advance(TimeSpan.FromHours(9));
+        harness.Provider.AuditFactoryForTest = _ => null;
+
+        Assert.False(await harness.Provider.ReloadIdentityAsync()
+            .WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken));
+
+        var error = harness.Provider.LastError;
+        Assert.NotNull(error);
+        Assert.True(harness.Provider.EnrollmentRequired);
+        Assert.Equal(CredentialState.LoggedOut, harness.Provider.State);
+        Assert.Equal(CaRunPhase.EnrollmentRequired, harness.Provider.Status.Phase);
+        Assert.Equal(error, harness.Provider.Status.Message);
+        Assert.True(
+            error.Contains("expired", StringComparison.OrdinalIgnoreCase) ||
+            error.Contains("过期", StringComparison.Ordinal),
+            error);
+        Assert.DoesNotContain("was kept", error, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("保留当前身份", error, StringComparison.Ordinal);
+
+        // A token that expired on its own has not published a rejection yet: this reload failure is
+        // the one notification that tells subscribers the provider is no longer usable.
+        Assert.Equal(1, Volatile.Read(ref loggedOut));
+    }
+
+    [Fact]
     public async Task TimedOutReloadAfterAPublished401StillRequiresReenrollment()
     {
         using var harness = await Harness.CreateAsync();

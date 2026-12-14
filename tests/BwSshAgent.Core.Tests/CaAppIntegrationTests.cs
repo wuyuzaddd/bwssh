@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -984,9 +985,11 @@ public class CaRuntimeTests
         return path;
     }
 
+    [UnsupportedOSPlatform("windows")]
     private static bool HasStickyBit(string path) =>
         (File.GetUnixFileMode(path) & UnixFileMode.StickyBit) != 0;
 
+    [UnsupportedOSPlatform("windows")]
     private static void SetMode(string path, string octal) =>
         File.SetUnixFileMode(path, (UnixFileMode)Convert.ToInt32(octal, 8));
 

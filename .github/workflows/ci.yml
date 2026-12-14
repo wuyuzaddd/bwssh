@@ -4,6 +4,12 @@ on:
   push:
     branches: ["**"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: Run the deferred macOS compile/test and packaging job
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -65,11 +71,14 @@ jobs:
 
   macos:
     name: macOS (${{ matrix.arch }})
+    # macOS compile/test is deferred for now (unreliable hosted arm64 capacity). Push/PR runs
+    # only Windows; run this job manually with `gh workflow run ci.yml -f run_macos=true`.
+    if: ${{ inputs.run_macos == true }}
     strategy:
       fail-fast: false
       matrix:
         arch: [arm64, x86_64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-26' || 'macos-15-intel' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
