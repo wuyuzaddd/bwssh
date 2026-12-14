@@ -129,7 +129,7 @@ public class BitwardenCredentialProviderTests
         TestEnv.ResetAppData();
         var (session, _, _) = await VaultTests.LoggedInSessionAsync();
         var provider = new BitwardenCredentialProvider(session);
-        Assert.True(await provider.WaitForReadyAsync(TimeSpan.FromMilliseconds(1), default));
+        Assert.True(await provider.WaitForReadyAsync(TimeSpan.FromMilliseconds(1), TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -140,9 +140,9 @@ public class BitwardenCredentialProviderTests
         var provider = new BitwardenCredentialProvider(session);
         session.Lock("test");
 
-        Assert.False(await provider.WaitForReadyAsync(TimeSpan.FromMilliseconds(50), default));
+        Assert.False(await provider.WaitForReadyAsync(TimeSpan.FromMilliseconds(50), TestContext.Current.CancellationToken));
 
-        var waiting = provider.WaitForReadyAsync(TimeSpan.FromSeconds(5), default);
+        var waiting = provider.WaitForReadyAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         Assert.False(waiting.IsCompleted);
         await session.UnlockWithMasterPasswordAsync(VaultFixture.Password);
         Assert.True(await waiting);
@@ -173,7 +173,7 @@ public class BitwardenCredentialProviderTests
         var (session, _, _) = await VaultTests.LoggedInSessionAsync();
         var provider = new BitwardenCredentialProvider(session);
         var before = provider.PublicKeys.Count;
-        await provider.PrepareAsync(new AgentClient { Pid = 1, Chain = TestEnv.FakeChain() }, default);
+        await provider.PrepareAsync(new AgentClient { Pid = 1, Chain = TestEnv.FakeChain() }, TestContext.Current.CancellationToken);
         Assert.Equal(before, provider.PublicKeys.Count);
         Assert.Equal(CredentialState.Unlocked, provider.State);
     }
@@ -246,7 +246,7 @@ public class AgentServiceProviderTests
             Chain = [new ProcessNode(100, "claude.exe", @"C:\Tools\claude.exe", 1, "claude.exe")],
         };
 
-        var list = await agent.ListAsync(client, default);
+        var list = await agent.ListAsync(client, TestContext.Current.CancellationToken);
         Assert.Equal(provider.Entry.Name, Assert.Single(list).Comment);
 
         var request = new SignRequest
@@ -256,7 +256,7 @@ public class AgentServiceProviderTests
             Kind = SignKind.SshAuth,
             HostFingerprint = "SHA256:fake",
         };
-        Assert.NotNull(await agent.SignAsync(client, request, default));
+        Assert.NotNull(await agent.SignAsync(client, request, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -267,9 +267,9 @@ public class AgentServiceProviderTests
         var agent = new AgentService(provider, () => settings, new AuditLog());
         var client = new AgentClient { Pid = 100, Chain = TestEnv.FakeChain() };
 
-        Assert.Empty(await agent.ListAsync(client, default));
+        Assert.Empty(await agent.ListAsync(client, TestContext.Current.CancellationToken));
         var request = new SignRequest { KeyBlob = provider.Entry.Blob, Data = RandomNumberGenerator.GetBytes(16) };
-        Assert.Null(await agent.SignAsync(client, request, default));
+        Assert.Null(await agent.SignAsync(client, request, TestContext.Current.CancellationToken));
         Assert.Equal(0, provider.PrepareCalls); // a logged-out backend must not run pre-auth work
     }
 
@@ -295,7 +295,7 @@ public class AgentServiceProviderTests
             Data = RandomNumberGenerator.GetBytes(16),
         };
 
-        Assert.Null(await agent.SignAsync(client, request, default));
+        Assert.Null(await agent.SignAsync(client, request, TestContext.Current.CancellationToken));
 
         Assert.NotNull(entry);
         Assert.Contains("证书", entry!.Decision);
@@ -324,7 +324,7 @@ public class AgentServiceProviderTests
             Data = RandomNumberGenerator.GetBytes(16),
         };
 
-        Assert.Null(await agent.SignAsync(client, request, default));
+        Assert.Null(await agent.SignAsync(client, request, TestContext.Current.CancellationToken));
 
         Assert.NotNull(entry);
         Assert.Contains("密码库", entry!.Decision);
@@ -348,7 +348,7 @@ public class AgentServiceProviderTests
             Data = RandomNumberGenerator.GetBytes(16),
         };
 
-        Assert.Null(await agent.SignAsync(client, request, default));
+        Assert.Null(await agent.SignAsync(client, request, TestContext.Current.CancellationToken));
 
         Assert.NotNull(entry);
         Assert.Contains("密码库", entry!.Decision);
@@ -362,7 +362,7 @@ public class AgentServiceProviderTests
         var agent = new AgentService(provider, () => settings, new AuditLog());
         var client = new AgentClient { Pid = 100, Chain = TestEnv.FakeChain() };
 
-        await agent.ListAsync(client, default);
+        await agent.ListAsync(client, TestContext.Current.CancellationToken);
 
         Assert.Equal(1, provider.PrepareCalls);
     }
@@ -375,7 +375,7 @@ public class AgentServiceProviderTests
         var agent = new AgentService(provider, () => settings, new AuditLog());
         var client = new AgentClient { Pid = 100, Chain = TestEnv.FakeChain() };
 
-        var identities = await agent.ListAsync(client, default);
+        var identities = await agent.ListAsync(client, TestContext.Current.CancellationToken);
 
         Assert.Equal(provider.Entry.Name, Assert.Single(identities).Comment);
     }

@@ -23,7 +23,7 @@ jobs:
     # arm64; building a win-arm64 assembly on an x64 runner would not execute it.
     runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify native runner
         shell: pwsh
@@ -33,7 +33,7 @@ jobs:
             throw "Expected a native ${{ matrix.arch }} runner but got $actual"
           }
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
 
@@ -52,7 +52,7 @@ jobs:
         run: ./build.ps1 -Version 0.0.0 -Architecture "${{ matrix.arch }}" -Configuration Debug -SkipInstaller
 
       - name: Upload Debug package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bwssh-win-${{ matrix.arch }}-debug
           path: artifacts/publish
@@ -72,7 +72,7 @@ jobs:
     runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify native runner
         env:
@@ -94,7 +94,7 @@ jobs:
         run: python3 macos/package.py --arch "$PACKAGE_ARCH" --version 0.0.0 --configuration debug
 
       - name: Upload Debug package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bwssh-macos-${{ matrix.arch }}-debug
           path: artifacts/macos/${{ matrix.arch }}/*-debug.dmg

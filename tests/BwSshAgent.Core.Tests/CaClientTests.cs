@@ -40,9 +40,9 @@ public class CaClientTests
         var token = "令牌" + new string('密', 40);
 
         await Assert.ThrowsAsync<CaValidationException>(() =>
-            client.EnrollAsync(EnrollmentRequest(), token, idempotency, default));
+            client.EnrollAsync(EnrollmentRequest(), token, idempotency, TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<CaValidationException>(() =>
-            client.RequestCertificateAsync(CertificateRequest(), token, idempotency, default));
+            client.RequestCertificateAsync(CertificateRequest(), token, idempotency, TestContext.Current.CancellationToken));
 
         Assert.Empty(ca.Requests);
     }
@@ -58,11 +58,7 @@ public class CaClientTests
         using var client = ca.CreateClient();
 
         await Assert.ThrowsAsync<CaProtocolException>(() =>
-            client.EnrollAsync(
-                EnrollmentRequest(),
-                ca.EnrollmentToken,
-                "0123456789abcdef0123456789abcdef",
-                default));
+            client.EnrollAsync(EnrollmentRequest(), ca.EnrollmentToken, "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -73,7 +69,7 @@ public class CaClientTests
         using var client = ca.CreateClient();
         const string idempotency = "0123456789abcdef0123456789abcdef";
 
-        var response = await client.EnrollAsync(EnrollmentRequest(), ca.EnrollmentToken, idempotency, default);
+        var response = await client.EnrollAsync(EnrollmentRequest(), ca.EnrollmentToken, idempotency, TestContext.Current.CancellationToken);
 
         Assert.Equal(CaTestData.DeviceUuid, response.DeviceUuid);
         Assert.True(response.ApprovalCapable);
@@ -96,7 +92,7 @@ public class CaClientTests
         using var ca = new FakeCaServer(dir.Path) { EnrollmentDeviceUuidOverride = Guid.NewGuid().ToString("D") };
         using var client = ca.CreateClient();
         await Assert.ThrowsAsync<CaProtocolException>(() =>
-            client.EnrollAsync(EnrollmentRequest(), ca.EnrollmentToken, "0123456789abcdef0123456789abcdef", default));
+            client.EnrollAsync(EnrollmentRequest(), ca.EnrollmentToken, "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -107,12 +103,11 @@ public class CaClientTests
         using var client = ca.CreateClient();
         const string token = "device-token-aaaaaaaaaaaaaaaaaaaaaaaa";
 
-        var receipt = await client.RequestCertificateAsync(
-            CertificateRequest(), token, "0123456789abcdef0123456789abcdef", default);
+        var receipt = await client.RequestCertificateAsync(CertificateRequest(), token, "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken);
         Assert.Equal(CaRequestStatus.Pending, receipt.Status);
         Assert.StartsWith("/v1/certificates/", receipt.PollUrl);
 
-        var poll = await client.PollCertificateAsync(receipt.RequestId, token, null, 5, default);
+        var poll = await client.PollCertificateAsync(receipt.RequestId, token, null, 5, TestContext.Current.CancellationToken);
         Assert.False(poll.NotModified);
         Assert.Equal(CaRequestStatus.Issued, poll.Status!.Status);
         Assert.NotNull(poll.Status.Certificate);
@@ -128,14 +123,11 @@ public class CaClientTests
         using var dir = new CaTempDirectory();
         using var ca = new FakeCaServer(dir.Path) { ReturnNotModified = true };
         using var client = ca.CreateClient();
-        var receipt = await client.RequestCertificateAsync(
-            CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default);
+        var receipt = await client.RequestCertificateAsync(CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken);
 
-        var first = await client.PollCertificateAsync(
-            receipt.RequestId, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", null, 0, default);
+        var first = await client.PollCertificateAsync(receipt.RequestId, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", null, 0, TestContext.Current.CancellationToken);
         Assert.False(first.NotModified);
-        var second = await client.PollCertificateAsync(
-            receipt.RequestId, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", first.ETag, 0, default);
+        var second = await client.PollCertificateAsync(receipt.RequestId, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", first.ETag, 0, TestContext.Current.CancellationToken);
         Assert.True(second.NotModified);
     }
 
@@ -146,8 +138,7 @@ public class CaClientTests
         using var ca = new FakeCaServer(dir.Path) { ForceUnauthorized = true };
         using var client = ca.CreateClient();
         var ex = await Assert.ThrowsAsync<CaAuthenticationException>(() =>
-            client.PollCertificateAsync(Guid.NewGuid().ToString("D"),
-                "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", null, 0, default));
+            client.PollCertificateAsync(Guid.NewGuid().ToString("D"), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", null, 0, TestContext.Current.CancellationToken));
         Assert.Equal(HttpStatusCode.Unauthorized, ex.StatusCode);
         Assert.True(ex.RequiresEnrollment);
         Assert.Equal("UNAUTHENTICATED", ex.Problem!.Code);
@@ -161,8 +152,7 @@ public class CaClientTests
         using var ca = new FakeCaServer(dir.Path) { ForceForbidden = true };
         using var client = ca.CreateClient();
         var ex = await Assert.ThrowsAsync<CaAuthenticationException>(() =>
-            client.RequestCertificateAsync(
-                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default));
+            client.RequestCertificateAsync(CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken));
         Assert.Equal(HttpStatusCode.Forbidden, ex.StatusCode);
         Assert.Single(ca.Requests);
     }
@@ -177,8 +167,7 @@ public class CaClientTests
         };
         using var client = ca.CreateClient();
         var ex = await Assert.ThrowsAsync<CaProblemException>(() =>
-            client.RequestCertificateAsync(
-                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default));
+            client.RequestCertificateAsync(CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken));
         Assert.Equal("TTL_OUT_OF_POLICY", ex.Code);
         Assert.Equal(HttpStatusCode.UnprocessableEntity, ex.StatusCode);
         Assert.Equal("req-1", ex.RequestId);
@@ -198,8 +187,7 @@ public class CaClientTests
             MaxRetries = 1,
         }, ca.Handler);
         const string idempotency = "0123456789abcdef0123456789abcdef";
-        var receipt = await retryClient.RequestCertificateAsync(
-            CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", idempotency, default);
+        var receipt = await retryClient.RequestCertificateAsync(CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", idempotency, TestContext.Current.CancellationToken);
         Assert.Equal(CaRequestStatus.Pending, receipt.Status);
         var attempts = ca.Requests.Where(r => r.Path == "/v1/certificates").ToList();
         Assert.Equal(2, attempts.Count);
@@ -221,8 +209,7 @@ public class CaClientTests
             Diagnostics = diagnostics.Add,
         }, ca.Handler);
         const string deviceToken = "device-token-secret-aaaaaaaaaaaaaaaa";
-        await client.RequestCertificateAsync(
-            CertificateRequest(), deviceToken, "0123456789abcdef0123456789abcdef", default);
+        await client.RequestCertificateAsync(CertificateRequest(), deviceToken, "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken);
         Assert.NotEmpty(diagnostics);
         Assert.All(diagnostics, message => Assert.DoesNotContain(deviceToken, message));
         Assert.All(diagnostics, message => Assert.DoesNotContain(ca.EnrollmentToken, message));
@@ -235,8 +222,7 @@ public class CaClientTests
         using var ca = new FakeCaServer(dir.Path);
         using var client = ca.CreateClient();
         await Assert.ThrowsAsync<CaValidationException>(() =>
-            client.RequestCertificateAsync(
-                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "short", default));
+            client.RequestCertificateAsync(CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "short", TestContext.Current.CancellationToken));
         Assert.Empty(ca.Requests);
     }
 
@@ -254,8 +240,7 @@ public class CaClientTests
             Audit = CaTestData.Audit(),
         };
         await Assert.ThrowsAsync<CaValidationException>(() =>
-            client.RequestCertificateAsync(
-                request, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", default));
+            client.RequestCertificateAsync(request, "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken));
         Assert.Empty(ca.Requests);
     }
 
@@ -275,9 +260,7 @@ public class CaClientTests
         }));
 
         await Assert.ThrowsAsync<CaProtocolException>(() =>
-            client.RequestCertificateAsync(
-                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa",
-                "0123456789abcdef0123456789abcdef", default));
+            client.RequestCertificateAsync(CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -298,9 +281,7 @@ public class CaClientTests
         }));
 
         await Assert.ThrowsAsync<CaProtocolException>(() =>
-            client.RequestCertificateAsync(
-                CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa",
-                "0123456789abcdef0123456789abcdef", default));
+            client.RequestCertificateAsync(CertificateRequest(), "device-token-aaaaaaaaaaaaaaaaaaaaaaaa", "0123456789abcdef0123456789abcdef", TestContext.Current.CancellationToken));
         Assert.InRange(body.BytesRead, CaClient.MaxResponseBytes, CaClient.MaxResponseBytes + 16 * 1024);
     }
 
@@ -313,8 +294,7 @@ public class CaClientTests
         using var client = ca.CreateClient();
 
         await Assert.ThrowsAsync<CaProtocolException>(() =>
-            new CaEnrollmentService(client, store).EnrollAsync(
-                CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), default));
+            new CaEnrollmentService(client, store).EnrollAsync(CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), TestContext.Current.CancellationToken));
 
         Assert.False(store.HasIdentity);
     }

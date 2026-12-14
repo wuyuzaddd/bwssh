@@ -166,7 +166,7 @@ public class CaMockEndToEndTests
         Assert.False(enrollRequest.ClientCertificatePresented);
 
         // 2. Agent ListAsync triggers issuance; the real AgentService hands SSH the certificate blob.
-        var identities = await harness.Agent.ListAsync(harness.SshClient, default);
+        var identities = await harness.Agent.ListAsync(harness.SshClient, TestContext.Current.CancellationToken);
         var agentIdentity = Assert.Single(identities);
         Assert.Equal(1, harness.Server.Requests.Count(r => r.PathAndQuery == "/v1/certificates"));
         Assert.Contains(harness.Server.Requests,
@@ -212,7 +212,7 @@ public class CaMockEndToEndTests
         Assert.DoesNotContain(harness.Identity.DeviceUuid, inspection, StringComparison.OrdinalIgnoreCase);
 
         // 5. Audit uploaded over mTLS; the mock CA verified the signature itself.
-        await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10));
+        await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
         var events = harness.Server.AuditBatches.SelectMany(b => b.Events).ToList();
         Assert.Equal(
             [CaAuditEventTypes.RequestReceived, CaAuditEventTypes.CertificateIssued],
@@ -243,12 +243,12 @@ public class CaMockEndToEndTests
     public async Task EphemeralSigningKeyAndDevicePfxNeverLandOnDiskInPlaintext()
     {
         await using var harness = await Harness.CreateAsync();
-        await harness.Agent.ListAsync(harness.SshClient, default);
+        await harness.Agent.ListAsync(harness.SshClient, TestContext.Current.CancellationToken);
         var entry = Assert.Single(harness.Provider.PublicKeys);
         var certificate = OpenSshCertificate.Parse($"{entry.KeyType} {entry.BlobBase64}");
         var signature = await harness.SignAsync(entry, RandomNumberGenerator.GetBytes(48));
         Assert.NotNull(signature);
-        await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10));
+        await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
         // There is no public API that hands out the ephemeral seed (by design). Read it through the
         // provider's in-memory broker so the test can prove it never reached any file.
@@ -390,8 +390,7 @@ public class CaMockEndToEndTests
         var before = harness.Server.Requests.Count;
         using var client = new CaClient(options);
 
-        await Assert.ThrowsAsync<CaTransientException>(() => new CaEnrollmentService(client, store).EnrollAsync(
-            CaTestData.Spec(), new CaEnrollmentToken(harness.Server.EnrollmentToken, null, null), default));
+        await Assert.ThrowsAsync<CaTransientException>(() => new CaEnrollmentService(client, store).EnrollAsync(CaTestData.Spec(), new CaEnrollmentToken(harness.Server.EnrollmentToken, null, null), TestContext.Current.CancellationToken));
 
         Assert.Equal(before, harness.Server.Requests.Count);
         Assert.False(store.HasIdentity);

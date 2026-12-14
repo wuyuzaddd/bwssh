@@ -197,11 +197,11 @@ public class VaultWriteTests
 
         using (var key = SshKeyFactory.GenerateEd25519())
         {
-            Assert.Null(await manager.AddSshKeyAsync("  work laptop ", key));
+            Assert.Null(await manager.AddSshKeyAsync("  work laptop ", key, TestContext.Current.CancellationToken));
         }
         var cipherId = session.PublicKeys.Single().CipherId;
-        Assert.Null(await manager.RenameSshKeyAsync(cipherId, "renamed"));
-        Assert.Null(await manager.DeleteSshKeyAsync(cipherId));
+        Assert.Null(await manager.RenameSshKeyAsync(cipherId, "renamed", TestContext.Current.CancellationToken));
+        Assert.Null(await manager.DeleteSshKeyAsync(cipherId, TestContext.Current.CancellationToken));
 
         var calls = server.Requests.Where(r => r.Path != "/api/sync").Select(r => $"{r.Method} {r.Path}").ToList();
         Assert.Equal(new[] { "POST /api/ciphers", $"PUT /api/ciphers/{cipherId}", $"PUT /api/ciphers/{cipherId}/delete" }, calls);
@@ -209,6 +209,6 @@ public class VaultWriteTests
         Assert.DoesNotContain(server.Requests, r => r.Body.Contains("work laptop") || r.Body.Contains("renamed") || r.Body.Contains("PRIVATE KEY"));
 
         session.Lock("test");
-        Assert.Equal("请先解锁密码库。", await manager.DeleteSshKeyAsync(cipherId));
+        Assert.Equal("请先解锁密码库。", await manager.DeleteSshKeyAsync(cipherId, TestContext.Current.CancellationToken));
     }
 }

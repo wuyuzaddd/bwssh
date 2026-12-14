@@ -79,7 +79,7 @@ public class CaCredentialProviderTests
     public async Task PrepareIssuesACertificateThatSignsAndVerifies()
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         var entry = Assert.Single(harness.Provider.PublicKeys);
         Assert.EndsWith("-cert-v01@openssh.com", entry.KeyType);
@@ -105,7 +105,7 @@ public class CaCredentialProviderTests
     public async Task CertificateRequestCarriesAuditFromAuthenticatedIdentityAndTargets()
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         var body = JsonNode.Parse(
             harness.Ca.Requests.Single(r => r.Path == "/v1/certificates").Body)!;
@@ -135,7 +135,7 @@ public class CaCredentialProviderTests
         using var harness = await Harness.CreateAsync(
             new TestSecretProtector(),
             _ => new CaSshContext("prod-db-01", "alice", 22, "jump.corp.example.com", "cmd", "PROCESS_TREE"));
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         var body = JsonNode.Parse(harness.Ca.Requests.Single(r => r.Path == "/v1/certificates").Body)!;
         var audit = body["audit"]!;
@@ -149,10 +149,10 @@ public class CaCredentialProviderTests
     public async Task SecondPrepareReusesTheValidCertificate()
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         var first = Assert.Single(harness.Provider.PublicKeys);
 
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         var second = Assert.Single(harness.Provider.PublicKeys);
         Assert.Equal(first.BlobBase64, second.BlobBase64);
         Assert.Equal(1, harness.Ca.CertificateRequestCount);
@@ -163,9 +163,9 @@ public class CaCredentialProviderTests
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
         await Task.WhenAll(
-            harness.Provider.PrepareAsync(harness.AgentClient, default),
-            harness.Provider.PrepareAsync(harness.AgentClient, default),
-            harness.Provider.PrepareAsync(harness.AgentClient, default));
+            harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken),
+            harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken),
+            harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken));
         Assert.Single(harness.Provider.PublicKeys);
         Assert.Equal(1, harness.Ca.CertificateRequestCount);
     }
@@ -175,7 +175,7 @@ public class CaCredentialProviderTests
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
         harness.Ca.StatusSequence(CaRequestStatus.Denied);
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         Assert.Empty(harness.Provider.PublicKeys);
         Assert.Contains(CaRequestStatus.Denied, harness.Provider.LastError);
@@ -188,7 +188,7 @@ public class CaCredentialProviderTests
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
         harness.Ca.StatusSequence(CaRequestStatus.Pending, CaRequestStatus.Approved, CaRequestStatus.Issued);
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         Assert.Single(harness.Provider.PublicKeys);
         Assert.Equal(3, harness.Ca.PollCount);
@@ -198,7 +198,7 @@ public class CaCredentialProviderTests
     public async Task ExpiredCertificateAndLockedProviderReturnNoSignature()
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         var entry = Assert.Single(harness.Provider.PublicKeys);
         var data = RandomNumberGenerator.GetBytes(16);
 
@@ -214,7 +214,7 @@ public class CaCredentialProviderTests
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
         var lockedEvents = 0;
         harness.Provider.LockedOrLoggedOut += () => lockedEvents++;
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         var entry = Assert.Single(harness.Provider.PublicKeys);
 
         harness.Provider.Lock();
@@ -225,7 +225,7 @@ public class CaCredentialProviderTests
 
         harness.Provider.Unlock();
         Assert.Equal(CredentialState.Unlocked, harness.Provider.State);
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         Assert.Single(harness.Provider.PublicKeys);
         Assert.Equal(2, harness.Ca.CertificateRequestCount);
     }
@@ -236,7 +236,7 @@ public class CaCredentialProviderTests
         using var harness = await Harness.CreateAsync(
             new TestSecretProtector(),
             _ => new CaSshContext("not-mapped", "alice", 22, null, "ssh", "PROCESS_TREE"));
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         Assert.Contains("not-mapped", harness.Provider.LastError);
 
         harness.Provider.Lock();
@@ -252,7 +252,7 @@ public class CaCredentialProviderTests
         using var harness = await Harness.CreateAsync(
             new TestSecretProtector(),
             _ => new CaSshContext("not-mapped", "alice", 22, null, "ssh", "PROCESS_TREE"));
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         Assert.Empty(harness.Provider.PublicKeys);
         Assert.Equal(0, harness.Ca.CertificateRequestCount);
@@ -266,7 +266,7 @@ public class CaCredentialProviderTests
         var lockedEvents = 0;
         harness.Provider.LockedOrLoggedOut += () => lockedEvents++;
         harness.Ca.ForceUnauthorized = true;
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         Assert.True(harness.Provider.EnrollmentRequired);
         Assert.Equal(CredentialState.LoggedOut, harness.Provider.State);
@@ -283,7 +283,7 @@ public class CaCredentialProviderTests
         harness.Time.Advance(TimeSpan.FromHours(9));
         Assert.True(harness.Provider.EnrollmentRequired);
         Assert.Equal(CredentialState.LoggedOut, harness.Provider.State);
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         Assert.Equal(0, harness.Ca.CertificateRequestCount);
     }
 
@@ -291,11 +291,11 @@ public class CaCredentialProviderTests
     public async Task NoPrivateKeyOrDeviceTokenIsPersistedByTheProvider()
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         var identity = harness.Store.LoadIdentity()!;
         // Let the fire-and-forget audit upload finish so it cannot delete inflight.json while the
         // test enumerates the store (the uploader removes the marker after a 202).
-        await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10));
+        await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
 
         var storeText = string.Join("\n",
             Directory.GetFiles(Path.Combine(harness.Dir.Path, "store"), "*", SearchOption.AllDirectories)
@@ -310,7 +310,7 @@ public class CaCredentialProviderTests
     public async Task PrepareWithoutSshInTheChainDoesNothing()
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector(), _ => null);
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         Assert.Equal(0, harness.Ca.CertificateRequestCount);
         Assert.Empty(harness.Provider.PublicKeys);
     }
@@ -325,8 +325,8 @@ public class CaCredentialProviderTests
         harness.Ca.CertificateRequestGate = gate;
 
         using var cts = new CancellationTokenSource();
-        var cancelled = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, cts.Token));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        var cancelled = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, cts.Token), TestContext.Current.CancellationToken);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
         cts.Cancel();
         gate.Set();
         await cancelled;
@@ -341,7 +341,7 @@ public class CaCredentialProviderTests
         // have removed its own entry.
         harness.Provider.Broker.Destroy(Assert.Single(harness.Provider.PublicKeys).CipherId);
         Assert.Empty(harness.Provider.PublicKeys);
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         Assert.Equal(2, harness.Ca.CertificateRequestCount);
         Assert.Single(harness.Provider.PublicKeys);
@@ -356,8 +356,8 @@ public class CaCredentialProviderTests
         harness.Ca.CertificateRequestEntered = entered;
         harness.Ca.CertificateRequestGate = gate;
 
-        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default), TestContext.Current.CancellationToken);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
 
         harness.Provider.Lock();
         gate.Set();
@@ -369,7 +369,7 @@ public class CaCredentialProviderTests
         Assert.Equal(0, harness.Provider.Broker.PendingKeyCount);
 
         harness.Provider.Unlock();
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         Assert.Equal(2, harness.Ca.CertificateRequestCount);
         Assert.Single(harness.Provider.PublicKeys);
     }
@@ -383,8 +383,8 @@ public class CaCredentialProviderTests
         harness.Ca.CertificateRequestEntered = entered;
         harness.Ca.CertificateRequestGate = gate;
 
-        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default));
-        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default), TestContext.Current.CancellationToken);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
 
         // A duplicate Unlock (for example a second toast action) is a no-op: it must not bump the key
         // generation or drop the in-flight issuance that the first Unlock already authorized.
@@ -402,16 +402,24 @@ public class CaCredentialProviderTests
     {
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
         harness.Ca.StatusSequence(CaRequestStatus.Denied);
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
         var stale = harness.Provider.LastError;
         Assert.NotNull(stale);
 
         File.Delete(harness.Store.IdentityPath);
-        Assert.False(await harness.Provider.ReloadIdentityAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+        var loggedOut = 0;
+        harness.Provider.LockedOrLoggedOut += () => Interlocked.Increment(ref loggedOut);
+        Assert.False(await harness.Provider.ReloadIdentityAsync().WaitAsync(TimeSpan.FromSeconds(15), TestContext.Current.CancellationToken));
 
         Assert.True(harness.Provider.EnrollmentRequired);
+        Assert.Equal(CredentialState.LoggedOut, harness.Provider.State);
         Assert.NotNull(harness.Provider.LastError);
         Assert.NotEqual(stale, harness.Provider.LastError);
+        // Losing the identity is a re-enrollment state, not a generic issuance failure, and the provider
+        // is no longer usable: subscribers must hear about it even though no 401 was involved.
+        Assert.Equal(CaRunPhase.EnrollmentRequired, harness.Provider.Status.Phase);
+        Assert.Equal(harness.Provider.LastError, harness.Provider.Status.Message);
+        Assert.Equal(1, Volatile.Read(ref loggedOut));
         Assert.True(
             harness.Provider.LastError.Contains("identity", StringComparison.OrdinalIgnoreCase) ||
             harness.Provider.LastError.Contains("身份", StringComparison.Ordinal),
@@ -424,7 +432,7 @@ public class CaCredentialProviderTests
         using var harness = await Harness.CreateAsync(new TestSecretProtector());
         harness.Ca.StatusSequence(CaRequestStatus.Denied);
 
-        await harness.Provider.PrepareAsync(harness.AgentClient, default);
+        await harness.Provider.PrepareAsync(harness.AgentClient, TestContext.Current.CancellationToken);
 
         Assert.Empty(harness.Provider.PublicKeys);
         Assert.Equal(0, harness.Provider.Broker.PendingKeyCount);
