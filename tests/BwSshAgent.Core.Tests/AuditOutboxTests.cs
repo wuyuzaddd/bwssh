@@ -258,4 +258,67 @@ public class AuditOutboxTests
 
         Assert.Null(await pipeline.FlushAsync(TimeSpan.FromMilliseconds(10)));
     }
+
+    [Fact]
+    public void PipelineStatsAndCleanupAfterDisposeNeverThrow()
+    {
+        using var dir = new CaTempDirectory();
+        var pipeline = new CaAuditPipeline(new CaAuditPipelineOptions
+        {
+            Directory = AuditTestSupport.OutboxDirectory(dir),
+            Identity = AuditTestSupport.Identity(),
+            ClientFactory = () => throw new CaConfigurationException("no network in this test"),
+        });
+        Assert.True(pipeline.Record(AuditTestSupport.Event(1)));
+
+        pipeline.Dispose();
+
+        Assert.Null(pipeline.Stats());
+        Assert.Equal(0, pipeline.Cleanup());
+    }
+
+    [Fact]
+    public async Task PipelineDisposeRacesFlushStatsAndCleanupWithoutThrowing()
+    {
+        using var dir = new CaTempDirectory();
+        var pipeline = new CaAuditPipeline(new CaAuditPipelineOptions
+        {
+            Directory = AuditTestSupport.OutboxDirectory(dir),
+            Identity = AuditTestSupport.Identity(),
+            ClientFactory = () => throw new CaConfigurationException("no network in this test"),
+        });
+        Assert.True(pipeline.Record(AuditTestSupport.Event(1)));
+
+        var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
+        var work = Enumerable.Range(0, 48).Select(i => Task.Run(async () =>
+        {
+            try
+            {
+                switch (i % 3)
+                {
+                    case 0:
+                        await pipeline.FlushAsync(TimeSpan.FromMilliseconds(5));
+                        break;
+                    case 1:
+                        pipeline.Stats();
+                        break;
+                    default:
+                        pipeline.Cleanup();
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                failures.Enqueue(ex);
+            }
+        })).ToList();
+        work.Add(Task.Run(pipeline.Dispose));
+        await Task.WhenAll(work);
+
+        // The terminal state must still be safe to observe after the race.
+        Assert.Null(pipeline.Stats());
+        Assert.Equal(0, pipeline.Cleanup());
+        Assert.Null(await pipeline.FlushAsync(TimeSpan.FromMilliseconds(5)));
+        Assert.Empty(failures);
+    }
 }

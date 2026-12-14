@@ -112,7 +112,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     public string? DeviceUuid => _identity?.DeviceUuid;
 
     /// <summary>Local audit outbox in use, or null when the device key cannot sign batches.</summary>
-    public CaAuditOutbox? AuditOutbox => _audit?.Outbox;
+    public CaAuditOutbox? AuditOutbox => SnapshotAudit()?.Outbox;
 
     /// <summary>Exposes the in-memory broker so tests can assert that failed issuance releases keys.</summary>
     internal EphemeralKeyBroker Broker => _broker;
@@ -121,11 +121,14 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     internal int InflightCount => _inflight.Count;
 
     /// <summary>Drains buffered audit events, bounded by <paramref name="timeout"/>.</summary>
-    public Task<CaAuditUploadResult?> FlushAuditAsync(TimeSpan timeout, CancellationToken ct = default) =>
-        _audit?.FlushAsync(timeout, ct) ?? Task.FromResult<CaAuditUploadResult?>(null);
+    public Task<CaAuditUploadResult?> FlushAuditAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        var audit = SnapshotAudit();
+        return audit?.FlushAsync(timeout, ct) ?? Task.FromResult<CaAuditUploadResult?>(null);
+    }
 
     /// <summary>Drops expired buffered events and trims the local rejection log.</summary>
-    public int CleanupAudit() => _audit?.Cleanup() ?? 0;
+    public int CleanupAudit() => SnapshotAudit()?.Cleanup() ?? 0;
 
     /// <summary>Server-decided approval capability from the enroll response.</summary>
     public bool ApprovalCapable => _identity?.ApprovalCapable ?? false;
@@ -157,6 +160,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     }
 
     public bool RequiresLocalApproval => false;
+
+    public bool UsesCaCertificates => true;
 
     public PublicKeyEntry? FindPublicKey(ReadOnlySpan<byte> blob)
     {
@@ -546,14 +551,23 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
 
             // Lock/Reload may have destroyed broker material between Begin() and here. Never publish a
             // certificate that a concurrent Lock() has already invalidated.
+            var reset = false;
             lock (_gate)
             {
                 if (_disposed || _locked || IsStale(epoch))
                 {
                     _broker.Destroy(installedIdentity.KeyId);
-                    throw new CaProtocolException(
-                        "The provider was locked or reset while the certificate was being issued.");
+                    reset = true;
                 }
+            }
+            if (reset)
+            {
+                RecordAudit(() => CaAuditEventFactory.RequestCancelled(
+                    audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                    "provider locked or reset while the certificate was being issued"), flush: false);
+                FlushAuditSoon();
+                throw new CaProtocolException(
+                    "The provider was locked or reset while the certificate was being issued.");
             }
 
             if (!string.Equals(installedIdentity.Certificate.KeyId, issued.KeyId, StringComparison.Ordinal))
@@ -584,22 +598,37 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             // Re-check under the provider gate immediately before publishing. A Lock() that lands in
             // the install->publish window must never leave a certificate_issued audit event or an
             // Issued status behind; destroy the just-installed key/certificate and return silently.
+            var cancelled = false;
             lock (_gate)
             {
                 if (_disposed || _locked || IsStale(epoch))
                 {
                     _broker.Destroy(installedIdentity.KeyId);
-                    return null;
+                    cancelled = true;
                 }
-                _lastError = null;
-                _diagnostics?.Invoke($"CA issued a certificate for target {target.Hostname}.");
-                RecordAudit(() => CaAuditEventFactory.CertificateIssued(
-                    audit, receipt.RequestId, issued, ttl, _time.GetUtcNow()));
-                SetStatus(CaRunPhase.Issued,
-                    L.T($"已为 {target.Hostname} 签发证书，有效期至 {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}。",
-                        $"Issued a certificate for {target.Hostname}, valid until {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}."),
-                    installedIdentity.ValidBefore);
+                else
+                {
+                    _lastError = null;
+                    _diagnostics?.Invoke($"CA issued a certificate for target {target.Hostname}.");
+                    RecordAudit(() => CaAuditEventFactory.CertificateIssued(
+                        audit, receipt.RequestId, issued, ttl, _time.GetUtcNow()), flush: false);
+                    SetStatus(CaRunPhase.Issued,
+                        L.T($"已为 {target.Hostname} 签发证书，有效期至 {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}。",
+                            $"Issued a certificate for {target.Hostname}, valid until {installedIdentity.ValidBefore.LocalDateTime:yyyy-MM-dd HH:mm:ss}."),
+                        installedIdentity.ValidBefore);
+                }
             }
+            if (cancelled)
+            {
+                // The request_received event is already recorded; close it instead of leaving a dangling
+                // request when Lock() wins the install->publish window.
+                RecordAudit(() => CaAuditEventFactory.RequestCancelled(
+                    audit, receipt.RequestId, principals, ttl, _time.GetUtcNow(),
+                    "provider locked while publishing the certificate"), flush: false);
+                FlushAuditSoon();
+                return null;
+            }
+            FlushAuditSoon();
             return installedIdentity;
         }
         finally
@@ -613,16 +642,33 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
     }
 
-    private void RecordAudit(Func<CaAuditEvent> build)
+    private CaAuditPipeline? SnapshotAudit()
     {
-        var pipeline = _audit;
+        lock (_gate)
+        {
+            return _audit;
+        }
+    }
+
+    private void FlushAuditSoon()
+    {
+        var audit = SnapshotAudit();
+        if (audit != null)
+        {
+            _ = audit.FlushAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
+        }
+    }
+
+    private void RecordAudit(Func<CaAuditEvent> build, bool flush = true)
+    {
+        var pipeline = SnapshotAudit();
         if (pipeline == null)
         {
             return;
         }
         try
         {
-            if (pipeline.Record(build()))
+            if (pipeline.Record(build()) && flush)
             {
                 _ = FlushAuditAsync(TimeSpan.FromSeconds(20), CancellationToken.None);
             }

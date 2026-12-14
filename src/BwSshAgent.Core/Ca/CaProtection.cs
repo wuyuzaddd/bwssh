@@ -107,10 +107,6 @@ public static class CaSecretFile
             EnsureParentNotWritableByUntrusted(fullPath);
             EnsureNotWritableByUntrusted(fullPath);
         }
-        catch (CaConfigurationException)
-        {
-            throw;
-        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                        PlatformNotSupportedException or InvalidOperationException)
         {
@@ -128,11 +124,7 @@ public static class CaSecretFile
             {
                 try
                 {
-                    VerifyNoBroadWriteAccess(stream.GetAccessControl(), fullPath);
-                }
-                catch (CaConfigurationException)
-                {
-                    throw;
+                    VerifyNoBroadWriteAccess(stream.GetAccessControl(), fullPath, isDirectory: false);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                                PlatformNotSupportedException or InvalidOperationException)
@@ -147,10 +139,6 @@ public static class CaSecretFile
             }
             bytes = new byte[(int)stream.Length];
             stream.ReadExactly(bytes);
-        }
-        catch (CaConfigurationException)
-        {
-            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -188,31 +176,39 @@ public static class CaSecretFile
         }
     }
 
+    /// <summary>
+    /// Walks every ancestor of the trusted file. A writable direct parent is not enough to detect a
+    /// TOCTOU swap: an attacker who can replace any ancestor directory entry can redirect the path.
+    /// Directories that only grant create-subdirectory/append-data (the documented ProgramData ACL)
+    /// are accepted; group/other-writable Unix directories are accepted only when sticky.
+    /// </summary>
     private static void EnsureParentNotWritableByUntrusted(string path)
     {
-        var parent = Directory.GetParent(path);
-        if (parent == null)
+        var directory = Directory.GetParent(path);
+        while (directory != null)
         {
-            return;
-        }
-        if (parent.LinkTarget != null ||
-            (OperatingSystem.IsWindows() &&
-             (parent.Attributes & FileAttributes.ReparsePoint) != 0))
-        {
-            throw new CaConfigurationException(
-                $"MDM file '{path}' is inside a symlink or reparse-point directory.");
-        }
-        if (OperatingSystem.IsWindows())
-        {
-            VerifyNoBroadWriteAccess(parent);
-            return;
-        }
-        var mode = File.GetUnixFileMode(parent.FullName);
-        const UnixFileMode forbidden = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
-        if ((mode & forbidden) != 0)
-        {
-            throw new CaConfigurationException(
-                $"The parent directory of MDM file '{path}' is writable by group/other.");
+            if (directory.LinkTarget != null ||
+                (OperatingSystem.IsWindows() &&
+                 (directory.Attributes & FileAttributes.ReparsePoint) != 0))
+            {
+                throw new CaConfigurationException(
+                    $"MDM file '{path}' is inside a symlink or reparse-point directory.");
+            }
+            if (OperatingSystem.IsWindows())
+            {
+                VerifyNoBroadWriteAccess(directory, isDirectory: true);
+            }
+            else
+            {
+                var mode = File.GetUnixFileMode(directory.FullName);
+                const UnixFileMode write = UnixFileMode.GroupWrite | UnixFileMode.OtherWrite;
+                if ((mode & write) != 0 && (mode & UnixFileMode.StickyBit) == 0)
+                {
+                    throw new CaConfigurationException(
+                        $"An ancestor directory of MDM file '{path}' is writable by group/other without the sticky bit.");
+                }
+            }
+            directory = directory.Parent;
         }
     }
 
@@ -230,11 +226,7 @@ public static class CaSecretFile
     {
         try
         {
-            VerifyNoBroadWriteAccess(info.GetAccessControl(), info.FullName);
-        }
-        catch (CaConfigurationException)
-        {
-            throw;
+            VerifyNoBroadWriteAccess(info.GetAccessControl(), info.FullName, isDirectory: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                        PlatformNotSupportedException or InvalidOperationException)
@@ -244,15 +236,11 @@ public static class CaSecretFile
         }
     }
 
-    private static void VerifyNoBroadWriteAccess(DirectoryInfo info)
+    private static void VerifyNoBroadWriteAccess(DirectoryInfo info, bool isDirectory)
     {
         try
         {
-            VerifyNoBroadWriteAccess(info.GetAccessControl(), info.FullName);
-        }
-        catch (CaConfigurationException)
-        {
-            throw;
+            VerifyNoBroadWriteAccess(info.GetAccessControl(), info.FullName, isDirectory);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
                                        PlatformNotSupportedException or InvalidOperationException)
@@ -262,19 +250,36 @@ public static class CaSecretFile
         }
     }
 
-    private static void VerifyNoBroadWriteAccess(FileSystemSecurity security, string fullName)
+    private static void VerifyNoBroadWriteAccess(
+        FileSystemSecurity security, string fullName, bool isDirectory)
     {
-        const FileSystemRights writeRights =
-            FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.CreateFiles |
-            FileSystemRights.CreateDirectories | FileSystemRights.WriteAttributes |
-            FileSystemRights.WriteExtendedAttributes | FileSystemRights.Delete |
-            FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions |
-            FileSystemRights.TakeOwnership | FileSystemRights.Modify | FileSystemRights.FullControl;
+        // A directory entry can be replaced by deleting/renaming it (Delete,
+        // DeleteSubdirectoriesAndFiles), rewriting its DACL/owner, or granting an all-in-one right
+        // that includes those. CreateFiles/WriteData and CreateDirectories/AppendData only add
+        // entries inside the directory; they cannot delete or rename the directory itself, and the
+        // file's own DACL is checked separately. Windows grants Users CreateFiles on C:\Users and
+        // CreateDirectories on C:\ProgramData by design, so both are accepted for ancestors.
+        // Inherit-only ACEs do not apply to this object and cannot replace it.
+        //
+        // The mask must contain only primitive rights: OR-ing the composite Modify/FullControl
+        // values would re-add WriteData/AppendData (and read bits) to the mask and misclassify a
+        // CreateFiles-only ACE. Modify and FullControl are still rejected because they include
+        // Delete, ChangePermissions and TakeOwnership.
+        const FileSystemRights dangerousDirectoryRights =
+            FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
+            FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+        const FileSystemRights dangerousFileRights =
+            FileSystemRights.WriteData | FileSystemRights.AppendData |
+            FileSystemRights.WriteAttributes | FileSystemRights.WriteExtendedAttributes |
+            FileSystemRights.Delete | FileSystemRights.ChangePermissions |
+            FileSystemRights.TakeOwnership;
+        var writeRights = isDirectory ? dangerousDirectoryRights : dangerousFileRights;
         foreach (FileSystemAccessRule rule in security.GetAccessRules(
                      includeExplicit: true, includeInherited: true, targetType: typeof(SecurityIdentifier)))
         {
             if (rule.AccessControlType != AccessControlType.Allow ||
                 rule.IdentityReference is not SecurityIdentifier sid ||
+                (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0 ||
                 (rule.FileSystemRights & writeRights) == 0)
             {
                 continue;
@@ -285,7 +290,8 @@ public static class CaSecretFile
                 sid.IsWellKnown(WellKnownSidType.AnonymousSid))
             {
                 throw new CaConfigurationException(
-                    $"MDM path '{fullName}' is writable by an untrusted Windows group.");
+                    $"MDM path '{fullName}' is writable by an untrusted Windows group " +
+                    $"(SID {sid}, rights {rule.FileSystemRights & writeRights}).");
             }
         }
     }
@@ -337,10 +343,6 @@ public static class CaSecretFile
                 owner, FileSystemRights.FullControl, AccessControlType.Allow));
             info.SetAccessControl(security);
             VerifyWindowsAcl(info, owner);
-        }
-        catch (CaConfigurationException)
-        {
-            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
         {
@@ -432,6 +434,9 @@ public sealed class CaEnrollmentTokenSource
         {
             raw = Environment.GetEnvironmentVariable(_environment);
         }
+        // A PowerShell-written descriptor may start with U+FEFF, which is not whitespace and would
+        // otherwise fall through to the opaque branch and consume the one-time token incorrectly.
+        raw = raw == null ? null : CaJson.StripBom(raw);
         if (string.IsNullOrWhiteSpace(raw))
         {
             throw new CaConfigurationException("No CA enrollment token is available.");
