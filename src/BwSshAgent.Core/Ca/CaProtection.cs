@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -221,6 +222,7 @@ public static class CaSecretFile
     /// must not be group/other writable unless it is sticky (and still trusted). A group/other-writable
     /// non-sticky directory, or a symlink owned by another user, can redirect the path and is rejected.
     /// </summary>
+    [UnsupportedOSPlatform("windows")]
     private static void EnsureUnixAncestorChainTrusted(string path)
     {
         var directory = Directory.GetParent(path);
@@ -248,6 +250,7 @@ public static class CaSecretFile
         }
     }
 
+    [UnsupportedOSPlatform("windows")]
     private static string ResolveUnixRealPath(string path)
     {
         const int MaxPath = 8192;
