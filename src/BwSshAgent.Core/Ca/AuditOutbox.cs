@@ -362,12 +362,13 @@ public sealed class CaAuditOutbox : IDisposable
     }
 
     /// <summary>
-    /// Removes the in-flight marker. When <paramref name="expectedBatchId"/> is supplied the marker is
-    /// deleted only if it still names that batch, so an uploader from a disposed pipeline cannot clear
-    /// a marker written by its successor (and replay an already-accepted batch).
+    /// Removes the in-flight marker, but only when it still names <paramref name="expectedBatchId"/>.
+    /// The batch id is a required fence: an uploader from a disposed pipeline must never clear a marker
+    /// written by its successor and replay an already-accepted batch.
     /// </summary>
-    public void ClearBatch(string? expectedBatchId = null)
+    public void ClearBatch(string expectedBatchId)
     {
+        ArgumentException.ThrowIfNullOrEmpty(expectedBatchId);
         WithLock(() =>
         {
             var path = Path.Combine(_directory, InflightFile);
@@ -377,28 +378,25 @@ public sealed class CaAuditOutbox : IDisposable
                 {
                     return;
                 }
-                if (expectedBatchId != null)
+                var lines = ReadLines(InflightFile, 1 << 20);
+                if (lines.Count == 0)
                 {
-                    var lines = ReadLines(InflightFile, 1 << 20);
-                    if (lines.Count == 0)
-                    {
-                        return;
-                    }
-                    CaAuditBatchState? state;
-                    try
-                    {
-                        state = JsonSerializer.Deserialize<CaAuditBatchState>(lines[0], StateJson);
-                    }
-                    catch (JsonException)
-                    {
-                        // Unreadable marker: never delete it on behalf of an older uploader.
-                        return;
-                    }
-                    if (state == null ||
-                        !string.Equals(state.BatchId, expectedBatchId, StringComparison.Ordinal))
-                    {
-                        return;
-                    }
+                    return;
+                }
+                CaAuditBatchState? state;
+                try
+                {
+                    state = JsonSerializer.Deserialize<CaAuditBatchState>(lines[0], StateJson);
+                }
+                catch (JsonException)
+                {
+                    // Unreadable marker: never delete it on behalf of an older uploader.
+                    return;
+                }
+                if (state == null ||
+                    !string.Equals(state.BatchId, expectedBatchId, StringComparison.Ordinal))
+                {
+                    return;
                 }
                 File.Delete(path);
             }

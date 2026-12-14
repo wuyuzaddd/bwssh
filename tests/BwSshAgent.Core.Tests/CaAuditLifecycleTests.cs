@@ -76,6 +76,18 @@ public class CaAuditLifecycleTests
         public IReadOnlyList<CaAuditEvent> Buffered() =>
             Provider.AuditOutbox?.Peek(CaAuditUploader.MaxBatchEvents) ?? [];
 
+        /// <summary>Reopens the on-disk outbox after the provider disposed its pipeline.</summary>
+        public IReadOnlyList<CaAuditEvent> BufferedFromDisk()
+        {
+            using var outbox = new CaAuditOutbox(new CaAuditOutboxOptions
+            {
+                Directory = Path.Combine(Store.DirectoryPath, "audit-outbox"),
+                PlainText = true,
+                Time = Time,
+            });
+            return outbox.Peek(CaAuditUploader.MaxBatchEvents);
+        }
+
         public void Dispose()
         {
             Provider.Dispose();
@@ -186,21 +198,120 @@ public class CaAuditLifecycleTests
         harness.Ca.AuditRequestGate = gate;
         harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(7));
 
-        var flush = Task.Run(() => harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30)));
+        var flush = harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30));
         Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
 
-        var reload = Task.Run(harness.Provider.ReloadIdentity);
+        var reload = harness.Provider.ReloadIdentityAsync();
         // The old pipeline must stay alive until its blocked uploader returns; otherwise a late
         // ClearBatch() could delete a marker written by the new pipeline.
-        Assert.False(reload.Wait(TimeSpan.FromMilliseconds(500)));
+        await Task.Delay(500);
+        Assert.False(reload.IsCompleted);
 
         gate.Set();
-        Assert.True(reload.Wait(TimeSpan.FromSeconds(10)));
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(15)));
         Assert.NotNull(await flush);
 
         Assert.Single(harness.Ca.AuditBatches);
         await harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(10));
         Assert.Single(harness.Ca.AuditBatches);
+    }
+
+    [Fact]
+    public async Task ReloadDuringTheApprovalPollRecordsExactlyOneCancellation()
+    {
+        using var harness = await Harness.CreateAsync();
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.PollEntered = entered;
+        harness.Ca.PollGate = gate;
+        harness.Ca.StatusSequence(CaRequestStatus.Pending);
+
+        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        Assert.True(await harness.Provider.ReloadIdentityAsync().WaitAsync(TimeSpan.FromSeconds(15)));
+
+        gate.Set();
+        await pending;
+        await harness.FlushAsync();
+
+        var events = harness.Ca.AuditBatches.SelectMany(b => b.Events).ToList();
+        Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestReceived);
+        var cancelled = Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestCancelled);
+        Assert.Contains("reload", cancelled.DecisionReason, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(events, e =>
+            e.EventType is CaAuditEventTypes.CertificateIssued or CaAuditEventTypes.IssuanceFailed
+                or CaAuditEventTypes.RequestExpired);
+        AuditSchema.ValidateEvent(cancelled);
+        Assert.Empty(harness.Provider.PublicKeys);
+    }
+
+    [Fact]
+    public async Task LockDuringTheReloadFlushWaitKeepsTheProviderLocked()
+    {
+        using var harness = await Harness.CreateAsync();
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        harness.Ca.AuditRequestEntered = entered;
+        harness.Ca.AuditRequestGate = gate;
+        harness.Provider.AuditOutbox!.Append(AuditTestSupport.Event(8));
+        var unlocked = 0;
+        harness.Provider.Unlocked += () => Interlocked.Increment(ref unlocked);
+
+        var flush = harness.Provider.FlushAuditAsync(TimeSpan.FromSeconds(30));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+
+        var reload = harness.Provider.ReloadIdentityAsync();
+        await Task.Delay(300);
+        Assert.False(reload.IsCompleted);
+
+        // Lock() lands while reload is waiting on the old upload. Reload must not roll the lock back or
+        // fire Unlocked after it completes.
+        harness.Provider.Lock();
+        gate.Set();
+        Assert.True(await reload.WaitAsync(TimeSpan.FromSeconds(15)));
+        await flush;
+
+        Assert.Equal(CredentialState.Locked, harness.Provider.State);
+        Assert.Equal(0, Volatile.Read(ref unlocked));
+    }
+
+    [Fact]
+    public async Task DisposeDuringTheApprovalPollRecordsExactlyOneShutdownCancellation()
+    {
+        using var harness = await Harness.CreateAsync();
+        using var entered = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        using var auditEntered = new ManualResetEventSlim();
+        using var auditGate = new ManualResetEventSlim();
+        harness.Ca.PollEntered = entered;
+        harness.Ca.PollGate = gate;
+        harness.Ca.AuditRequestEntered = auditEntered;
+        harness.Ca.AuditRequestGate = auditGate;
+        harness.Ca.StatusSequence(CaRequestStatus.Pending);
+
+        var pending = Task.Run(() => harness.Provider.PrepareAsync(harness.AgentClient, default));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+        // Keep the request_received upload in flight so the local outbox still holds it while Dispose
+        // records the shutdown cancellation.
+        Assert.True(auditEntered.Wait(TimeSpan.FromSeconds(10)));
+
+        // Dispose must close the acknowledged request on the still-valid pipeline; the background poll
+        // abort runs only after the signer/outbox are gone and must not be the mechanism that records it.
+        harness.Provider.Dispose();
+
+        auditGate.Set();
+        gate.Set();
+        await pending;
+
+        var events = harness.BufferedFromDisk();
+        Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestReceived);
+        var cancelled = Assert.Single(events, e => e.EventType == CaAuditEventTypes.RequestCancelled);
+        Assert.Contains("shutdown", cancelled.DecisionReason, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(events, e =>
+            e.EventType is CaAuditEventTypes.CertificateIssued or CaAuditEventTypes.IssuanceFailed
+                or CaAuditEventTypes.RequestExpired);
+        AuditSchema.ValidateEvent(cancelled);
     }
 
     [Fact]

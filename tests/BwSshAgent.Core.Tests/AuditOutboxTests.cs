@@ -160,7 +160,7 @@ public class AuditOutboxTests
         Assert.Equal(sentAt, state.SentAt);
         Assert.Single(state.EventIds);
 
-        outbox.ClearBatch();
+        outbox.ClearBatch(id);
         Assert.Null(outbox.Inflight());
     }
 
