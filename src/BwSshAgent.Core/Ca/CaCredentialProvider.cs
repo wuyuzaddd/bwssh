@@ -354,7 +354,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     /// <summary>
     /// Re-reads the protected device identity after enrollment and clears the lock/error state.
     /// Returns false when the store still has no usable identity or the provider was disposed.
-    /// The old audit pipeline stays reachable until the new one exists; the returned task is bounded by
+    /// The old audit pipeline is terminalized, drained and quiesced before its replacement is created,
+    /// so an old uploader can never resume the new pipeline's in-flight marker. The wait is bounded by
     /// the flush timeout so a hung upload cannot block enrollment or the UI forever.
     /// </summary>
     public async Task<bool> ReloadIdentityAsync()
