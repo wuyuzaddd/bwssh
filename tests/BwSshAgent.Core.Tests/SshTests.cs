@@ -200,7 +200,7 @@ public class OpenSshEndToEndTests
         server.Start();
         for (var i = 0; i < 50 && server.State != PipeState.Listening; i++)
         {
-            await Task.Delay(50);
+            await Task.Delay(50, TestContext.Current.CancellationToken);
         }
         Assert.Equal(PipeState.Listening, server.State);
 
@@ -252,13 +252,13 @@ public class OpenSshEndToEndTests
         first.Start();
         for (var i = 0; i < 50 && first.State != PipeState.Listening; i++)
         {
-            await Task.Delay(50);
+            await Task.Delay(50, TestContext.Current.CancellationToken);
         }
         await using var second = new AgentPipeServer(new AutoApproveHandler([]), pipeName);
         second.Start();
         for (var i = 0; i < 50 && second.State != PipeState.Busy; i++)
         {
-            await Task.Delay(50);
+            await Task.Delay(50, TestContext.Current.CancellationToken);
         }
         Assert.Equal(PipeState.Busy, second.State);
         Assert.Contains("PID " + Environment.ProcessId, second.BusyOwner);

@@ -366,8 +366,8 @@ public class AuditUploaderTests
         })).ToList();
         // Force at least one concurrent Sign to complete before Dispose starts, so the assertion
         // below cannot pass vacuously when every racing call loses to the dispose.
-        Assert.True(firstSigned.Wait(TimeSpan.FromSeconds(10)));
-        var disposed = Task.Run(signer.Dispose);
+        Assert.True(firstSigned.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken));
+        var disposed = Task.Run(signer.Dispose, TestContext.Current.CancellationToken);
         var results = await Task.WhenAll(signing);
         await disposed;
 

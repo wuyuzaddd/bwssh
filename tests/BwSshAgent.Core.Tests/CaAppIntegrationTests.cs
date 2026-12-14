@@ -107,7 +107,7 @@ public class CaAgentIntegrationTests
     {
         using var harness = await Harness.CreateAsync();
 
-        var identities = await harness.Agent.ListAsync(harness.Client, default);
+        var identities = await harness.Agent.ListAsync(harness.Client, TestContext.Current.CancellationToken);
         var identity = Assert.Single(identities);
         Assert.Equal(1, harness.Ca.CertificateRequestCount);
 
@@ -124,7 +124,7 @@ public class CaAgentIntegrationTests
             Kind = SignKind.SshAuth,
             HostFingerprint = "SHA256:fake",
         };
-        var signature = await harness.Agent.SignAsync(harness.Client, request, default);
+        var signature = await harness.Agent.SignAsync(harness.Client, request, TestContext.Current.CancellationToken);
 
         Assert.NotNull(signature);
         var certificate = OpenSshCertificate.Parse($"{entry.KeyType} {entry.BlobBase64}");
@@ -137,7 +137,7 @@ public class CaAgentIntegrationTests
     public async Task ListAfterLockReturnsNoIdentitiesAndSigningFailsClosed()
     {
         using var harness = await Harness.CreateAsync();
-        var identities = await harness.Agent.ListAsync(harness.Client, default);
+        var identities = await harness.Agent.ListAsync(harness.Client, TestContext.Current.CancellationToken);
         var identity = Assert.Single(identities);
         var request = new SignRequest
         {
@@ -145,12 +145,12 @@ public class CaAgentIntegrationTests
             Data = RandomNumberGenerator.GetBytes(32),
             Kind = SignKind.SshAuth,
         };
-        Assert.NotNull(await harness.Agent.SignAsync(harness.Client, request, default));
+        Assert.NotNull(await harness.Agent.SignAsync(harness.Client, request, TestContext.Current.CancellationToken));
 
         harness.Provider.Lock();
 
-        Assert.Empty(await harness.Agent.ListAsync(harness.Client, default));
-        Assert.Null(await harness.Agent.SignAsync(harness.Client, request, default));
+        Assert.Empty(await harness.Agent.ListAsync(harness.Client, TestContext.Current.CancellationToken));
+        Assert.Null(await harness.Agent.SignAsync(harness.Client, request, TestContext.Current.CancellationToken));
         Assert.Empty(harness.Provider.PublicKeys);
     }
 
@@ -159,8 +159,8 @@ public class CaAgentIntegrationTests
     {
         using var harness = await Harness.CreateAsync();
         await Task.WhenAll(
-            harness.Agent.ListAsync(harness.Client, default),
-            harness.Agent.ListAsync(harness.Client, default));
+            harness.Agent.ListAsync(harness.Client, TestContext.Current.CancellationToken),
+            harness.Agent.ListAsync(harness.Client, TestContext.Current.CancellationToken));
         Assert.Equal(1, harness.Ca.CertificateRequestCount);
         Assert.Single(harness.Provider.PublicKeys);
     }
@@ -171,7 +171,7 @@ public class CaAgentIntegrationTests
         using var harness = await Harness.CreateAsync();
         harness.Ca.StatusSequence(CaRequestStatus.Denied);
 
-        Assert.Empty(await harness.Agent.ListAsync(harness.Client, default));
+        Assert.Empty(await harness.Agent.ListAsync(harness.Client, TestContext.Current.CancellationToken));
 
         Assert.Equal(CaRunPhase.Denied, harness.Provider.Status.Phase);
         Assert.Contains(CaRequestStatus.Denied, harness.Provider.LastError);
@@ -198,7 +198,7 @@ public class CaAgentIntegrationTests
             ],
         };
 
-        Assert.Empty(await agent.ListAsync(unknownClient, default));
+        Assert.Empty(await agent.ListAsync(unknownClient, TestContext.Current.CancellationToken));
         Assert.Equal(0, harness.Ca.CertificateRequestCount);
         Assert.Contains("not-in-mdm", provider.LastError);
         Assert.Equal(CaRunPhase.Failed, provider.Status.Phase);
@@ -375,7 +375,7 @@ public class CaRuntimeTests
         Assert.Equal("win-alice-01", runtime.EnrollmentSpec().Hostname);
         Assert.False(runtime.HasIdentity);
 
-        var identity = await runtime.EnrollAsync(default);
+        var identity = await runtime.EnrollAsync(TestContext.Current.CancellationToken);
 
         Assert.True(runtime.HasIdentity);
         Assert.Equal(1, fixture.Ca.EnrollCount);
@@ -388,7 +388,7 @@ public class CaRuntimeTests
     {
         using var fixture = Fixture.Create();
         using var runtime = CaRuntime.Load(fixture.ManifestPath, Path.Combine(fixture.Dir.Path, "data"), fixture.Ca.Handler, new TestSecretProtector());
-        await runtime.EnrollAsync(default);
+        await runtime.EnrollAsync(TestContext.Current.CancellationToken);
 
         using var provider = runtime.CreateProvider();
 

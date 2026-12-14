@@ -79,7 +79,7 @@ public class DeviceIdentityStoreTests
         using var ca = new FakeCaServer(dir.Path) { ApprovalCapable = false };
         var store = new DeviceIdentityStore(Path.Combine(dir.Path, "store"), new TestSecretProtector());
         var identity = await new CaEnrollmentService(ca.CreateClient(), store)
-            .EnrollAsync(CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), default);
+            .EnrollAsync(CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), TestContext.Current.CancellationToken);
         Assert.False(identity.ApprovalCapable);
         Assert.False(store.LoadIdentity()!.ApprovalCapable);
     }
@@ -161,7 +161,7 @@ public class DeviceIdentityStoreTests
         var store = new DeviceIdentityStore(Path.Combine(dir.Path, "store"), new TestSecretProtector());
         await Assert.ThrowsAsync<CaProtocolException>(() =>
             new CaEnrollmentService(ca.CreateClient(), store)
-                .EnrollAsync(CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), default));
+                .EnrollAsync(CaTestData.Spec(), new CaEnrollmentToken(ca.EnrollmentToken, null, null), TestContext.Current.CancellationToken));
         Assert.False(store.HasIdentity);
     }
 
@@ -381,7 +381,7 @@ public class DeviceIdentityStoreTests
         var token = new CaEnrollmentToken(
             ca.EnrollmentToken, Guid.NewGuid().ToString("D"), null);
         await Assert.ThrowsAsync<CaConfigurationException>(() =>
-            new CaEnrollmentService(ca.CreateClient(), store).EnrollAsync(CaTestData.Spec(), token, default));
+            new CaEnrollmentService(ca.CreateClient(), store).EnrollAsync(CaTestData.Spec(), token, TestContext.Current.CancellationToken));
         Assert.Equal(0, ca.EnrollCount);
     }
 }

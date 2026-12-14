@@ -278,7 +278,7 @@ public class AuditOutboxTests
         pipeline.Dispose();
         pipeline.Dispose();
 
-        Assert.Null(await pipeline.FlushAsync(TimeSpan.FromMilliseconds(10)));
+        Assert.Null(await pipeline.FlushAsync(TimeSpan.FromMilliseconds(10), TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -334,13 +334,13 @@ public class AuditOutboxTests
                 failures.Enqueue(ex);
             }
         })).ToList();
-        work.Add(Task.Run(pipeline.Dispose));
+        work.Add(Task.Run(pipeline.Dispose, TestContext.Current.CancellationToken));
         await Task.WhenAll(work);
 
         // The terminal state must still be safe to observe after the race.
         Assert.Null(pipeline.Stats());
         Assert.Equal(0, pipeline.Cleanup());
-        Assert.Null(await pipeline.FlushAsync(TimeSpan.FromMilliseconds(5)));
+        Assert.Null(await pipeline.FlushAsync(TimeSpan.FromMilliseconds(5), TestContext.Current.CancellationToken));
         Assert.Empty(failures);
     }
 }
