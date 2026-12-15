@@ -34,6 +34,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     private bool _deciding;
     private bool _updatingList;
     private int _navigationGeneration;
+    private int _selectionGeneration;
 
     private AppHost Host => _window!.Host;
 
@@ -47,7 +48,9 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         _navigationGeneration++;
+        _selectionGeneration++;
         ReleaseTimers();
+        ResetInFlightState();
         _window = (MainWindow)e.Parameter;
         _service = Host.Approvals;
         _localDeviceUuid = Host.Ca?.DeviceUuid;
@@ -73,10 +76,20 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _navigationGeneration++;
+        _selectionGeneration++;
         ReleaseTimers();
+        ResetInFlightState();
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
+    }
+
+    private void ResetInFlightState()
+    {
+        _refreshing = false;
+        _deciding = false;
+        ListBusy.IsActive = false;
+        DecisionBusy.IsActive = false;
     }
 
     private void ReleaseTimers()
@@ -135,7 +148,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         var service = _service;
         var cts = _cts;
         var generation = _navigationGeneration;
-        if (service == null || cts == null || _refreshing || _deciding)
+        if (service == null || cts == null || !IsCurrent(cts, generation) || _refreshing || _deciding)
         {
             return;
         }
@@ -216,8 +229,11 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         }
         finally
         {
-            _refreshing = false;
-            ListBusy.IsActive = false;
+            if (IsCurrent(cts, generation))
+            {
+                _refreshing = false;
+                ListBusy.IsActive = false;
+            }
         }
     }
 
@@ -225,6 +241,15 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         generation == _navigationGeneration &&
         ReferenceEquals(_cts, cts) &&
         !cts.IsCancellationRequested;
+
+    private bool IsCurrentSelection(
+        CancellationTokenSource cts,
+        int generation,
+        int selectionGeneration,
+        string requestId) =>
+        IsCurrent(cts, generation) &&
+        selectionGeneration == _selectionGeneration &&
+        string.Equals(requestId, _selectedRequestId, StringComparison.OrdinalIgnoreCase);
 
     private void SchedulePoll(CancellationTokenSource cts, int generation)
     {
@@ -295,6 +320,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
             return;
         }
         _selectedRequestId = row.RequestId;
+        _selectionGeneration++;
         await LoadDetailAsync(showConflictRefresh: true);
     }
 
@@ -307,10 +333,16 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         {
             return;
         }
+        var generation = _navigationGeneration;
+        var selectionGeneration = _selectionGeneration;
         var token = cts.Token;
         try
         {
             var detail = await service.GetDetailAsync(requestId, token);
+            if (!IsCurrentSelection(cts, generation, selectionGeneration, requestId))
+            {
+                return;
+            }
             ShowDetail(detail);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -318,6 +350,10 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         }
         catch (CaApprovalConflictException ex)
         {
+            if (!IsCurrentSelection(cts, generation, selectionGeneration, requestId))
+            {
+                return;
+            }
             if (showConflictRefresh)
             {
                 ShowMessage(InfoBarSeverity.Warning, L.T("请求状态已变化", "Request changed"),
@@ -328,6 +364,10 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         }
         catch (Exception ex)
         {
+            if (!IsCurrentSelection(cts, generation, selectionGeneration, requestId))
+            {
+                return;
+            }
             ShowMessage(InfoBarSeverity.Error, L.T("加载审批详情失败", "Could not load approval detail"),
                 CaApprovalErrors.Describe(ex));
         }
@@ -402,6 +442,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
 
     private void ClearDetail()
     {
+        _selectionGeneration++;
         _detail = null;
         _selectedRequestId = null;
         _updatingList = true;
@@ -443,6 +484,12 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         {
             return;
         }
+        var generation = _navigationGeneration;
+        var selectionGeneration = _selectionGeneration;
+        if (!IsCurrentSelection(cts, generation, selectionGeneration, request.RequestId))
+        {
+            return;
+        }
         var token = cts.Token;
         if (!_approvalEnabled)
         {
@@ -459,45 +506,57 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         {
             var response = await service.DecideAsync(
                 request.RequestId, request.Revision, decision, reason, token);
-            var title = response.Status == CaRequestStatus.Denied
-                ? L.T("已拒绝", "Denied")
-                : response.Status == CaRequestStatus.Issued
-                    ? L.T("已批准，证书已签发", "Approved; certificate issued")
-                    : L.T("已批准", "Approved");
-            ShowMessage(InfoBarSeverity.Success, title,
-                L.T($"申请 {response.RequestId} · 状态 {response.Status} · revision {response.Revision}",
-                    $"Request {response.RequestId} · status {response.Status} · revision {response.Revision}"));
-            ClearDetail();
-            shouldRefresh = true;
+            if (IsCurrentSelection(cts, generation, selectionGeneration, request.RequestId))
+            {
+                var title = response.Status == CaRequestStatus.Denied
+                    ? L.T("已拒绝", "Denied")
+                    : response.Status == CaRequestStatus.Issued
+                        ? L.T("已批准，证书已签发", "Approved; certificate issued")
+                        : L.T("已批准", "Approved");
+                ShowMessage(InfoBarSeverity.Success, title,
+                    L.T($"申请 {response.RequestId} · 状态 {response.Status} · revision {response.Revision}",
+                        $"Request {response.RequestId} · status {response.Status} · revision {response.Revision}"));
+                ClearDetail();
+                shouldRefresh = true;
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         catch (CaApprovalConflictException ex)
         {
-            ShowMessage(InfoBarSeverity.Warning, L.T("申请已变化（409）", "Request changed (409)"),
-                CaApprovalErrors.Describe(ex));
-            ClearDetail();
-            shouldRefresh = true;
+            if (IsCurrentSelection(cts, generation, selectionGeneration, request.RequestId))
+            {
+                ShowMessage(InfoBarSeverity.Warning, L.T("申请已变化（409）", "Request changed (409)"),
+                    CaApprovalErrors.Describe(ex));
+                ClearDetail();
+                shouldRefresh = true;
+            }
         }
         catch (Exception ex)
         {
-            var title = ex is CaApprovalGateException
-                ? L.T("Windows Hello 验证失败", "Windows Hello verification failed")
-                : ex is CaApprovalTimeoutException
-                    ? L.T("审批超时", "Approval timed out")
-                    : ex is CaApprovalAuthorizationException
-                        ? L.T("没有审批权限", "No approval permission")
-                        : L.T("审批失败", "Decision failed");
-            ShowMessage(InfoBarSeverity.Error, title, CaApprovalErrors.Describe(ex));
+            if (IsCurrentSelection(cts, generation, selectionGeneration, request.RequestId))
+            {
+                var title = ex is CaApprovalGateException
+                    ? L.T("Windows Hello 验证失败", "Windows Hello verification failed")
+                    : ex is CaApprovalTimeoutException
+                        ? L.T("审批超时", "Approval timed out")
+                        : ex is CaApprovalAuthorizationException
+                            ? L.T("没有审批权限", "No approval permission")
+                            : L.T("审批失败", "Decision failed");
+                ShowMessage(InfoBarSeverity.Error, title, CaApprovalErrors.Describe(ex));
+            }
         }
         finally
         {
-            _deciding = false;
-            DecisionBusy.IsActive = false;
-            UpdateApprovalGate();
+            if (IsCurrent(cts, generation))
+            {
+                _deciding = false;
+                DecisionBusy.IsActive = false;
+                UpdateApprovalGate();
+            }
         }
-        if (shouldRefresh)
+        if (shouldRefresh && IsCurrent(cts, generation))
         {
             await RefreshAsync(showBusy: false);
         }

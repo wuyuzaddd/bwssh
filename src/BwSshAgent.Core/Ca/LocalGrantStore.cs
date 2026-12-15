@@ -41,11 +41,21 @@ public sealed class LocalGrantStore : IDisposable
     private readonly string _path;
     private readonly ISecretProtector _protector;
     private readonly TimeProvider _time;
+    private readonly Action<string>? _deleteFile;
     private readonly Lock _gate = new();
     private readonly Dictionary<string, CaLocalGrant> _grants = new(StringComparer.Ordinal);
     private bool _disposed;
 
     public LocalGrantStore(string directory, ISecretProtector? protector = null, TimeProvider? timeProvider = null)
+        : this(directory, protector, timeProvider, deleteFile: null)
+    {
+    }
+
+    internal LocalGrantStore(
+        string directory,
+        ISecretProtector? protector,
+        TimeProvider? timeProvider,
+        Action<string>? deleteFile)
     {
         if (string.IsNullOrWhiteSpace(directory))
         {
@@ -55,6 +65,7 @@ public sealed class LocalGrantStore : IDisposable
         _path = Path.Combine(_directory, FileName);
         _protector = protector ?? new DpapiLocalGrantProtector();
         _time = timeProvider ?? TimeProvider.System;
+        _deleteFile = deleteFile;
         // LocalGrant must never cross a process restart. Delete any blob left by a previous process
         // before this store can serve a grant.
         DeleteFile();
@@ -224,7 +235,11 @@ public sealed class LocalGrantStore : IDisposable
     {
         try
         {
-            if (File.Exists(_path))
+            if (_deleteFile != null)
+            {
+                _deleteFile(_path);
+            }
+            else if (File.Exists(_path))
             {
                 File.Delete(_path);
             }

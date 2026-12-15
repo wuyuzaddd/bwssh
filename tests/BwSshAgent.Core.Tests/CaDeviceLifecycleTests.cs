@@ -72,6 +72,7 @@ public class CaDeviceLifecycleTests
         public required CaDeviceLifecycleService Service { get; init; }
         public required List<string> Diagnostics { get; init; }
         public LocalGrantService? LocalGrants { get; init; }
+        public CaDeleteBlock? DeleteBlock { get; init; }
 
         public void Dispose()
         {
@@ -99,10 +100,12 @@ public class CaDeviceLifecycleTests
             MaxRetries = 0,
         };
         LocalGrantService? localGrants = null;
+        CaDeleteBlock? deleteBlock = null;
         if (withLocalGrants)
         {
+            deleteBlock = new CaDeleteBlock();
             var grantStore = new LocalGrantStore(
-                Path.Combine(dir.Path, "grants"), new TestSecretProtector(), time);
+                Path.Combine(dir.Path, "grants"), new TestSecretProtector(), time, deleteBlock.Delete);
             localGrants = new LocalGrantService(grantStore, () => identity, new FixedReauthGate(), time);
         }
         var diagnostics = new List<string>();
@@ -122,6 +125,7 @@ public class CaDeviceLifecycleTests
             Service = service,
             Diagnostics = diagnostics,
             LocalGrants = localGrants,
+            DeleteBlock = deleteBlock,
         };
     }
 
@@ -743,7 +747,7 @@ public class CaDeviceLifecycleTests
         var changed = 0;
         fixture.Service.Changed += () => changed++;
         CaDeviceStatus refreshed;
-        using (new CaDeleteBlock(grants.StorePath))
+        using (fixture.DeleteBlock!.Block())
         {
             refreshed = await fixture.Service.RefreshStatusAsync(TestContext.Current.CancellationToken);
         }
