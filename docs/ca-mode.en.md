@@ -310,6 +310,6 @@ On a test server (performed by a CA administrator):
 
 Revocation, approval and policy live on the CA. bwssh does not cache long-lived certificates or implement a local revocation list.
 
-## 9. Non-CA mode
+## 10. Non-CA mode
 
 Bitwarden remains the default. Key management, approvals, audit and all existing behaviour are unchanged; CA code is only constructed when `Mode=CA`. Switching modes does not migrate vault data. Non-CA regressions are covered by the full suite (`CredentialBackendTests` plus the existing Vault/Agent tests).
