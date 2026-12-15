@@ -1,0 +1,519 @@
+using System.ComponentModel;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using BwSshAgent.Linux.Models;
+using BwSshAgent.Linux.Rpc;
+
+namespace BwSshAgent.Linux.ViewModels;
+
+/// <summary>
+/// Read-only status view model. Every value shown comes from daemon RPCs or
+/// local non-secret environment metadata; this class never reads credential
+/// files, mTLS keys or bearer tokens.
+/// </summary>
+public sealed class MainWindowViewModel : INotifyPropertyChanged
+{
+    private const string EmptyValue = "—";
+
+    private readonly IDaemonRpcClient _client;
+    private readonly string _osUserName;
+    private readonly Func<DateTimeOffset> _utcNow;
+
+    private bool _isLoading;
+    private string _daemonStateText = "Loading";
+    private string _daemonDetailText = "";
+    private string _contractWarningText = "";
+    private string _osUserText;
+    private string _deviceStateText = "Loading";
+    private string _subjectText = EmptyValue;
+    private string _deviceUuidText = EmptyValue;
+    private string _approvalCapableText = EmptyValue;
+    private string _hostnameText = EmptyValue;
+    private string _lastSeenText = EmptyValue;
+    private string _lastApprovalText = EmptyValue;
+    private string _approvalIdleStatusText = EmptyValue;
+    private string _activityIdleStatusText = EmptyValue;
+    private string _approvalDisabledReasonText = "";
+    private string _deviceErrorText = "";
+    private string _deviceHintText = "";
+    private string _trustStateText = "Loading";
+    private string _trustResultText = "";
+    private string _bundleText = EmptyValue;
+    private string _krlText = EmptyValue;
+    private string _caKeyFingerprintsText = EmptyValue;
+    private string _lastRefreshedText = EmptyValue;
+
+    public MainWindowViewModel(
+        IDaemonRpcClient client,
+        string? osUserName = null,
+        Func<DateTimeOffset>? utcNow = null)
+    {
+        _client = client;
+        _osUserName = string.IsNullOrWhiteSpace(osUserName) ? "unknown" : osUserName;
+        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
+        _osUserText = $"{_osUserName} (uid unknown)";
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public string SocketPath => _client.SocketPath;
+
+    public bool IsLoading
+    {
+        get => _isLoading;
+        private set => SetProperty(ref _isLoading, value);
+    }
+
+    public string DaemonStateText
+    {
+        get => _daemonStateText;
+        private set => SetProperty(ref _daemonStateText, value);
+    }
+
+    public string DaemonDetailText
+    {
+        get => _daemonDetailText;
+        private set => SetProperty(ref _daemonDetailText, value);
+    }
+
+    public string ContractWarningText
+    {
+        get => _contractWarningText;
+        private set => SetProperty(ref _contractWarningText, value);
+    }
+
+    public string OsUserText
+    {
+        get => _osUserText;
+        private set => SetProperty(ref _osUserText, value);
+    }
+
+    public string DeviceStateText
+    {
+        get => _deviceStateText;
+        private set => SetProperty(ref _deviceStateText, value);
+    }
+
+    public string SubjectText
+    {
+        get => _subjectText;
+        private set => SetProperty(ref _subjectText, value);
+    }
+
+    public string DeviceUuidText
+    {
+        get => _deviceUuidText;
+        private set => SetProperty(ref _deviceUuidText, value);
+    }
+
+    public string ApprovalCapableText
+    {
+        get => _approvalCapableText;
+        private set => SetProperty(ref _approvalCapableText, value);
+    }
+
+    public string HostnameText
+    {
+        get => _hostnameText;
+        private set => SetProperty(ref _hostnameText, value);
+    }
+
+    public string LastSeenText
+    {
+        get => _lastSeenText;
+        private set => SetProperty(ref _lastSeenText, value);
+    }
+
+    public string LastApprovalText
+    {
+        get => _lastApprovalText;
+        private set => SetProperty(ref _lastApprovalText, value);
+    }
+
+    public string ApprovalIdleStatusText
+    {
+        get => _approvalIdleStatusText;
+        private set => SetProperty(ref _approvalIdleStatusText, value);
+    }
+
+    public string ActivityIdleStatusText
+    {
+        get => _activityIdleStatusText;
+        private set => SetProperty(ref _activityIdleStatusText, value);
+    }
+
+    public string ApprovalDisabledReasonText
+    {
+        get => _approvalDisabledReasonText;
+        private set => SetProperty(ref _approvalDisabledReasonText, value);
+    }
+
+    public string DeviceErrorText
+    {
+        get => _deviceErrorText;
+        private set => SetProperty(ref _deviceErrorText, value);
+    }
+
+    public string DeviceHintText
+    {
+        get => _deviceHintText;
+        private set => SetProperty(ref _deviceHintText, value);
+    }
+
+    public string TrustStateText
+    {
+        get => _trustStateText;
+        private set => SetProperty(ref _trustStateText, value);
+    }
+
+    public string TrustResultText
+    {
+        get => _trustResultText;
+        private set => SetProperty(ref _trustResultText, value);
+    }
+
+    public string BundleText
+    {
+        get => _bundleText;
+        private set => SetProperty(ref _bundleText, value);
+    }
+
+    public string KrlText
+    {
+        get => _krlText;
+        private set => SetProperty(ref _krlText, value);
+    }
+
+    public string CaKeyFingerprintsText
+    {
+        get => _caKeyFingerprintsText;
+        private set => SetProperty(ref _caKeyFingerprintsText, value);
+    }
+
+    public string LastRefreshedText
+    {
+        get => _lastRefreshedText;
+        private set => SetProperty(ref _lastRefreshedText, value);
+    }
+
+    public async Task RefreshAsync(CancellationToken cancellationToken = default)
+    {
+        IsLoading = true;
+        try
+        {
+            ResetForRefresh();
+
+            DaemonStatus daemon;
+            try
+            {
+                daemon = await _client.CallAsync<DaemonStatus>("daemon.status", null, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (DaemonRpcException ex)
+            {
+                ShowDaemonUnavailable(ex);
+                LastRefreshedText = FormatTimestamp(_utcNow());
+                return;
+            }
+
+            OsUserText = $"{_osUserName} (uid {daemon.Uid})";
+            DaemonStateText = "Running";
+            DaemonDetailText =
+                $"{daemon.Version} · contract {daemon.ContractVersion} · pid {daemon.Pid} · socket {daemon.Socket}" +
+                $"\nconfig: {daemon.ConfigPath}" +
+                $"\nstate: {daemon.StateDir}";
+            ContractWarningText = CheckContractCompatibility(daemon.ContractVersion);
+
+            await Task.WhenAll(
+                LoadDeviceAsync(cancellationToken),
+                LoadTrustAsync(cancellationToken)).ConfigureAwait(false);
+
+            LastRefreshedText = FormatTimestamp(_utcNow());
+        }
+        finally
+        {
+            IsLoading = false;
+        }
+    }
+
+    private void ResetForRefresh()
+    {
+        DaemonStateText = "Loading";
+        DaemonDetailText = "";
+        ContractWarningText = "";
+        OsUserText = $"{_osUserName} (uid unknown)";
+        DeviceStateText = "Loading";
+        ResetDeviceFields();
+        DeviceErrorText = "";
+        DeviceHintText = "";
+        TrustStateText = "Loading";
+        TrustResultText = "";
+        BundleText = EmptyValue;
+        KrlText = EmptyValue;
+        CaKeyFingerprintsText = EmptyValue;
+        LastRefreshedText = EmptyValue;
+    }
+
+    private void ShowDaemonUnavailable(DaemonRpcException ex)
+    {
+        var transportDown = ex.Kind is DaemonErrorKind.ConnectionFailed or DaemonErrorKind.Timeout or DaemonErrorKind.Disconnected;
+        DaemonStateText = transportDown ? "Unavailable" : "Error";
+        DaemonDetailText = ex.Kind switch
+        {
+            DaemonErrorKind.ConnectionFailed =>
+                $"Daemon unavailable: {ex.Message}. Start it with: systemctl --user start ssh-ca-daemon.service",
+            DaemonErrorKind.Timeout =>
+                $"Daemon timed out: {ex.Message}. Check: systemctl --user status ssh-ca-daemon.service",
+            DaemonErrorKind.Disconnected =>
+                $"Daemon disconnected: {ex.Message}. Check: systemctl --user status ssh-ca-daemon.service",
+            DaemonErrorKind.Configuration =>
+                $"Configuration error: {ex.Message}",
+            _ => DescribeRpcFailure("Daemon", ex),
+        };
+        DeviceStateText = transportDown ? "Unavailable" : "Error";
+        ResetDeviceFields();
+        TrustStateText = transportDown ? "Unavailable" : "Error";
+        ResetTrustFields();
+        if (!transportDown && ex.Kind is not DaemonErrorKind.Configuration)
+        {
+            DeviceErrorText = DaemonDetailText;
+            TrustResultText = DaemonDetailText;
+        }
+    }
+
+    private async Task LoadDeviceAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var status = await _client.CallAsync<DeviceStatus>("device.status", null, cancellationToken)
+                .ConfigureAwait(false);
+            DeviceStateText = "Registered";
+            DeviceErrorText = "";
+            DeviceHintText = "";
+            SubjectText = string.IsNullOrWhiteSpace(status.SubjectAccount)
+                ? status.SubjectUuid
+                : $"{status.SubjectAccount} ({status.SubjectUuid})";
+            DeviceUuidText = ValueOrEmpty(status.DeviceUuid);
+            ApprovalCapableText = status.ApprovalCapable ? "Yes" : "No";
+            HostnameText = ValueOrEmpty(status.Hostname);
+            LastSeenText = FormatTimestamp(status.LastSeenAt);
+            LastApprovalText = FormatTimestamp(status.LastApprovalAt);
+            ApprovalIdleStatusText = FormatAssessment(status.ApprovalIdle);
+            ActivityIdleStatusText = FormatAssessment(status.ActivityIdle);
+            ApprovalDisabledReasonText = status.ApprovalDisabledReason ?? "";
+        }
+        catch (DaemonRpcException ex) when (IsUnregistered(ex))
+        {
+            DeviceStateText = "Not registered";
+            ResetDeviceFields();
+            DeviceErrorText = "";
+            DeviceHintText = "This OS user is not enrolled. Run: ssh-ca enroll --token-file <token-file>";
+        }
+        catch (DaemonRpcException ex)
+        {
+            DeviceStateText = "Error";
+            ResetDeviceFields();
+            DeviceHintText = "";
+            DeviceErrorText = DescribeRpcFailure("Device status", ex);
+        }
+    }
+
+    private async Task LoadTrustAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await _client.CallAsync<TrustStatusResult>("trust.status", null, cancellationToken)
+                .ConfigureAwait(false);
+            if (!result.Available)
+            {
+                TrustStateText = "Unavailable";
+                TrustResultText = string.IsNullOrWhiteSpace(result.Reason)
+                    ? "Trust status has not been written yet."
+                    : result.Reason;
+                ResetTrustFields();
+                return;
+            }
+            if (result.Status is null)
+            {
+                TrustStateText = "Error";
+                TrustResultText = "Protocol error: trust.status reported available without status.";
+                ResetTrustFields();
+                return;
+            }
+
+            var status = result.Status;
+            TrustStateText = "Available";
+            TrustResultText = string.IsNullOrWhiteSpace(status.Error)
+                ? $"{status.Result} · synced {FormatTimestamp(status.SyncedAt)}"
+                : $"{status.Result} · synced {FormatTimestamp(status.SyncedAt)} · {status.Error}";
+            BundleText = $"version {status.BundleVersion} · etag {FormatEtag(status.BundleEtag)}";
+            KrlText = $"version {status.KrlVersion} · etag {FormatEtag(status.KrlEtag)}";
+            CaKeyFingerprintsText = status.KeyFingerprints.Count == 0
+                ? "None"
+                : string.Join(
+                    "\n",
+                    status.KeyFingerprints.Select(key => $"{key.KeyId} {key.FingerprintSha256}"));
+        }
+        catch (DaemonRpcException ex)
+        {
+            TrustStateText = "Error";
+            TrustResultText = DescribeRpcFailure("Trust status", ex);
+            ResetTrustFields();
+        }
+    }
+
+    private void ResetDeviceFields()
+    {
+        SubjectText = EmptyValue;
+        DeviceUuidText = EmptyValue;
+        ApprovalCapableText = EmptyValue;
+        HostnameText = EmptyValue;
+        LastSeenText = EmptyValue;
+        LastApprovalText = EmptyValue;
+        ApprovalIdleStatusText = EmptyValue;
+        ActivityIdleStatusText = EmptyValue;
+        ApprovalDisabledReasonText = "";
+    }
+
+    private void ResetTrustFields()
+    {
+        BundleText = EmptyValue;
+        KrlText = EmptyValue;
+        CaKeyFingerprintsText = EmptyValue;
+    }
+
+    private static bool IsUnregistered(DaemonRpcException ex) =>
+        ex.Kind == DaemonErrorKind.Rpc &&
+        (ex.RpcCode == -32000 || ex.RpcCode == -32004) &&
+        ex.Message.Contains("not enrolled", StringComparison.OrdinalIgnoreCase);
+
+    private static string DescribeRpcFailure(string operation, DaemonRpcException ex)
+    {
+        if (ex.Kind != DaemonErrorKind.Rpc)
+        {
+            return ex.Kind switch
+            {
+                DaemonErrorKind.ConnectionFailed => $"{operation}: daemon unavailable: {ex.Message}",
+                DaemonErrorKind.Timeout => $"{operation}: daemon timed out: {ex.Message}",
+                DaemonErrorKind.Disconnected => $"{operation}: daemon disconnected: {ex.Message}",
+                DaemonErrorKind.Protocol => $"{operation}: protocol error: {ex.Message}",
+                DaemonErrorKind.Configuration => $"{operation}: configuration error: {ex.Message}",
+                _ => $"{operation}: {ex.Message}",
+            };
+        }
+        return ex.RpcErrorKind switch
+        {
+            DaemonRpcErrorKind.Unauthorized => $"Authorization error (401): {ex.Message}",
+            DaemonRpcErrorKind.Forbidden => $"Access denied (403): {ex.Message}",
+            DaemonRpcErrorKind.NotFound => $"Device not found (404): {ex.Message}",
+            DaemonRpcErrorKind.InvalidParams => $"Invalid request (invalid parameters): {ex.Message}",
+            DaemonRpcErrorKind.MethodNotFound => $"Unsupported daemon method: {ex.Message}",
+            DaemonRpcErrorKind.Unavailable => $"Daemon error: {ex.Message}",
+            _ => $"Daemon RPC error ({ex.RpcCode}): {ex.Message}",
+        };
+    }
+
+    private static string CheckContractCompatibility(string contractVersion)
+    {
+        if (string.IsNullOrWhiteSpace(contractVersion))
+        {
+            return "Daemon did not report a contract version; some fields may be unavailable.";
+        }
+        var normalized = contractVersion.Trim();
+        if (normalized.StartsWith('v'))
+        {
+            normalized = normalized[1..];
+        }
+        var parts = normalized.Split('.');
+        if (parts.Length == 0 || !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var major))
+        {
+            return $"Unsupported daemon contract version '{contractVersion}' (this GUI supports v1.x).";
+        }
+        return major == 1
+            ? ""
+            : $"Unsupported daemon contract version '{contractVersion}' (this GUI supports v1.x).";
+    }
+
+    private static string FormatAssessment(ThresholdAssessment? assessment)
+    {
+        if (assessment is null)
+        {
+            return EmptyValue;
+        }
+        var level = string.IsNullOrWhiteSpace(assessment.Level) ? "UNKNOWN" : assessment.Level;
+        var threshold = FormatThreshold(assessment.ThresholdSeconds);
+        var builder = new System.Text.StringBuilder();
+        builder.Append(level);
+        builder.Append(" (").Append(threshold).Append(" threshold");
+        builder.Append(", deadline ").Append(FormatTimestamp(assessment.Deadline));
+        if (assessment.Expired)
+        {
+            builder.Append(", expired");
+        }
+        else
+        {
+            builder.Append(", remaining ").Append(FormatRemaining(assessment.RemainingSeconds));
+        }
+        if (assessment.UsedCreatedAtFallback || assessment.LastObservedAtUnknown)
+        {
+            builder.Append(", created_at fallback");
+        }
+        builder.Append(')');
+        return builder.ToString();
+    }
+
+    private static string FormatThreshold(int seconds)
+    {
+        if (seconds <= 0)
+        {
+            return "unknown";
+        }
+        if (seconds % 86400 == 0)
+        {
+            return $"{seconds / 86400}-day";
+        }
+        if (seconds % 3600 == 0)
+        {
+            return $"{seconds / 3600}-hour";
+        }
+        if (seconds % 60 == 0)
+        {
+            return $"{seconds / 60}-minute";
+        }
+        return $"{seconds}-second";
+    }
+
+    private static string FormatRemaining(long seconds)
+    {
+        if (seconds <= 0)
+        {
+            return "0s";
+        }
+        var duration = TimeSpan.FromSeconds(seconds);
+        return duration.Days > 0
+            ? $"{duration.Days}d {duration.Hours}h"
+            : $"{duration.Hours}h {duration.Minutes}m";
+    }
+
+    private static string FormatTimestamp(DateTimeOffset timestamp) =>
+        timestamp.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture);
+
+    private static string FormatTimestamp(DateTimeOffset? timestamp) =>
+        timestamp is null ? EmptyValue : FormatTimestamp(timestamp.Value);
+
+    private static string FormatEtag(string? etag) =>
+        string.IsNullOrWhiteSpace(etag) ? "none" : etag;
+
+    private static string ValueOrEmpty(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? EmptyValue : value;
+
+    private void SetProperty<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+        {
+            return;
+        }
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+}

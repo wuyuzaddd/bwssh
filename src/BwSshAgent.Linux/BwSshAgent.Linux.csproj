@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Standalone Linux GUI. Do not reference BwSshAgent.Core (Windows-only). -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <SupportedOSPlatformVersion></SupportedOSPlatformVersion>
+    <TargetPlatformMinVersion></TargetPlatformMinVersion>
+    <RootNamespace>BwSshAgent.Linux</RootNamespace>
+    <AssemblyName>BwSshAgent.Linux</AssemblyName>
+    <ApplicationManifest></ApplicationManifest>
+    <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
+    <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="BwSshAgent.Linux.Tests" />
+  </ItemGroup>
+</Project>

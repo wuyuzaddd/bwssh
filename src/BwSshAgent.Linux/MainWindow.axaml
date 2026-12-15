@@ -1,0 +1,89 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="BwSshAgent.Linux.MainWindow"
+        Title="bwssh Linux — ssh-ca status"
+        Width="900"
+        Height="780"
+        MinWidth="620"
+        MinHeight="480">
+  <DockPanel LastChildFill="True">
+    <Border DockPanel.Dock="Top" Padding="20,14" Background="#1F2937">
+      <DockPanel LastChildFill="True">
+        <Button DockPanel.Dock="Right" Content="Refresh" Click="OnRefreshClick" />
+        <StackPanel>
+          <TextBlock Text="bwssh Linux · ssh-ca status" FontSize="20" FontWeight="SemiBold" Foreground="White" />
+          <TextBlock Text="Read-only status from the per-OS-user ssh-ca daemon (Unix socket JSON-RPC)."
+                     Foreground="#D1D5DB" TextWrapping="Wrap" />
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <ScrollViewer Padding="20">
+      <StackPanel Spacing="14">
+        <Border Padding="14" CornerRadius="6" BorderThickness="1" BorderBrush="#D1D5DB">
+          <StackPanel Spacing="6">
+            <TextBlock Text="Daemon" FontSize="17" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding DaemonStateText}" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding DaemonDetailText}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding ContractWarningText}" Foreground="#B45309" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding SocketPath, StringFormat='Socket: {0}'}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding LastRefreshedText, StringFormat='Last refreshed: {0}'}" />
+          </StackPanel>
+        </Border>
+
+        <Border Padding="14" CornerRadius="6" BorderThickness="1" BorderBrush="#D1D5DB">
+          <StackPanel Spacing="6">
+            <TextBlock Text="OS user (uid)" FontSize="17" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding OsUserText}" TextWrapping="Wrap" />
+            <TextBlock Text="An OS user (uid) is the local Unix account; a Subject is the SSH CA identity." 
+                       Foreground="#6B7280" TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
+
+        <Border Padding="14" CornerRadius="6" BorderThickness="1" BorderBrush="#D1D5DB">
+          <StackPanel Spacing="6">
+            <TextBlock Text="Device" FontSize="17" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding DeviceStateText}" FontWeight="SemiBold" />
+            <Grid ColumnDefinitions="190,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="5">
+              <TextBlock Grid.Row="0" Grid.Column="0" Text="Subject" Foreground="#4B5563" />
+              <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding SubjectText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="1" Grid.Column="0" Text="device_uuid" Foreground="#4B5563" />
+              <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding DeviceUuidText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="2" Grid.Column="0" Text="approval_capable" Foreground="#4B5563" />
+              <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding ApprovalCapableText}" />
+              <TextBlock Grid.Row="3" Grid.Column="0" Text="Hostname" Foreground="#4B5563" />
+              <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding HostnameText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="4" Grid.Column="0" Text="Approval idle" Foreground="#4B5563" />
+              <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding ApprovalIdleStatusText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="5" Grid.Column="0" Text="Activity idle" Foreground="#4B5563" />
+              <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding ActivityIdleStatusText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="6" Grid.Column="0" Text="Last seen" Foreground="#4B5563" />
+              <TextBlock Grid.Row="6" Grid.Column="1" Text="{Binding LastSeenText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="7" Grid.Column="0" Text="Last approval" Foreground="#4B5563" />
+              <TextBlock Grid.Row="7" Grid.Column="1" Text="{Binding LastApprovalText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="8" Grid.Column="0" Text="Approval disabled" Foreground="#4B5563" />
+              <TextBlock Grid.Row="8" Grid.Column="1" Text="{Binding ApprovalDisabledReasonText}" TextWrapping="Wrap" />
+            </Grid>
+            <TextBlock Text="{Binding DeviceHintText}" Foreground="#1D4ED8" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding DeviceErrorText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
+
+        <Border Padding="14" CornerRadius="6" BorderThickness="1" BorderBrush="#D1D5DB">
+          <StackPanel Spacing="6">
+            <TextBlock Text="CA trust status" FontSize="17" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding TrustStateText}" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding TrustResultText}" TextWrapping="Wrap" />
+            <Grid ColumnDefinitions="190,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="5">
+              <TextBlock Grid.Row="0" Grid.Column="0" Text="CA bundle" Foreground="#4B5563" />
+              <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding BundleText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="1" Grid.Column="0" Text="CA public keys" Foreground="#4B5563" />
+              <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding CaKeyFingerprintsText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="2" Grid.Column="0" Text="KRL" Foreground="#4B5563" />
+              <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding KrlText}" TextWrapping="Wrap" />
+            </Grid>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</Window>
