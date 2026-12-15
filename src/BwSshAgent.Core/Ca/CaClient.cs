@@ -395,7 +395,7 @@ public sealed class CaClient : IDisposable
             HttpStatusCode.BadRequest => "The approval request was malformed (400): ",
             _ => $"The CA rejected the approval request ({(int)ex.StatusCode}): ",
         };
-        return new CaApprovalException(prefix + ex.Problem.Describe(), ex);
+        return new CaApprovalException(prefix + ex.Problem.Describe(), ex.Problem, ex.StatusCode, ex);
     }
 
     private static CaException ApprovalTransient(CaTransientException ex)

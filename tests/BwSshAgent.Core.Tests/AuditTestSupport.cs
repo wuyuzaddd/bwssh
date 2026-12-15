@@ -56,7 +56,10 @@ internal static class AuditTestSupport
 
 
     /// <summary>Builds a self-contained enrolled identity without the fake CA or ssh-keygen.</summary>
-    public static CaDeviceIdentity Identity(string? deviceUuid = null)
+    public static CaDeviceIdentity Identity(
+        string? deviceUuid = null,
+        string clientType = "WINDOWS_GUI",
+        bool approvalCapable = true)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=bwssh-device", key, HashAlgorithmName.SHA256);
@@ -68,10 +71,10 @@ internal static class AuditTestSupport
             DeviceUuid = uuid,
             Hostname = "win-alice-01",
             Platform = "WINDOWS",
-            ClientType = "WINDOWS_GUI",
+            ClientType = clientType,
             SubjectUuid = CaTestData.SubjectUuid,
             SubjectAccount = "alice@corp.example.com",
-            ApprovalCapable = true,
+            ApprovalCapable = approvalCapable,
             DeviceToken = "device-" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"),
             TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(8),
             RegisteredAt = DateTimeOffset.UtcNow,

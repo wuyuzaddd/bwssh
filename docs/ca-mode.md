@@ -231,8 +231,10 @@ CA 模式下，仅 `approval_capable=true` 的设备在导航栏显示“审批�
 
 - 列表：`GET /v1/approvals/pending`，按响应中的 `next_cursor` 取完整分页，并按 `poll_after_seconds`（1–60 秒）自动刷新；详情 `GET /v1/approvals/{request_id}` 按最新 `revision` 刷新。
 - 详情展示 Subject、Initiator、Target、TransportHop、App_Context/Source、principals、公钥算法与 SHA-256 指纹（不展示完整公钥/私钥）、risk、revision、到期时间、策略与 `remembered_authorization` 的 matched/scope。界面明确提示“永久批准 ≠ 永久证书”。
+- 审批路由：展示 `approver_device_uuid` 与 `approval_fallback_at`。未指定 Approver Device 时显示“默认自己批自己 / 待路由”；指定本机或其他 Approver Device 时显示对应 UUID。指定设备未响应时按服务端 `approval_fallback_at`（以 `server_time` 校准）倒计时，到期后显示 Approval Fallback 已开放，同一 Subject 的其他 GUI Client 可审批。
+- 非 GUI Client 或 `approval_capable=false` 的设备无法拉取待审批或提交决策，并显示明确错误；是否具备审批能力只由服务端注册结果决定。
 - 决策：`POST /v1/approvals/{request_id}/decision`，必须先通过 Windows Hello 本地门禁；请求固定携带 `approver.auth_method=WINDOWS_HELLO`、由已注册设备密钥对 UTF-8 `request_id + "\n" + decimal(expected_revision) + "\n" + decision` 的签名断言（base64）以及 `Idempotency-Key`。DENY 必须填写原因。客户端永远不发送 `LOCAL_GRANT`。
-- 409（revision 冲突/已被处理）会显示明确提示并刷新列表/详情；401/403/超时/无权限有独立提示。`approver_token_file`/`approver_token_env` 读取的短时 JWT 必须包含 `sub`、`device_uuid`、`amr=WINDOWS_HELLO`、`auth_time`、`aud`、`exp`，TTL ≤5 分钟并与设备 mTLS 证书指纹绑定；bwssh 不落盘、不写日志，也不提供 CA token 签发端点。
+- single-device 与双人审批强制完全由 CA 执行；客户端不发送也不解析 v1.4.0 不存在的 `required_approvals`/`single_device_mode` 字段，只展示服务端状态与错误。403（路由、fallback 未开放/禁用、跨 Subject、无权限）、409（revision 冲突/已被处理/重复审批）以及服务端拒绝的 single-device/双人规则都会显示明确提示；409 会刷新列表/详情。401/超时/无权限有独立提示。`approver_token_file`/`approver_token_env` 读取的短时 JWT 必须包含 `sub`、`device_uuid`、`amr=WINDOWS_HELLO`、`auth_time`、`aud`、`exp`，TTL ≤5 分钟并与设备 mTLS 证书指纹绑定；bwssh 不落盘、不写日志，也不提供 CA token 签发端点。
 - 审批/授权审计事件只由 CA 产生；客户端不伪造 `APPROVAL_*`，原有 Bitwarden 模式不受影响。
 
 ## 7. 故障排查

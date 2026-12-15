@@ -39,6 +39,7 @@ public sealed class CaApprovalService
     private IReadOnlyList<CaPendingApproval> _pending = [];
     private string? _nextCursor;
     private DateTimeOffset? _serverTime;
+    private DateTimeOffset _serverTimeSeenAt;
     private int _pollAfterSeconds = 5;
     private string? _lastError;
 
@@ -75,6 +76,15 @@ public sealed class CaApprovalService
     public IReadOnlyList<CaPendingApproval> Pending => _pending;
     public string? NextCursor => _nextCursor;
     public DateTimeOffset? ServerTime => _serverTime;
+
+    /// <summary>
+    /// Current time on the CA clock: the last <c>server_time</c> plus local elapsed time. Used only for
+    /// the Approval Fallback countdown; the CA still enforces the fallback window.
+    /// </summary>
+    public DateTimeOffset ServerAlignedNow => _serverTime is { } serverTime
+        ? serverTime + (_time.GetUtcNow() - _serverTimeSeenAt)
+        : _time.GetUtcNow();
+
     public int PollAfterSeconds => _pollAfterSeconds;
     public string? LastError => _lastError;
 
@@ -126,6 +136,7 @@ public sealed class CaApprovalService
             _pending = items;
             _nextCursor = null;
             _serverTime = serverTime;
+            _serverTimeSeenAt = _time.GetUtcNow();
             _pollAfterSeconds = poll;
             _lastError = null;
             Changed?.Invoke();
@@ -312,9 +323,17 @@ public sealed class CaApprovalService
         var identity = _identityLoader()
             ?? throw new CaApprovalException(
                 "This device is not enrolled. Re-enroll it before using the approval inbox.");
+        if (!CaApprovalClientTypes.IsGui(identity.ClientType))
+        {
+            throw new CaApprovalCapabilityException(
+                $"Client type {identity.ClientType} cannot fetch or decide approvals; only a GUI Client may approve.",
+                nonGui: true);
+        }
         if (!identity.ApprovalCapable)
         {
-            throw new CaApprovalException("This device is not approval-capable.");
+            throw new CaApprovalCapabilityException(
+                "This device is not approval-capable (approval_capable=false); it cannot fetch or decide approvals.",
+                nonGui: false);
         }
         var token = await _tokenProvider.GetTokenAsync(identity, ct).ConfigureAwait(false);
         ValidateToken(token, identity);
@@ -377,6 +396,12 @@ public static class CaApprovalErrors
 {
     public static string Describe(Exception ex) => ex switch
     {
+        CaApprovalConflictException conflict when IsSingleDevice(conflict.Problem?.Detail) =>
+            L.T("Single-Device Mode 仅允许 1 名审批人（409）：", "Single-Device Mode allows exactly one approver (409): ") +
+            (conflict.Problem?.Describe() ?? conflict.Message),
+        CaApprovalConflictException conflict when IsTwoPerson(conflict.Problem?.Detail) =>
+            L.T("双人审批未满足（409）：", "Two-person approval is not satisfied (409): ") +
+            (conflict.Problem?.Describe() ?? conflict.Message),
         CaApprovalConflictException conflict when conflict.AlreadyDecided =>
             L.T("该申请已被处理或过期（409），列表已刷新。",
                 "This request was already decided or expired (409); the inbox was refreshed."),
@@ -386,13 +411,39 @@ public static class CaApprovalErrors
         CaApprovalAuthorizationException { Unauthorized: true } =>
             L.T("审批令牌无效或已过期（401），请重新获取短时审批令牌。",
                 "The approver token was rejected or expired (401); obtain a fresh short-lived token."),
+        CaApprovalAuthorizationException { Forbidden: true } auth when IsSingleDevice(auth.Problem?.Detail) =>
+            L.T("Single-Device Mode 仅允许 1 名审批人（403）：", "Single-Device Mode allows exactly one approver (403): ") +
+            (auth.Problem?.Describe() ?? auth.Message),
+        CaApprovalAuthorizationException { Forbidden: true } auth when IsTwoPerson(auth.Problem?.Detail) =>
+            L.T("双人审批未满足（403）：", "Two-person approval is not satisfied (403): ") +
+            (auth.Problem?.Describe() ?? auth.Message),
+        CaApprovalAuthorizationException { Forbidden: true } auth when IsRouting(auth.Problem?.Detail) =>
+            L.T("审批路由或资格被拒绝（403）：", "Approval routing or eligibility was denied (403): ") +
+            (auth.Problem?.Describe() ?? auth.Message),
         CaApprovalAuthorizationException { Forbidden: true } auth =>
             L.T("没有审批权限或断言被拒绝（403）：", "Approval is not permitted (403): ") +
             (auth.Problem?.Describe() ?? auth.Message),
+        CaApprovalCapabilityException { NonGui: true } =>
+            L.T("只有 GUI Client 可以拉取或决策审批；本设备不是 GUI Client。",
+                "Only a GUI Client can fetch or decide approvals; this device is not a GUI Client."),
+        CaApprovalCapabilityException =>
+            L.T("本设备不是支持审批的设备（approval_capable=false），无法拉取或决策审批。",
+                "This device is not approval-capable (approval_capable=false); it cannot fetch or decide approvals."),
         CaApprovalTimeoutException =>
             L.T("审批请求超时或 CA 不可达，请刷新后重试。",
                 "The approval request timed out or the CA was unreachable; refresh and retry."),
         CaApprovalGateException gate => gate.Message,
+        CaApprovalException approval when IsSingleDevice(approval.Problem?.Detail) =>
+            L.T("Single-Device Mode 仅允许 1 名审批人；服务端拒绝：",
+                "Single-Device Mode allows exactly one approver; the CA rejected: ") +
+            (approval.Problem?.Describe() ?? approval.Message),
+        CaApprovalException approval when IsTwoPerson(approval.Problem?.Detail) =>
+            L.T("双人审批未满足（需要不同 Subject，且至少一人非发起人）；服务端拒绝：",
+                "Two-person approval is not satisfied (distinct Subjects and at least one non-initiator required); the CA rejected: ") +
+            (approval.Problem?.Describe() ?? approval.Message),
+        CaApprovalException approval when IsRouting(approval.Problem?.Detail) =>
+            L.T("审批路由或资格被拒绝：", "Approval routing or eligibility was denied: ") +
+            (approval.Problem?.Describe() ?? approval.Message),
         CaApprovalException approval => approval.Message,
         CaTransientException transient => L.T("CA 暂时不可用：", "The CA is temporarily unavailable: ") + transient.Message,
         CaAuthenticationException auth =>
@@ -403,4 +454,31 @@ public static class CaApprovalErrors
         CaException ca => ca.Message,
         _ => L.T("审批操作失败。", "The approval operation failed."),
     };
+
+    private static bool IsSingleDevice(string? detail) =>
+        detail != null &&
+        (detail.Contains("single-device", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("single_device", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsTwoPerson(string? detail) =>
+        detail != null &&
+        (detail.Contains("second approver", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("two-person", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("non-initiator", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("different subject", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsRouting(string? detail) =>
+        detail != null &&
+        (detail.Contains("routing", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("routed", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("fallback", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("exclusive approval window", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("approval is routed", StringComparison.OrdinalIgnoreCase) ||
+         detail.Contains("first approval must come", StringComparison.OrdinalIgnoreCase));
+}
+
+internal static class CaApprovalClientTypes
+{
+    public static bool IsGui(string? clientType) =>
+        clientType is "WINDOWS_GUI" or "LINUX_GUI" or "ANDROID_GUI";
 }

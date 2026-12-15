@@ -66,6 +66,8 @@
                             <TextBlock x:Name="PublicKeyText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             <TextBlock x:Name="RiskText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             <TextBlock x:Name="RevisionText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                            <TextBlock x:Name="RoutingText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                            <TextBlock x:Name="FallbackText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             <TextBlock x:Name="TimingText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             <TextBlock x:Name="PolicyText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                             <TextBlock x:Name="RememberedText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
