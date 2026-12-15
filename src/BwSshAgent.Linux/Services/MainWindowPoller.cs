@@ -178,16 +178,29 @@ public sealed class MainWindowPoller
             {
                 return;
             }
-            await _viewModel.RefreshAsync(cancellationToken).ConfigureAwait(false);
+            var initialOk = await PollSafelyAsync(_viewModel.RefreshAsync, cancellationToken).ConfigureAwait(false);
             if (cancellationToken.IsCancellationRequested || IsClosed)
             {
                 return;
             }
 
-            var statusNext = _now() + _statusInterval;
-            var approvalNext = _now() + ApprovalInterval();
             var statusBackoff = _initialBackoff;
             var approvalBackoff = _initialBackoff;
+            var initialNow = _now();
+            DateTimeOffset statusNext;
+            DateTimeOffset approvalNext;
+            if (initialOk)
+            {
+                statusNext = initialNow + _statusInterval;
+                approvalNext = initialNow + ApprovalInterval();
+            }
+            else
+            {
+                statusNext = initialNow + statusBackoff;
+                statusBackoff = NextBackoff(statusBackoff);
+                approvalNext = initialNow + approvalBackoff;
+                approvalBackoff = NextBackoff(approvalBackoff);
+            }
 
             while (!cancellationToken.IsCancellationRequested && !IsClosed)
             {
@@ -343,7 +356,7 @@ public sealed class MainWindowPoller
         {
             return await poll(cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }

@@ -74,7 +74,11 @@ public sealed class LocalGrantViewModel : ViewModelBase
     private readonly PamReauthService _pam;
     private readonly Func<DateTimeOffset> _utcNow;
     private readonly SemaphoreSlim _actionGate = new(1, 1);
+    private readonly object _loadStateGate = new();
 
+    private int _activeLoads;
+    private int _mutationVersion;
+    private int _loadVersion;
     private bool _isLoading;
     private bool _isActionBusy;
     private string _stateText = "Loading";
@@ -290,26 +294,33 @@ public sealed class LocalGrantViewModel : ViewModelBase
 
     public void SetDeviceRevocationHint(bool revoked, bool approvalRevoked, string? reason) => Ui.Invoke(() =>
     {
+        string nextHint;
         if (revoked)
         {
             var suffix = string.IsNullOrWhiteSpace(reason) ? "" : $" Reason: {reason}.";
-            DeviceInvalidationHintText =
+            nextHint =
                 "Device revoked: LocalGrants cleared and auto-sign disabled. Re-enroll and re-enable with PAM re-authentication." + suffix;
         }
         else if (approvalRevoked)
         {
             var suffix = string.IsNullOrWhiteSpace(reason) ? "" : $" Reason: {reason}.";
-            DeviceInvalidationHintText =
+            nextHint =
                 "Approval capability revoked: LocalGrants cleared and auto-sign disabled. Ask the CA to reassign this device, then re-authenticate." + suffix;
         }
         else
         {
-            DeviceInvalidationHintText = "";
+            nextHint = "";
+        }
+        if (!string.Equals(nextHint, DeviceInvalidationHintText, StringComparison.Ordinal))
+        {
+            BumpMutationVersion();
+            DeviceInvalidationHintText = nextHint;
         }
     });
 
     public void ResetState() => Ui.Invoke(() =>
     {
+        InvalidateLoads();
         ErrorText = "";
         StatusMessageText = "";
         LastActionText = "";
@@ -327,16 +338,21 @@ public sealed class LocalGrantViewModel : ViewModelBase
         StateText = "Loading";
     });
 
-    public void SetUnavailable(string stateText, string? errorText = null) => Ui.Invoke(() =>
+    public void SetUnavailable(string stateText, string? errorText = null)
     {
-        Grants.Clear();
-        StateText = stateText;
-        ErrorText = errorText ?? "";
-    });
+        InvalidateLoads();
+        Ui.Invoke(() =>
+        {
+            Grants.Clear();
+            SelectedGrant = null;
+            StateText = stateText;
+            ErrorText = errorText ?? "";
+        });
+    }
 
     public async Task<bool> RefreshAsync(CancellationToken cancellationToken = default)
     {
-        await Ui.InvokeAsync(() => IsLoading = true).ConfigureAwait(false);
+        var token = BeginLoad();
         try
         {
             var list = await _client.CallAsync<LocalGrantListResult>("localgrant.list", new { }, cancellationToken)
@@ -346,6 +362,10 @@ public sealed class LocalGrantViewModel : ViewModelBase
 
             await Ui.InvokeAsync(() =>
             {
+                if (!IsCurrent(token))
+                {
+                    return;
+                }
                 Grants.Clear();
                 SelectedGrant = null;
                 foreach (var grant in list.Grants)
@@ -361,16 +381,22 @@ public sealed class LocalGrantViewModel : ViewModelBase
         catch (DaemonRpcException ex)
         {
             var message = DescribeLocalGrantError("LocalGrant refresh", ex);
+            var stale = false;
             await Ui.InvokeAsync(() =>
             {
+                if (!IsCurrent(token))
+                {
+                    stale = true;
+                    return;
+                }
                 StateText = "Error";
                 ErrorText = message;
             }).ConfigureAwait(false);
-            return false;
+            return stale;
         }
         finally
         {
-            await Ui.InvokeAsync(() => IsLoading = false).ConfigureAwait(false);
+            EndLoad();
         }
     }
 
@@ -381,7 +407,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
     /// </summary>
     public async Task<bool> PollStatusAsync(CancellationToken cancellationToken = default)
     {
-        await Ui.InvokeAsync(() => IsLoading = true).ConfigureAwait(false);
+        var token = BeginLoad();
         try
         {
             var statusResult = await _client.CallAsync<LocalGrantStatusResult>(
@@ -391,6 +417,10 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 .ConfigureAwait(false);
             await Ui.InvokeAsync(() =>
             {
+                if (!IsCurrent(token))
+                {
+                    return;
+                }
                 ApplyStatus(statusResult.Status);
                 var now = statusResult.Now == default ? _utcNow() : statusResult.Now;
                 for (var i = Grants.Count - 1; i >= 0; i--)
@@ -418,16 +448,22 @@ public sealed class LocalGrantViewModel : ViewModelBase
         catch (DaemonRpcException ex)
         {
             var message = DescribeLocalGrantError("LocalGrant status poll", ex);
+            var stale = false;
             await Ui.InvokeAsync(() =>
             {
+                if (!IsCurrent(token))
+                {
+                    stale = true;
+                    return;
+                }
                 StateText = "Error";
                 ErrorText = message;
             }).ConfigureAwait(false);
-            return false;
+            return stale;
         }
         finally
         {
-            await Ui.InvokeAsync(() => IsLoading = false).ConfigureAwait(false);
+            EndLoad();
         }
     }
 
@@ -439,7 +475,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
             await Ui.InvokeAsync(() => ErrorText = "A grant_id is required.").ConfigureAwait(false);
             return false;
         }
-        await Ui.InvokeAsync(() => IsLoading = true).ConfigureAwait(false);
+        var token = BeginLoad();
         try
         {
             var result = await _client.CallAsync<LocalGrantStatusResult>(
@@ -449,8 +485,14 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 .ConfigureAwait(false);
             var found = result.Grant is not null;
             var error = found ? "" : "LocalGrant not found or expired.";
+            var stale = false;
             await Ui.InvokeAsync(() =>
             {
+                if (!IsCurrent(token))
+                {
+                    stale = true;
+                    return;
+                }
                 ApplyStatus(result.Status);
                 if (!found)
                 {
@@ -460,13 +502,17 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 }
                 SelectedGrant = new LocalGrantItemViewModel(result.Grant!, result.Now);
             }).ConfigureAwait(false);
-            return found;
+            return found && !stale;
         }
         catch (DaemonRpcException ex)
         {
             var message = DescribeLocalGrantError("LocalGrant get", ex);
             await Ui.InvokeAsync(() =>
             {
+                if (!IsCurrent(token))
+                {
+                    return;
+                }
                 SelectedGrant = null;
                 ErrorText = message;
             }).ConfigureAwait(false);
@@ -474,8 +520,54 @@ public sealed class LocalGrantViewModel : ViewModelBase
         }
         finally
         {
-            await Ui.InvokeAsync(() => IsLoading = false).ConfigureAwait(false);
+            EndLoad();
         }
+    }
+
+    private readonly record struct LoadToken(int MutationVersion, int LoadVersion);
+
+    private LoadToken BeginLoad()
+    {
+        var token = new LoadToken(
+            Volatile.Read(ref _mutationVersion),
+            Interlocked.Increment(ref _loadVersion));
+        lock (_loadStateGate)
+        {
+            _activeLoads++;
+            if (_activeLoads == 1)
+            {
+                Ui.Invoke(() => IsLoading = true);
+            }
+        }
+        return token;
+    }
+
+    private void EndLoad()
+    {
+        lock (_loadStateGate)
+        {
+            if (_activeLoads <= 0)
+            {
+                return;
+            }
+            _activeLoads--;
+            if (_activeLoads == 0)
+            {
+                Ui.Invoke(() => IsLoading = false);
+            }
+        }
+    }
+
+    private bool IsCurrent(LoadToken token) =>
+        Volatile.Read(ref _mutationVersion) == token.MutationVersion &&
+        Volatile.Read(ref _loadVersion) == token.LoadVersion;
+
+    private void BumpMutationVersion() => Interlocked.Increment(ref _mutationVersion);
+
+    private void InvalidateLoads()
+    {
+        Interlocked.Increment(ref _mutationVersion);
+        Interlocked.Increment(ref _loadVersion);
     }
 
     private void ApplyStatus(LocalGrantStatus status)
@@ -569,6 +661,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 ErrorText = "Another LocalGrant action is already in progress.").ConfigureAwait(false);
             return false;
         }
+        BumpMutationVersion();
         try
         {
             await Ui.InvokeAsync(() => IsActionBusy = true).ConfigureAwait(false);
@@ -591,6 +684,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 return false;
             }
 
+            BumpMutationVersion();
             var method = reenable ? "localgrant.reenable" : "localgrant.enable";
             await Ui.InvokeAsync(() => StatusMessageText = reenable
                 ? "Re-enabling LocalGrant auto-sign…"
@@ -627,6 +721,10 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 }).ConfigureAwait(false);
                 Notify("LocalGrant auto-sign failed", ErrorText, NotificationSeverity.Error);
                 return false;
+            }
+            finally
+            {
+                BumpMutationVersion();
             }
         }
         catch (OperationCanceledException)
@@ -668,6 +766,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 ErrorText = "Another LocalGrant action is already in progress.").ConfigureAwait(false);
             return false;
         }
+        BumpMutationVersion();
         try
         {
             await Ui.InvokeAsync(() => IsActionBusy = true).ConfigureAwait(false);
@@ -688,6 +787,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 return false;
             }
 
+            BumpMutationVersion();
             try
             {
                 var result = await _client.CallAsync<LocalGrantReauthResult>(
@@ -716,6 +816,10 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 }).ConfigureAwait(false);
                 Notify("LocalGrant re-authentication failed", ErrorText, NotificationSeverity.Error);
                 return false;
+            }
+            finally
+            {
+                BumpMutationVersion();
             }
         }
         catch (OperationCanceledException)
@@ -748,6 +852,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 ErrorText = "Another LocalGrant action is already in progress.").ConfigureAwait(false);
             return false;
         }
+        BumpMutationVersion();
         try
         {
             await Ui.InvokeAsync(() => IsActionBusy = true).ConfigureAwait(false);
@@ -764,6 +869,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 await Ui.InvokeAsync(() =>
                 {
                     Grants.Clear();
+                    SelectedGrant = null;
                     ApplyStatus(result.Status);
                     LastActionText =
                         $"Cleared {result.ClearedGrants} LocalGrant(s)" +
@@ -784,6 +890,10 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 }).ConfigureAwait(false);
                 Notify("LocalGrant clear failed", ErrorText, NotificationSeverity.Error);
                 return false;
+            }
+            finally
+            {
+                BumpMutationVersion();
             }
         }
         finally

@@ -541,6 +541,7 @@ public sealed class ApprovalViewModel : ViewModelBase
                 return false;
             }
 
+            Interlocked.Increment(ref _mutationVersion);
             await Ui.InvokeAsync(() => StatusMessageText = $"Submitting {decision} to the daemon…").ConfigureAwait(false);
             ApprovalDecisionResponse result;
             try
@@ -593,6 +594,10 @@ public sealed class ApprovalViewModel : ViewModelBase
                     }
                 }
                 return false;
+            }
+            finally
+            {
+                Interlocked.Increment(ref _mutationVersion);
             }
 
             await Ui.InvokeAsync(() =>
