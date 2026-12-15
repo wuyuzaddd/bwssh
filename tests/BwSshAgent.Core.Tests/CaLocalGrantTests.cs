@@ -37,6 +37,41 @@ public class CaLocalGrantTests
         }
     }
 
+    private sealed class ControlledReauthGate : ILocalGrantReauthGate
+    {
+        private readonly TaskCompletionSource<bool> _entered =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<DateTimeOffset> _result =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public bool Block { get; set; }
+        public Task Entered => _entered.Task;
+
+        public Task<DateTimeOffset> ReauthenticateAsync(string purpose, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Block)
+            {
+                return Task.FromResult(DateTimeOffset.UtcNow);
+            }
+            _entered.TrySetResult(true);
+            return _result.Task;
+        }
+
+        public void Complete() => _result.TrySetResult(DateTimeOffset.UtcNow);
+    }
+
+    private static (CaTempDirectory Dir, LocalGrantService Service, LocalGrantStore Store) CreateRaceFixture(
+        ILocalGrantReauthGate gate)
+    {
+        var dir = new CaTempDirectory();
+        var time = new MutableTimeProvider();
+        var identity = AuditTestSupport.Identity();
+        var store = new LocalGrantStore(Path.Combine(dir.Path, "grants"), new TestSecretProtector(), time);
+        var service = new LocalGrantService(store, () => identity, gate, time);
+        return (dir, service, store);
+    }
+
     private sealed class ServiceFixture : IDisposable
     {
         public required CaTempDirectory Dir { get; init; }
@@ -343,6 +378,9 @@ public class CaLocalGrantTests
         Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
 
         fixture.Service.OnResumed();
+        Assert.True(fixture.Service.AutoSignEnabled);
+        Assert.Equal(0, fixture.Service.ActiveGrantCount);
+        Assert.False(File.Exists(fixture.Store.FilePath));
         Assert.True(fixture.Service.RequiresReauth);
         Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
         await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Resume);
@@ -369,6 +407,209 @@ public class CaLocalGrantTests
         Assert.False(fixture.Service.AutoSignEnabled);
         Assert.Equal(0, fixture.Service.ActiveGrantCount);
         Assert.Equal("device_revoked", fixture.Service.LastClearReason);
+    }
+
+    [Fact]
+    public async Task ClearTriggersPreserveOrDisableAutoSignBySemantics()
+    {
+        var keepAutoSign = new (string Name, Action<LocalGrantService> Clear)[]
+        {
+            ("lock", service => service.OnLocked()),
+            ("suspend", service => service.OnSuspended()),
+            ("unlock", service => service.OnUnlocked()),
+            ("resume", service => service.OnResumed()),
+            ("revoke", service => service.RevokeAllGrants()),
+        };
+        foreach (var (name, clear) in keepAutoSign)
+        {
+            using var fixture = ServiceFixture.Create();
+            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+            Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
+            clear(fixture.Service);
+            Assert.True(fixture.Service.AutoSignEnabled, name);
+            Assert.True(fixture.Service.RequiresReauth, name);
+            Assert.Equal(0, fixture.Service.ActiveGrantCount);
+            Assert.False(File.Exists(fixture.Store.FilePath), name);
+            Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
+            await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock);
+            Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
+        }
+
+        var disableAutoSign = new (string Name, Action<LocalGrantService> Clear)[]
+        {
+            ("disable_auto_sign", service => service.DisableAutoSign()),
+            ("logout", service => service.OnLoggedOut()),
+            ("device_revoked", service => service.OnDeviceRevoked()),
+        };
+        foreach (var (name, clear) in disableAutoSign)
+        {
+            using var fixture = ServiceFixture.Create();
+            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+            Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
+            clear(fixture.Service);
+            Assert.False(fixture.Service.AutoSignEnabled, name);
+            Assert.True(fixture.Service.RequiresReauth, name);
+            Assert.Equal(0, fixture.Service.ActiveGrantCount);
+            Assert.False(File.Exists(fixture.Store.FilePath), name);
+            Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
+            await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Manual);
+            Assert.False(fixture.Service.AutoSignEnabled, name);
+            Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
+        }
+    }
+
+    [Fact]
+    public async Task StoreClearFailureStillInvalidatesMemoryStateFailClosed()
+    {
+        var clears = new (string Name, Action<LocalGrantService> Clear, bool DisablesAutoSign, string Reason)[]
+        {
+            ("lock", service => service.OnLocked(), false, "lock"),
+            ("resume", service => service.OnResumed(), false, "resume"),
+            ("revoke", service => service.RevokeAllGrants(), false, "manual_revoke"),
+            ("logout", service => service.OnLoggedOut(), true, "logout"),
+            ("device_revoked", service => service.OnDeviceRevoked(), true, "device_revoked"),
+            ("disable_auto_sign", service => service.DisableAutoSign(), true, "disable_auto_sign"),
+        };
+        foreach (var (name, clear, disablesAutoSign, reason) in clears)
+        {
+            using var fixture = ServiceFixture.Create();
+            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+            Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
+            Assert.True(File.Exists(fixture.Store.FilePath));
+
+            using (new CaDeleteBlock(fixture.Store.FilePath))
+            {
+                Assert.Throws<CaConfigurationException>(() => clear(fixture.Service));
+            }
+
+            Assert.Equal(!disablesAutoSign, fixture.Service.AutoSignEnabled);
+            Assert.True(fixture.Service.RequiresReauth, name);
+            Assert.Equal(reason, fixture.Service.LastClearReason);
+            Assert.Equal(0, fixture.Service.ActiveGrantCount);
+            Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
+        }
+    }
+
+    [Fact]
+    public async Task ClearWhileEnableAutoSignAwaitsHelloPreventsStateOverride()
+    {
+        var clears = new (string Name, Action<LocalGrantService> Clear)[]
+        {
+            ("lock", service => service.OnLocked()),
+            ("suspend", service => service.OnSuspended()),
+            ("unlock", service => service.OnUnlocked()),
+            ("resume", service => service.OnResumed()),
+            ("revoke", service => service.RevokeAllGrants()),
+            ("logout", service => service.OnLoggedOut()),
+            ("device_revoked", service => service.OnDeviceRevoked()),
+            ("disable_auto_sign", service => service.DisableAutoSign()),
+        };
+        foreach (var (name, clear) in clears)
+        {
+            var gate = new ControlledReauthGate { Block = true };
+            var (dir, service, _) = CreateRaceFixture(gate);
+            try
+            {
+                var enable = service.EnableAutoSignAsync(confirmed: true, 15);
+                await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+                clear(service);
+                gate.Complete();
+                await Assert.ThrowsAsync<CaLocalGrantException>(() => enable);
+                Assert.False(service.AutoSignEnabled, name);
+                Assert.True(service.RequiresReauth, name);
+                Assert.Equal(0, service.ActiveGrantCount);
+            }
+            finally
+            {
+                service.Dispose();
+                dir.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ClearWhileReauthenticateAwaitsHelloPreventsStateOverride()
+    {
+        var clears = new (string Name, Action<LocalGrantService> Clear, bool KeepsAutoSign)[]
+        {
+            ("lock", service => service.OnLocked(), true),
+            ("suspend", service => service.OnSuspended(), true),
+            ("unlock", service => service.OnUnlocked(), true),
+            ("resume", service => service.OnResumed(), true),
+            ("revoke", service => service.RevokeAllGrants(), true),
+            ("logout", service => service.OnLoggedOut(), false),
+            ("device_revoked", service => service.OnDeviceRevoked(), false),
+            ("disable_auto_sign", service => service.DisableAutoSign(), false),
+        };
+        foreach (var (name, clear, keepsAutoSign) in clears)
+        {
+            var gate = new ControlledReauthGate();
+            var (dir, service, _) = CreateRaceFixture(gate);
+            try
+            {
+                var identity = AuditTestSupport.Identity();
+                var scope = new LocalGrantScope(
+                    identity.DeviceUuid, ProcessIdentity + "|race", CaTestData.TargetUuid, "deploy", Fingerprint);
+                await service.EnableAutoSignAsync(confirmed: true, 15);
+                service.OnLocked();
+                gate.Block = true;
+                var reauth = service.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock);
+                await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+                clear(service);
+                gate.Complete();
+                await Assert.ThrowsAsync<CaLocalGrantException>(() => reauth);
+                Assert.Equal(keepsAutoSign, service.AutoSignEnabled);
+                Assert.True(service.RequiresReauth, name);
+                Assert.Null(service.TryGetOrCreateAutoSignGrant(scope));
+            }
+            finally
+            {
+                service.Dispose();
+                dir.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DisposeWhileHelloAwaitsPreventsStateOverride()
+    {
+        var gate = new ControlledReauthGate { Block = true };
+        var (dir, service, _) = CreateRaceFixture(gate);
+        try
+        {
+            var enable = service.EnableAutoSignAsync(confirmed: true, 15);
+            await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+            service.Dispose();
+            gate.Complete();
+            await Assert.ThrowsAsync<CaLocalGrantException>(() => enable);
+            Assert.False(service.AutoSignEnabled);
+            Assert.True(service.RequiresReauth);
+        }
+        finally
+        {
+            service.Dispose();
+            dir.Dispose();
+        }
+
+        var reauthGate = new ControlledReauthGate();
+        var (reauthDir, reauthService, _) = CreateRaceFixture(reauthGate);
+        try
+        {
+            await reauthService.EnableAutoSignAsync(confirmed: true, 15);
+            reauthService.OnLocked();
+            reauthGate.Block = true;
+            var reauth = reauthService.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock);
+            await reauthGate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+            reauthService.Dispose();
+            reauthGate.Complete();
+            await Assert.ThrowsAsync<CaLocalGrantException>(() => reauth);
+            Assert.True(reauthService.RequiresReauth);
+        }
+        finally
+        {
+            reauthService.Dispose();
+            reauthDir.Dispose();
+        }
     }
 
     [Fact]

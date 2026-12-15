@@ -278,6 +278,7 @@ public sealed class LocalGrantService : IDisposable
     private int _ttlMinutes = CaLocalGrantRules.DefaultMinutes;
     private DateTimeOffset? _lastReauthenticatedAt;
     private string? _lastClearReason;
+    private int _clearEpoch;
     private bool _disposed;
 
     public LocalGrantService(
@@ -371,9 +372,11 @@ public sealed class LocalGrantService : IDisposable
         int ttlMinutes,
         CancellationToken ct = default)
     {
+        int epoch;
         lock (_gateLock)
         {
             ThrowIfDisposedLocked();
+            epoch = _clearEpoch;
         }
         CaLocalGrantRules.RequireMinutes(ttlMinutes);
         if (!confirmed)
@@ -395,7 +398,16 @@ public sealed class LocalGrantService : IDisposable
         }
         lock (_gateLock)
         {
-            ThrowIfDisposedLocked();
+            if (_disposed)
+            {
+                throw new CaLocalGrantException(
+                    "The LocalGrant service was disposed while Windows Hello re-authentication was in progress; auto-sign was not enabled.");
+            }
+            if (_clearEpoch != epoch)
+            {
+                throw new CaLocalGrantException(
+                    "LocalGrant state changed while Windows Hello re-authentication was in progress; auto-sign was not enabled.");
+            }
             _ttlMinutes = ttlMinutes;
             _autoSignEnabled = true;
             _reauthSatisfied = true;
@@ -409,9 +421,11 @@ public sealed class LocalGrantService : IDisposable
     /// <summary>Re-authenticates after unlock/resume/manual action without re-confirming every issuance.</summary>
     public async Task<DateTimeOffset> ReauthenticateAsync(string purpose, CancellationToken ct = default)
     {
+        int epoch;
         lock (_gateLock)
         {
             ThrowIfDisposedLocked();
+            epoch = _clearEpoch;
         }
         _ = _identityLoader()
             ?? throw new CaLocalGrantException("Enroll this device before re-authenticating LocalGrant.");
@@ -422,7 +436,16 @@ public sealed class LocalGrantService : IDisposable
         }
         lock (_gateLock)
         {
-            ThrowIfDisposedLocked();
+            if (_disposed)
+            {
+                throw new CaLocalGrantException(
+                    "The LocalGrant service was disposed while Windows Hello re-authentication was in progress; re-authentication was not applied.");
+            }
+            if (_clearEpoch != epoch)
+            {
+                throw new CaLocalGrantException(
+                    "LocalGrant state changed while Windows Hello re-authentication was in progress; re-authentication was not applied.");
+            }
             _reauthSatisfied = true;
             _lastReauthenticatedAt = authenticatedAt;
         }
@@ -434,10 +457,7 @@ public sealed class LocalGrantService : IDisposable
     {
         lock (_gateLock)
         {
-            _autoSignEnabled = false;
-            _reauthSatisfied = false;
-            _lastReauthenticatedAt = null;
-            _store.Clear();
+            ClearGrantsLocked("disable_auto_sign", disableAutoSign: true);
         }
         Changed?.Invoke();
     }
@@ -447,9 +467,7 @@ public sealed class LocalGrantService : IDisposable
     {
         lock (_gateLock)
         {
-            _store.Clear();
-            _reauthSatisfied = false;
-            _lastClearReason = "manual_revoke";
+            ClearGrantsLocked("manual_revoke", disableAutoSign: false);
         }
         Changed?.Invoke();
     }
@@ -461,9 +479,7 @@ public sealed class LocalGrantService : IDisposable
     {
         lock (_gateLock)
         {
-            _store.Clear();
-            _reauthSatisfied = false;
-            _lastClearReason = "lock";
+            ClearGrantsLocked("lock", disableAutoSign: false);
         }
         Changed?.Invoke();
     }
@@ -473,9 +489,7 @@ public sealed class LocalGrantService : IDisposable
     {
         lock (_gateLock)
         {
-            _store.Clear();
-            _reauthSatisfied = false;
-            _lastClearReason = "suspend";
+            ClearGrantsLocked("suspend", disableAutoSign: false);
         }
         Changed?.Invoke();
     }
@@ -484,7 +498,7 @@ public sealed class LocalGrantService : IDisposable
     {
         lock (_gateLock)
         {
-            _reauthSatisfied = false;
+            ClearGrantsLocked("resume", disableAutoSign: false);
         }
         Changed?.Invoke();
     }
@@ -494,9 +508,7 @@ public sealed class LocalGrantService : IDisposable
     {
         lock (_gateLock)
         {
-            _store.Clear();
-            _reauthSatisfied = false;
-            _lastClearReason = "unlock";
+            ClearGrantsLocked("unlock", disableAutoSign: false);
         }
         Changed?.Invoke();
     }
@@ -506,11 +518,7 @@ public sealed class LocalGrantService : IDisposable
     {
         lock (_gateLock)
         {
-            _store.Clear();
-            _autoSignEnabled = false;
-            _reauthSatisfied = false;
-            _lastReauthenticatedAt = null;
-            _lastClearReason = "logout";
+            ClearGrantsLocked("logout", disableAutoSign: true);
         }
         Changed?.Invoke();
     }
@@ -519,13 +527,38 @@ public sealed class LocalGrantService : IDisposable
     {
         lock (_gateLock)
         {
-            _store.Clear();
-            _autoSignEnabled = false;
-            _reauthSatisfied = false;
-            _lastReauthenticatedAt = null;
-            _lastClearReason = "device_revoked";
+            ClearGrantsLocked("device_revoked", disableAutoSign: true);
         }
         Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// Invalidates in-memory state and advances the clear epoch before deleting the store file, so a
+    /// failed Clear/DeleteFile can never leave auto-sign or re-authentication usable.
+    /// </summary>
+    private void ClearGrantsLocked(string reason, bool disableAutoSign)
+    {
+        _clearEpoch++;
+        _reauthSatisfied = false;
+        if (disableAutoSign)
+        {
+            _autoSignEnabled = false;
+            _lastReauthenticatedAt = null;
+        }
+        _lastClearReason = reason;
+        try
+        {
+            _store.Clear();
+        }
+        finally
+        {
+            // State was already invalidated above; keep it fail-closed even if deletion threw.
+            _reauthSatisfied = false;
+            if (disableAutoSign)
+            {
+                _autoSignEnabled = false;
+            }
+        }
     }
 
     /// <summary>
@@ -630,6 +663,7 @@ public sealed class LocalGrantService : IDisposable
                 return;
             }
             _disposed = true;
+            _clearEpoch++;
             _autoSignEnabled = false;
             _reauthSatisfied = false;
             _lastReauthenticatedAt = null;

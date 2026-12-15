@@ -70,6 +70,7 @@ public class CaDeviceLifecycleTests
         public required LifecycleHandler Handler { get; init; }
         public required FixedTime Time { get; init; }
         public required CaDeviceLifecycleService Service { get; init; }
+        public required List<string> Diagnostics { get; init; }
         public LocalGrantService? LocalGrants { get; init; }
 
         public void Dispose()
@@ -104,11 +105,12 @@ public class CaDeviceLifecycleTests
                 Path.Combine(dir.Path, "grants"), new TestSecretProtector(), time);
             localGrants = new LocalGrantService(grantStore, () => identity, new FixedReauthGate(), time);
         }
+        var diagnostics = new List<string>();
         var service = new CaDeviceLifecycleService(
             () => identity,
             id => new CaClient(options.WithClientCertificate(id.CreateClientCertificate()), handler),
             time,
-            _ => { },
+            diagnostics.Add,
             localGrants);
         return new Fixture
         {
@@ -118,6 +120,7 @@ public class CaDeviceLifecycleTests
             Handler = handler,
             Time = time,
             Service = service,
+            Diagnostics = diagnostics,
             LocalGrants = localGrants,
         };
     }
@@ -684,6 +687,79 @@ public class CaDeviceLifecycleTests
             Assert.Equal("device_revoked", grants.LastClearReason);
             Assert.Null(grants.TryGetOrCreateAutoSignGrant(scope));
         }
+    }
+
+    [Fact]
+    public async Task RevocationStatusRefreshContinuesWhenLocalGrantClearFails()
+    {
+        using var fixture = CreateFixture(withLocalGrants: true);
+        var grants = fixture.LocalGrants!;
+        await grants.EnableAutoSignAsync(confirmed: true, 15);
+        var scope = new LocalGrantScope(
+            fixture.Identity.DeviceUuid,
+            @"C:\Program Files\App\app.exe|7|133800000000000000",
+            CaTestData.TargetUuid,
+            "deploy",
+            "SHA256:" + new string('A', 43));
+        Assert.NotNull(grants.TryGetOrCreateAutoSignGrant(scope));
+        Assert.True(File.Exists(grants.StorePath));
+
+        var call = 0;
+        fixture.Handler.Respond = request =>
+        {
+            if (request.PathAndQuery == $"/v1/devices/{fixture.Identity.DeviceUuid}")
+            {
+                call++;
+                return call == 1
+                    ? Json(HttpStatusCode.OK, StatusNode(
+                        approvalCapable: true,
+                        lastSeenAt: Now.AddMinutes(-1),
+                        lastApprovalAt: null,
+                        approvalRevokedAt: null,
+                        revokedAt: null,
+                        revocationReason: null,
+                        revision: 1,
+                        approvalIdle: SixtyDays,
+                        heartbeatIdle: ThirtyDays))
+                    : Json(HttpStatusCode.OK, StatusNode(
+                        approvalCapable: false,
+                        lastSeenAt: Now.AddMinutes(-1),
+                        lastApprovalAt: null,
+                        approvalRevokedAt: null,
+                        revokedAt: Now,
+                        revocationReason: "lost laptop",
+                        revision: 2,
+                        approvalIdle: SixtyDays,
+                        heartbeatIdle: ThirtyDays));
+            }
+            return Json(HttpStatusCode.NotFound, new JsonObject());
+        };
+
+        await fixture.Service.RefreshStatusAsync(TestContext.Current.CancellationToken);
+        Assert.True(grants.AutoSignEnabled);
+        Assert.Equal(1, grants.ActiveGrantCount);
+        Assert.Null(fixture.Service.LastError);
+
+        var changed = 0;
+        fixture.Service.Changed += () => changed++;
+        CaDeviceStatus refreshed;
+        using (new CaDeleteBlock(grants.StorePath))
+        {
+            refreshed = await fixture.Service.RefreshStatusAsync(TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(2, refreshed.Revision);
+        Assert.NotNull(refreshed.RevokedAt);
+        Assert.False(fixture.Service.Assessment!.ApprovalEnabled);
+        Assert.True(fixture.Service.Assessment.DeviceRevoked);
+        Assert.NotNull(fixture.Service.LastError);
+        Assert.Contains(fixture.Diagnostics,
+            message => message.Contains("LocalGrant", StringComparison.Ordinal));
+        Assert.Equal(1, changed);
+        Assert.False(grants.AutoSignEnabled);
+        Assert.True(grants.RequiresReauth);
+        Assert.Equal(0, grants.ActiveGrantCount);
+        Assert.Null(grants.TryGetOrCreateAutoSignGrant(scope));
     }
 
     private static CaDeviceStatus Status(
