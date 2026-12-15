@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeviceLifecycleEvent",
+  "description": "Immutable device lifecycle event stored by ssh-cert-authority as a separate stream from certificate AuditEvent. Covers device enrollment, device revocation and approval-capability revocation; it is not part of the certificate AuditEvent stream.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "SchemaVersion",
+    "EventID",
+    "DeviceUUID",
+    "SubjectUUID",
+    "EventType",
+    "Actor",
+    "Reason",
+    "EventTime",
+    "RecordedAt"
+  ],
+  "properties": {
+    "SchemaVersion": { "const": "1.0" },
+    "EventID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "DeviceUUID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "SubjectUUID": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "DEVICE_ENROLLED",
+        "DEVICE_REVOKED",
+        "APPROVAL_CAPABILITY_REVOKED"
+      ]
+    },
+    "Actor": {
+      "type": "string",
+      "description": "Principal or system component that caused the lifecycle event.",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\x00\\r\\n]+$"
+    },
+    "Reason": {
+      "type": "string",
+      "description": "Human or machine-readable reason for the lifecycle event.",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\x00\\r\\n]+$"
+    },
+    "EventTime": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "RecordedAt": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "RequestID": {
+      "description": "Optional certificate request ID associated with the lifecycle event.",
+      "$ref": "./common.schema.json#/$defs/Uuid"
+    },
+    "Details": {
+      "type": "object",
+      "title": "DeviceLifecycleEventDetails",
+      "description": "Strict optional details object. All members are optional; Details may be omitted or empty.",
+      "additionalProperties": false,
+      "properties": {
+        "client_type": { "$ref": "./common.schema.json#/$defs/ClientType" },
+        "platform": { "$ref": "./common.schema.json#/$defs/Platform" },
+        "hostname": { "$ref": "./common.schema.json#/$defs/Hostname" },
+        "approval_capable": { "type": "boolean" },
+        "approver_token_ttl_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800
+        },
+        "last_seen_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "last_approval_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "approval_revoked_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "revocation_reason": { "type": "string", "maxLength": 1024 },
+        "revoked_by": { "type": "string", "maxLength": 256 }
+      }
+    }
+  },
+  "$defs": {
+    "DeviceLifecycleEventList": {
+      "type": "object",
+      "title": "DeviceLifecycleEventList",
+      "description": "Response for GET /v1/devices/{device_uuid}/events. Events are ordered newest first.",
+      "additionalProperties": false,
+      "required": ["items", "next_cursor", "server_time"],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#" },
+          "maxItems": 200
+        },
+        "next_cursor": {
+          "anyOf": [
+            { "type": "string", "maxLength": 512 },
+            { "type": "null" }
+          ]
+        },
+        "server_time": { "$ref": "./common.schema.json#/$defs/Timestamp" }
+      }
+    }
+  }
+}

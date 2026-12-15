@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Problem",
+  "description": "RFC 9457 application/problem+json error envelope with stable machine code and request correlation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["type", "title", "status", "code", "request_id"],
+  "properties": {
+    "type": {
+      "type": "string",
+      "format": "uri-reference",
+      "default": "about:blank"
+    },
+    "title": { "type": "string", "maxLength": 200 },
+    "status": { "type": "integer", "minimum": 400, "maximum": 599 },
+    "detail": { "type": "string", "maxLength": 2048 },
+    "instance": { "type": "string", "format": "uri-reference" },
+    "code": {
+      "type": "string",
+      "description": "Stable application error code for clients; never localized.",
+      "enum": [
+        "UNAUTHENTICATED",
+        "FORBIDDEN",
+        "DEVICE_MISMATCH",
+        "VALIDATION_FAILED",
+        "PRINCIPAL_INVALID",
+        "PUBLIC_KEY_INVALID",
+        "TTL_OUT_OF_POLICY",
+        "IDEMPOTENCY_CONFLICT",
+        "REQUEST_NOT_FOUND",
+        "REQUEST_EXPIRED",
+        "REVISION_CONFLICT",
+        "APPROVAL_ALREADY_DECIDED",
+        "SIGNING_FAILED",
+        "RATE_LIMITED",
+        "SERVICE_UNAVAILABLE",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "request_id": {
+      "type": "string",
+      "description": "Correlation ID; also returned in the X-Request-ID header.",
+      "maxLength": 128
+    },
+    "retry_after_seconds": { "type": "integer", "minimum": 0, "maximum": 3600 },
+    "errors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "code", "message"],
+        "properties": {
+          "field": { "type": "string", "maxLength": 256 },
+          "code": { "type": "string", "maxLength": 64 },
+          "message": { "type": "string", "maxLength": 512 }
+        }
+      },
+      "maxItems": 64
+    }
+  }
+}

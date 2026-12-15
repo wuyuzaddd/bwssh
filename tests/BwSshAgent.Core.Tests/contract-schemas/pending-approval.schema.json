@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PendingApprovalList",
+  "description": "Response for GET /v1/approvals/pending. Read-only snapshot for the Windows approval UI; contains no private key material and no full public key.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items", "next_cursor", "server_time", "poll_after_seconds"],
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/PendingApproval" },
+      "maxItems": 100
+    },
+    "next_cursor": {
+      "anyOf": [
+        { "type": "string", "maxLength": 512 },
+        { "type": "null" }
+      ]
+    },
+    "server_time": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "poll_after_seconds": { "type": "integer", "minimum": 1, "maximum": 60 }
+  },
+  "$defs": {
+    "PendingApproval": {
+      "type": "object",
+      "title": "PendingApproval",
+      "additionalProperties": false,
+      "required": [
+        "request_id",
+        "revision",
+        "status",
+        "created_at",
+        "expires_at",
+        "requested_ttl_seconds",
+        "certificate_purpose",
+        "connection_mode",
+        "subject",
+        "initiator",
+        "target",
+        "app_context",
+        "app_context_source",
+        "principals",
+        "public_key",
+        "risk",
+        "attestation_verified"
+      ],
+      "properties": {
+        "request_id": { "$ref": "./common.schema.json#/$defs/Uuid" },
+        "revision": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Required in the subsequent decision for optimistic concurrency control."
+        },
+        "status": { "const": "PENDING" },
+        "created_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "expires_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "requested_ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 604800 },
+        "certificate_purpose": {
+          "type": "string",
+          "enum": ["STANDARD", "BREAK_GLASS_CACHE"]
+        },
+        "effective_ttl_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 604800,
+          "description": "TTL that will actually be signed after policy clamping (up to 604800s for BREAK_GLASS_CACHE)."
+        },
+        "connection_mode": { "$ref": "./common.schema.json#/$defs/ConnectionMode" },
+        "subject": { "$ref": "./common.schema.json#/$defs/SubjectRef" },
+        "approver_device_uuid": {
+          "anyOf": [
+            { "$ref": "./common.schema.json#/$defs/Uuid" },
+            { "type": "null" }
+          ],
+          "description": "Primary GUI device this request is routed to. Null when the request is broadcast to all approval-capable devices of the Subject."
+        },
+        "approval_fallback_at": {
+          "anyOf": [
+            { "$ref": "./common.schema.json#/$defs/Timestamp" },
+            { "type": "null" }
+          ],
+          "description": "After this instant the request may be approved by other GUI devices of the Subject, if policy allows fallback."
+        },
+        "initiator": { "$ref": "./common.schema.json#/$defs/DeviceRef" },
+        "target": { "$ref": "./common.schema.json#/$defs/DeviceRef" },
+        "transport_hop": {
+          "anyOf": [
+            { "$ref": "./common.schema.json#/$defs/DeviceRef" },
+            { "type": "null" }
+          ]
+        },
+        "initiator_account": { "type": "string", "maxLength": 256 },
+        "app_context": { "$ref": "./common.schema.json#/$defs/AppContext" },
+        "app_context_source": { "$ref": "./common.schema.json#/$defs/AppContextSource" },
+        "principals": {
+          "type": "array",
+          "items": { "$ref": "./common.schema.json#/$defs/Principal" },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "public_key": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["algorithm", "fingerprint_sha256"],
+          "properties": {
+            "algorithm": {
+              "type": "string",
+              "enum": ["ssh-ed25519", "ecdsa-sha2-nistp256", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"]
+            },
+            "fingerprint_sha256": { "$ref": "./common.schema.json#/$defs/Sha256Fingerprint" },
+            "comment": { "type": "string", "maxLength": 256 }
+          }
+        },
+        "risk": { "$ref": "./common.schema.json#/$defs/RiskAssessment" },
+        "attestation_verified": { "type": "boolean" },
+        "policy_id": { "type": "string", "maxLength": 128 },
+        "policy_reasons": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 256 },
+          "maxItems": 32
+        },
+        "remembered_authorization": {
+          "type": "object",
+          "description": "Local bwssh authorization-memory hint. It does not change the certificate TTL; it only affects whether bwssh may auto-approve this browser session.",
+          "additionalProperties": false,
+          "required": ["matched"],
+          "properties": {
+            "matched": { "type": "boolean" },
+            "scope": { "type": "string", "enum": ["APP_ONLY", "APP_AND_TARGET", "TARGET_ONLY"] }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["connection_mode"],
+            "properties": { "connection_mode": { "const": "VIA_TRANSPORT_HOP" } }
+          },
+          "then": {
+            "required": ["transport_hop"],
+            "properties": {
+              "transport_hop": { "$ref": "./common.schema.json#/$defs/DeviceRef" }
+            }
+          },
+          "else": {
+            "properties": { "transport_hop": { "type": "null" } }
+          }
+        }
+      ]
+    }
+  }
+}
