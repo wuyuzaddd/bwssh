@@ -133,6 +133,8 @@ public sealed record CaMdmManifest
     public string? TargetsSha256 { get; init; }
     public string? EnrollmentTokenFile { get; init; }
     public string? EnrollmentTokenEnvironmentVariable { get; init; }
+    public string? ApproverTokenFile { get; init; }
+    public string? ApproverTokenEnvironmentVariable { get; init; }
     public string? DeviceUuid { get; init; }
     public string? Hostname { get; init; }
     public required CaMdmProfile Profile { get; init; }
@@ -197,6 +199,12 @@ public sealed record CaMdmManifest
             throw new CaConfigurationException(
                 "MDM manifest must choose one enrollment token source (file or environment variable).");
         }
+        if (!string.IsNullOrWhiteSpace(dto.ApproverTokenFile) &&
+            !string.IsNullOrWhiteSpace(dto.ApproverTokenEnvironment))
+        {
+            throw new CaConfigurationException(
+                "MDM manifest must choose at most one approver token source (file or environment variable).");
+        }
         if (!string.IsNullOrWhiteSpace(dto.StartupDeviceUuid) &&
             !Guid.TryParseExact(dto.StartupDeviceUuid, "D", out _))
         {
@@ -225,6 +233,12 @@ public sealed record CaMdmManifest
             EnrollmentTokenEnvironmentVariable = string.IsNullOrWhiteSpace(dto.EnrollmentTokenEnvironment)
                 ? null
                 : dto.EnrollmentTokenEnvironment,
+            ApproverTokenFile = string.IsNullOrWhiteSpace(dto.ApproverTokenFile)
+                ? null
+                : Path.GetFullPath(Path.Combine(root, dto.ApproverTokenFile)),
+            ApproverTokenEnvironmentVariable = string.IsNullOrWhiteSpace(dto.ApproverTokenEnvironment)
+                ? null
+                : dto.ApproverTokenEnvironment,
             DeviceUuid = Guid.TryParseExact(dto.StartupDeviceUuid, "D", out var deviceUuid)
                 ? deviceUuid.ToString("D")
                 : null,
@@ -255,6 +269,12 @@ public sealed record CaMdmManifest
 
         [JsonPropertyName("enrollment_token_env")]
         public string? EnrollmentTokenEnvironment { get; init; }
+
+        [JsonPropertyName("approver_token_file")]
+        public string? ApproverTokenFile { get; init; }
+
+        [JsonPropertyName("approver_token_env")]
+        public string? ApproverTokenEnvironment { get; init; }
 
         [JsonPropertyName("device_uuid")]
         public string? StartupDeviceUuid { get; init; }

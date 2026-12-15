@@ -80,6 +80,43 @@ public sealed class CaRuntime : IDisposable
         Diagnostics = diagnostics,
     };
 
+    /// <summary>
+    /// Production approver-token source. The short-lived JWT is read fresh from the IdP/MDM provisioned
+    /// owner-only file or environment variable on each call; it is never cached or written by bwssh.
+    /// </summary>
+    public IApproverTokenProvider CreateApproverTokenProvider(TimeProvider? timeProvider = null)
+    {
+        if (!string.IsNullOrEmpty(Manifest.ApproverTokenFile))
+        {
+            return new MdmApproverTokenProvider(
+                _ => Task.FromResult<string?>(CaSecretFile.ReadOwnerOnlyText(Manifest.ApproverTokenFile)),
+                timeProvider);
+        }
+        if (!string.IsNullOrEmpty(Manifest.ApproverTokenEnvironmentVariable))
+        {
+            var name = Manifest.ApproverTokenEnvironmentVariable;
+            return new MdmApproverTokenProvider(
+                _ => Task.FromResult(Environment.GetEnvironmentVariable(name)),
+                timeProvider);
+        }
+        return new MissingApproverTokenProvider();
+    }
+
+    /// <summary>Builds the approval inbox service over this runtime's store and pinned mTLS client factory.</summary>
+    public CaApprovalService CreateApprovalService(
+        IApproverTokenProvider tokenProvider,
+        IApprovalLocalGate gate,
+        Action<string>? diagnostics = null,
+        TimeProvider? timeProvider = null) =>
+        new(
+            Store,
+            Manifest.Profile,
+            CaClients.CreateDeviceFactory(ClientOptions(diagnostics)),
+            tokenProvider,
+            gate,
+            timeProvider,
+            diagnostics);
+
     /// <summary>Builds the credential provider over this runtime's store, targets and MDM profile.</summary>
     public CaCredentialProvider CreateProvider(
         Action<string>? diagnostics = null,

@@ -99,6 +99,13 @@ public sealed class CaDeviceIdentity
         return X509CertificateLoader.LoadPkcs12(_pfx, null, flags);
     }
 
+    /// <summary>Lower-case hex SHA-256 of the enrolled mTLS certificate DER bytes.</summary>
+    public string GetMtlsCertificateSha256()
+    {
+        using var certificate = CreateClientCertificate();
+        return Convert.ToHexString(SHA256.HashData(certificate.RawData)).ToLowerInvariant();
+    }
+
     public void Clear() => CryptographicOperations.ZeroMemory(_pfx);
 }
 

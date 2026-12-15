@@ -76,6 +76,8 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 | `targets_sha256` | 否（建议必填） | 对 targets.json **原始字节**计算的 SHA-256；填写后不匹配即失败关闭，防止目标映射被替换 |
 | `enrollment_token_file` | 二选一 | 一次性 token 文件；读取后立即删除 |
 | `enrollment_token_env` | 二选一 | 从环境变量读取一次性 token；两者不能同时配置 |
+| `approver_token_file` | 否 | 企业 IdP/MDM 维护的短时 approver JWT 文件（仅当前用户可读）；审批时每次重新读取，不缓存、不写入 |
+| `approver_token_env` | 否 | 从环境变量读取短时 approver JWT；与 `approver_token_file` 最多配置一个 |
 | `device_uuid` | 否 | MDM 预分配设备 UUID；不填则本机首次注册时生成并持久化 |
 | `hostname` | 否 | 注册用主机名；默认 `Environment.MachineName` |
 | `profile` | 是 | 审计 Subject 配置，见下表 |
@@ -223,7 +225,17 @@ CA 模式不会猜测目标 UUID 或 IP；没有匹配项时 SSH 直接失败并
 - 上传时机：首次连接签发前、每次记录事件后、锁定、退出、每分钟清理。传输失败按指数退避（最多 3 次）；413 会拆分批次后重传。
 - CA 侧按 `batch_id` / `event_id` 幂等入库；成功后本地删除对应事件。
 
-## 6. 故障排查
+## 6. 审批收件箱（Windows）
+
+CA 模式下，仅 `approval_capable=true` 的设备在导航栏显示“审批”页（需要在 manifest 配置 `approver_token_file` 或 `approver_token_env`）。
+
+- 列表：`GET /v1/approvals/pending`，按响应中的 `next_cursor` 取完整分页，并按 `poll_after_seconds`（1–60 秒）自动刷新；详情 `GET /v1/approvals/{request_id}` 按最新 `revision` 刷新。
+- 详情展示 Subject、Initiator、Target、TransportHop、App_Context/Source、principals、公钥算法与 SHA-256 指纹（不展示完整公钥/私钥）、risk、revision、到期时间、策略与 `remembered_authorization` 的 matched/scope。界面明确提示“永久批准 ≠ 永久证书”。
+- 决策：`POST /v1/approvals/{request_id}/decision`，必须先通过 Windows Hello 本地门禁；请求固定携带 `approver.auth_method=WINDOWS_HELLO`、由已注册设备密钥对 UTF-8 `request_id + "\n" + decimal(expected_revision) + "\n" + decision` 的签名断言（base64）以及 `Idempotency-Key`。DENY 必须填写原因。客户端永远不发送 `LOCAL_GRANT`。
+- 409（revision 冲突/已被处理）会显示明确提示并刷新列表/详情；401/403/超时/无权限有独立提示。`approver_token_file`/`approver_token_env` 读取的短时 JWT 必须包含 `sub`、`device_uuid`、`amr=WINDOWS_HELLO`、`auth_time`、`aud`、`exp`，TTL ≤5 分钟并与设备 mTLS 证书指纹绑定；bwssh 不落盘、不写日志，也不提供 CA token 签发端点。
+- 审批/授权审计事件只由 CA 产生；客户端不伪造 `APPROVAL_*`，原有 Bitwarden 模式不受影响。
+
+## 7. 故障排查
 
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
@@ -245,7 +257,7 @@ CA 模式不会猜测目标 UUID 或 IP；没有匹配项时 SSH 直接失败并
 - 客户端可用 `ssh-add -L` 确认当前证书；`ssh-keygen -L -f <cert.pub>` 查看 Principal、有效期、Key ID。
 - 若要重新开始注册：停止 bwssh，删除 `%LOCALAPPDATA%\BwSshAgent\ca`（含旧 token 与审计发件箱），再让 MDM 下发新 token。审计未上传的事件会丢失，除非先完成上传。
 
-## 7. 安全说明
+## 8. 安全说明
 
 - **没有 TOFU**：TLS 只信任 MDM 固定的 bundle，且 bundle 由 SHA-256 固定；主机名不匹配立即失败。
 - **临时私钥不落盘**：Ed25519 私钥只在进程内存中；锁定、过期、退出时清零/销毁；不会写入日志、审计、证书或缓存。
@@ -255,7 +267,7 @@ CA 模式不会猜测目标 UUID 或 IP；没有匹配项时 SSH 直接失败并
 - **失败关闭**：pin 不匹配、targets 不认识、token 过期、401/403、证书校验不一致时都不签名。
 - **网络**：只允许 HTTPS，禁止重定向、Cookie、压缩和凭据内嵌；401/403 不重试。
 
-## 8. 自动化测试范围与手动 SSH 验收
+## 9. 自动化测试范围与手动 SSH 验收
 
 ### 自动化（CI）
 

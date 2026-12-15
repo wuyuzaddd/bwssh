@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml;
 using BwSshAgent.Core;
+using BwSshAgent.App.Services;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Navigation;
 
@@ -24,6 +25,10 @@ public sealed partial class ShellPage : Page, IRefreshable
 
     public void Refresh()
     {
+        var showApprovals = _window?.Host.IsCaMode == true &&
+                            _window.Host.Approvals != null &&
+                            _window.Host.Ca?.ApprovalCapable == true;
+        ApprovalsNav.Visibility = showApprovals ? Visibility.Visible : Visibility.Collapsed;
         var update = _window?.Host.AvailableUpdate;
         UpdateLink.Visibility = update == null ? Visibility.Collapsed : Visibility.Visible;
         if (update != null)
@@ -41,6 +46,7 @@ public sealed partial class ShellPage : Page, IRefreshable
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         var page = tag switch
         {
+            "approvals" => typeof(ApprovalsPage),
             "audit" => typeof(AuditPage),
             "diag" => typeof(DiagnosticsPage),
             "settings" => typeof(SettingsPage),
