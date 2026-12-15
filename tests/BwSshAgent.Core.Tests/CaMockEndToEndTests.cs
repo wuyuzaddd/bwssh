@@ -227,6 +227,7 @@ public class CaMockEndToEndTests
         foreach (var e in events)
         {
             AuditSchema.ValidateEvent(e);
+            AuditGolden.AssertClientEventFields(e);
             Assert.Equal(harness.Identity.DeviceUuid, e.InitiatorUuid);
             Assert.Equal(["deploy"], e.Principals);
         }

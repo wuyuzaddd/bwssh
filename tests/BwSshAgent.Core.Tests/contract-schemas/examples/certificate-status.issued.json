@@ -1,0 +1,39 @@
+{
+  "request_id": "6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123",
+  "status": "ISSUED",
+  "revision": 3,
+  "created_at": "2026-12-09T08:00:01Z",
+  "updated_at": "2026-12-09T08:00:14Z",
+  "expires_at": "2026-12-09T08:02:01Z",
+  "poll_after_seconds": 0,
+  "decision": {
+    "decision": "APPROVE",
+    "decided_at": "2026-12-09T08:00:09Z",
+    "approver_account": "CORP\\alice",
+    "reason": "变更单 CHG-20261209-001"
+  },
+  "certificate": {
+    "certificate": "ssh-ed25519-cert-v01@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAIExampleCertificateBodyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA alice@win-alice-01",
+    "ca_key_id": "ca-2026-01",
+    "serial": "1844674407370955161",
+    "key_id": "sshca:6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123",
+    "principals": [
+      "alice"
+    ],
+    "valid_after": "2026-12-09T07:59:44Z",
+    "valid_before": "2026-12-09T08:05:14Z",
+    "fingerprint_sha256": "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+    "certificate_type": "user",
+    "issued_at": "2026-12-09T08:00:14Z",
+    "extensions": {
+      "permit_pty": true,
+      "permit_port_forwarding": false,
+      "permit_agent_forwarding": false,
+      "source_address": [
+        "10.0.0.0/8"
+      ]
+    },
+    "certificate_purpose": "STANDARD"
+  },
+  "failure": null
+}
