@@ -45,6 +45,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private readonly string? _clientVersion;
     private readonly ISecretProtector? _auditProtector;
     private readonly bool _auditPlainText;
+    private readonly LocalGrantService? _localGrants;
     private CaDeviceIdentity? _identity;
     private CaClient? _client;
     private CaAuditPipeline? _audit;
@@ -90,7 +91,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         TimeSpan? pollTimeout = null,
         string? clientVersion = null,
         ISecretProtector? auditProtector = null,
-        bool auditPlainText = false)
+        bool auditPlainText = false,
+        LocalGrantService? localGrants = null)
     {
         _profile = profile;
         _targets = targets;
@@ -103,6 +105,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         _clientVersion = clientVersion;
         _auditProtector = auditProtector;
         _auditPlainText = auditPlainText;
+        _localGrants = localGrants;
         _identity = store.LoadIdentity();
         _broker = new EphemeralKeyBroker(() => _identity?.DeviceUuid, _time);
         _audit = CreateAudit(_identity);
@@ -299,9 +302,12 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             return;
         }
 
+        var processIdentity = client.Chain.Count > 0
+            ? ProcessInfo.GrantTarget(client.Chain).Identity
+            : null;
         var lazy = _inflight.GetOrAdd(
             cacheKey,
-            _ => CreateInflight(cacheKey, ssh, target, principals));
+            _ => CreateInflight(cacheKey, ssh, target, principals, processIdentity));
         try
         {
             await lazy.Value.WaitAsync(ct);
@@ -321,13 +327,14 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         string cacheKey,
         CaSshContext ssh,
         CaTarget target,
-        IReadOnlyList<string> principals)
+        IReadOnlyList<string> principals,
+        string? processIdentity)
     {
         var epoch = Volatile.Read(ref _epoch);
         Lazy<Task<EphemeralIdentity?>>? lazy = null;
         lazy = new Lazy<Task<EphemeralIdentity?>>(() =>
         {
-            var task = IssueWithTimeoutAsync(ssh, target, principals, epoch);
+            var task = IssueWithTimeoutAsync(ssh, target, principals, processIdentity, epoch);
             _ = task.ContinueWith(
                 _ => _inflight.TryRemove(
                     new KeyValuePair<string, Lazy<Task<EphemeralIdentity?>>>(cacheKey, lazy!)),
@@ -806,6 +813,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         CaSshContext ssh,
         CaTarget target,
         IReadOnlyList<string> principals,
+        string? processIdentity,
         long epoch)
     {
         using var cts = new CancellationTokenSource(_pollTimeout);
@@ -817,7 +825,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         }
         try
         {
-            return await IssueAsync(ssh, target, principals, epoch, cts.Token);
+            return await IssueAsync(ssh, target, principals, processIdentity, epoch, cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -876,6 +884,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         CaSshContext ssh,
         CaTarget target,
         IReadOnlyList<string> principals,
+        string? processIdentity,
         long epoch,
         CancellationToken ct)
     {
@@ -899,6 +908,19 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         var installed = false;
         try
         {
+            CaLocalGrant? localGrant = null;
+            if (_localGrants != null && principals.Count == 1 && !string.IsNullOrEmpty(processIdentity))
+            {
+                // Auto-sign is only a presetting of LocalGrant: when enabled and re-authenticated,
+                // mint/reuse a grant bound to this exact device, process instance, target, principal
+                // and ephemeral public-key fingerprint. Otherwise no local_grant is sent.
+                localGrant = _localGrants.TryGetOrCreateAutoSignGrant(new LocalGrantScope(
+                    identity.DeviceUuid,
+                    processIdentity,
+                    target.Uuid,
+                    principals[0],
+                    key.Fingerprint));
+            }
             var request = new CaCertificateRequestBody
             {
                 PublicKey = key.PublicKeyLine,
@@ -906,6 +928,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 TtlSeconds = ttl,
                 Principals = principals,
                 Audit = audit,
+                LocalGrant = localGrant,
                 Client = new CaClientInfo { Component = "bwssh", Version = _clientVersion },
             };
             var idempotencyKey = Guid.NewGuid().ToString("N");

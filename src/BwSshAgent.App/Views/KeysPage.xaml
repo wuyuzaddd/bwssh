@@ -15,6 +15,11 @@
                 </InfoBar.ActionButton>
             </InfoBar>
             <InfoBar x:Name="CaBar" IsOpen="False" IsClosable="False" />
+            <InfoBar x:Name="LocalGrantBar" Severity="Warning" IsOpen="False" IsClosable="False" Title="{l:T Zh='自动签发需要重新认证', En='Auto-sign needs re-authentication'}">
+                <InfoBar.ActionButton>
+                    <Button Content="{l:T Zh='使用 Windows Hello 再认证', En='Re-authenticate with Windows Hello'}" Click="OnLocalGrantReauth" />
+                </InfoBar.ActionButton>
+            </InfoBar>
             <InfoBar x:Name="PipeBar" Severity="Error" IsOpen="False" IsClosable="False" Title="{l:T Zh='SSH agent 管道被占用', En='SSH agent pipe is in use'}" />
             <InfoBar x:Name="SyncErrorBar" Severity="Warning" IsOpen="False" IsClosable="True" Title="{l:T Zh='同步失败', En='Sync failed'}" />
             <InfoBar x:Name="DecryptBar" Severity="Warning" IsOpen="False" IsClosable="True" Title="{l:T Zh='部分条目无法加载', En='Some items could not be loaded'}" />

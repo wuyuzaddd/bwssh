@@ -132,6 +132,32 @@
     "Approver_Account": { "type": "string", "maxLength": 256 },
     "Approval_Method": { "$ref": "./common.schema.json#/$defs/AuthMethod" },
     "ApprovedAt": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "Grant_ID": {
+      "description": "LocalGrant identifier for an auto-sign approval grant or rejected grant. When present, Grant_Type and Local_Grant_Status are required.",
+      "$ref": "./common.schema.json#/$defs/Uuid"
+    },
+    "Grant_Type": {
+      "type": "string",
+      "enum": ["LOCAL_GRANT"],
+      "description": "Type of grant associated with Grant_ID. Only LOCAL_GRANT is defined."
+    },
+    "Local_Grant_Status": {
+      "type": "string",
+      "description": "Verification outcome of the LocalGrant. REJECTED:<REASON> requires Grant_ID, Grant_Type=LOCAL_GRANT, EventType=ISSUANCE_FAILED and Auto_Sign not true.",
+      "pattern": "^(VERIFIED|REJECTED:[A-Z0-9_]+)$"
+    },
+    "Auto_Sign": {
+      "type": "boolean",
+      "description": "True for CA-generated zero-approval LocalGrant auto-sign. Requires EventType=APPROVAL_GRANTED, Grant_ID, Grant_Type=LOCAL_GRANT, Local_Grant_Status=VERIFIED and Approval_Method=LOCAL_GRANT. There is intentionally no reverse rule from Approval_Method=LOCAL_GRANT to Auto_Sign, so legacy v1.3.0 events remain valid."
+    },
+    "Approval_Assertion_Verified": {
+      "type": "boolean",
+      "description": "Whether a human approval assertion was verified. Meaningful only for human approval methods; omit for LOCAL_GRANT."
+    },
+    "Approval_Authenticated_At": {
+      "description": "Time the human approver authenticated. Meaningful only for human approval methods; omit for LOCAL_GRANT.",
+      "$ref": "./common.schema.json#/$defs/Timestamp"
+    },
     "AttemptedAt": {
       "description": "Time the approver attempted an approval action that routing/eligibility rejected. Used by APPROVAL_ROUTING_DENIED; distinct from ApprovedAt, which records an accepted human decision.",
       "$ref": "./common.schema.json#/$defs/Timestamp"
@@ -260,6 +286,49 @@
             { "required": ["ApprovedAt"] },
             { "required": ["Decision_Reason"] }
           ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["Grant_ID"]
+      },
+      "then": {
+        "required": ["Grant_Type", "Local_Grant_Status"]
+      }
+    },
+    {
+      "if": {
+        "required": ["Auto_Sign"],
+        "properties": { "Auto_Sign": { "const": true } }
+      },
+      "then": {
+        "required": [
+          "EventType",
+          "Grant_ID",
+          "Grant_Type",
+          "Local_Grant_Status",
+          "Approval_Method"
+        ],
+        "properties": {
+          "EventType": { "const": "APPROVAL_GRANTED" },
+          "Grant_Type": { "const": "LOCAL_GRANT" },
+          "Local_Grant_Status": { "const": "VERIFIED" },
+          "Approval_Method": { "const": "LOCAL_GRANT" }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["Local_Grant_Status"],
+        "properties": { "Local_Grant_Status": { "pattern": "^REJECTED:" } }
+      },
+      "then": {
+        "required": ["EventType", "Grant_ID", "Grant_Type"],
+        "properties": {
+          "EventType": { "const": "ISSUANCE_FAILED" },
+          "Grant_Type": { "const": "LOCAL_GRANT" },
+          "Auto_Sign": { "not": { "const": true } }
         }
       }
     }

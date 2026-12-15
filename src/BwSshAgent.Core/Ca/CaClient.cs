@@ -672,6 +672,10 @@ public sealed class CaClient : IDisposable
         {
             throw new CaValidationException("DIRECT must not carry transport hop fields.");
         }
+        if (request.LocalGrant != null)
+        {
+            CaLocalGrantRules.ValidateForRequest(request.LocalGrant, request);
+        }
     }
 
     private static void RequireUuid(string? value, string field)

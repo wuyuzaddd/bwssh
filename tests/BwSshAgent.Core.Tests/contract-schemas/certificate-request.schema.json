@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CertificateRequest",
+  "description": "Request body for POST /v1/certificates. Contains only the PUBLIC key; private keys are generated and retained locally by the caller and never transmitted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["public_key", "ttl_seconds", "principals", "audit"],
+  "properties": {
+    "public_key": { "$ref": "./common.schema.json#/$defs/PublicKey" },
+    "public_key_fingerprint_sha256": {
+      "description": "Optional client-computed fingerprint for confirmation in the approval UI. The server MUST recompute it and reject mismatches.",
+      "$ref": "./common.schema.json#/$defs/Sha256Fingerprint"
+    },
+    "certificate_purpose": {
+      "type": "string",
+      "description": "STANDARD issues a normal short-lived certificate. BREAK_GLASS_CACHE pre-issues an offline cache certificate bound to a dedicated emergency key; policy and entitlement are required.",
+      "enum": ["STANDARD", "BREAK_GLASS_CACHE"],
+      "default": "STANDARD"
+    },
+    "break_glass_entitlement_id": {
+      "type": "string",
+      "description": "Required for BREAK_GLASS_CACHE. References an approved, time-bounded emergency entitlement.",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "description": "Requested validity in seconds. STANDARD is 60-3600s (default 300s, schema maximum 3600s); BREAK_GLASS_CACHE may be up to 7 days. Certificates are short-lived by design.",
+      "minimum": 60,
+      "maximum": 604800,
+      "default": 300,
+      "examples": [300, 900, 86400]
+    },
+    "principals": {
+      "type": "array",
+      "description": "Target SSH account names authorized by the certificate. Device UUIDs are forbidden here by design.",
+      "items": { "$ref": "./common.schema.json#/$defs/Principal" },
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true,
+      "examples": [["alice"], ["deploy", "svc_backup"]]
+    },
+    "audit": { "$ref": "./audit-context.schema.json" },
+    "certificate_options": {
+      "type": "object",
+      "title": "CertificateOptions",
+      "description": "Optional OpenSSH certificate extensions/critical options requested by the caller. The CA may further restrict them.",
+      "additionalProperties": false,
+      "properties": {
+        "force_command": {
+          "type": "string",
+          "description": "force-command critical option. No NUL/newline characters.",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\x00\\r\\n]+$"
+        },
+        "source_address": {
+          "type": "array",
+          "description": "source-address critical option as CIDR blocks.",
+          "items": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[0-9A-Fa-f:.]+/[0-9]{1,3}$"
+          },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "examples": [["10.0.0.0/8", "2001:db8::/32"]]
+        },
+        "permit_pty": { "type": "boolean", "default": true },
+        "permit_port_forwarding": { "type": "boolean", "default": false },
+        "permit_agent_forwarding": { "type": "boolean", "default": false },
+        "permit_x11_forwarding": { "type": "boolean", "default": false }
+      }
+    },
+    "attestation": { "$ref": "./common.schema.json#/$defs/Attestation" },
+    "local_grant": {
+      "$ref": "./local-grant.schema.json",
+      "description": "Optional signed local grant. When present, the CA verifies its signature, device, process, target, principal, fingerprint and validity window before allowing the LocalGrant/auto-sign path."
+    },
+    "client": {
+      "type": "object",
+      "description": "Optional client build/runtime information for telemetry only; not an authorization input.",
+      "additionalProperties": false,
+      "properties": {
+        "component": { "type": "string", "enum": ["headless-cli", "bwssh"] },
+        "version": { "type": "string", "maxLength": 64, "pattern": "^[0-9A-Za-z.+_-]+$" },
+        "os": { "type": "string", "maxLength": 64 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["certificate_purpose"],
+        "properties": { "certificate_purpose": { "const": "BREAK_GLASS_CACHE" } }
+      },
+      "then": {
+        "required": ["break_glass_entitlement_id"],
+        "properties": {
+          "ttl_seconds": { "minimum": 300, "maximum": 604800 },
+          "principals": { "maxItems": 1 },
+          "certificate_options": {
+            "type": "object",
+            "properties": {
+              "permit_port_forwarding": { "const": false },
+              "permit_agent_forwarding": { "const": false },
+              "permit_x11_forwarding": { "const": false }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "ttl_seconds": { "minimum": 60, "maximum": 3600 }
+        }
+      }
+    }
+  ]
+}

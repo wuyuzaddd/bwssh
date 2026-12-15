@@ -26,6 +26,19 @@
                         <TextBlock x:Name="CaStatusText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                         <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
                                    Text="{l:T Zh='CA 证书只保存在内存中，锁屏、空闲锁定或“立即锁定”会立即销毁；下一次 SSH 连接会自动重新申请。注册令牌由 MDM 以一次性文件或环境变量提供。', En='CA certificates live in memory only; screen lock, idle lock or Lock now destroy them immediately and the next SSH connection requests a new one. MDM provides the one-time enrollment token as a file or environment variable.'}" />
+                        <StackPanel x:Name="LocalGrantPanel" Spacing="10">
+                            <TextBlock Text="{l:T Zh='本地免审批授权（LocalGrant / 自动签发）', En='Local remembered authorization (LocalGrant / auto-sign)'}" Style="{StaticResource BodyStrongTextBlockStyle}" />
+                            <TextBlock x:Name="LocalGrantScopeText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="LocalGrantNoteText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                            <ToggleSwitch x:Name="LocalGrantAutoSignSwitch" Header="{l:T Zh='启用自动签发（需二次确认 + Windows Hello 再认证）', En='Enable auto-sign (second confirmation + Windows Hello re-authentication)'}" Toggled="OnLocalGrantAutoSignToggled" />
+                            <NumberBox x:Name="LocalGrantMinutesBox" Header="{l:T Zh='LocalGrant 有效期（分钟，1–1440，默认 15）', En='LocalGrant TTL (minutes, 1-1440, default 15)'}" Minimum="1" Maximum="1440"
+                                        SpinButtonPlacementMode="Compact" MinWidth="240" ValueChanged="OnNumberChanged" />
+                            <TextBlock x:Name="LocalGrantStatusText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="LocalGrantReauthButton" Content="{l:T Zh='使用 Windows Hello 再认证', En='Re-authenticate with Windows Hello'}" Click="OnLocalGrantReauth" />
+                                <Button x:Name="ClearLocalGrantsButton" Content="{l:T Zh='清除本地授权 / 撤销', En='Clear local grants / revoke'}" Click="OnClearLocalGrants" />
+                            </StackPanel>
+                        </StackPanel>
                     </StackPanel>
                     <TextBlock Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"
                                Text="{l:T Zh='切换模式后需要重启 bwssh 才会生效。', En='A mode change takes effect after restarting bwssh.'}" />
