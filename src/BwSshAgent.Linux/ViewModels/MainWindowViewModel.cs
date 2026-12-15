@@ -3,13 +3,15 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using BwSshAgent.Linux.Models;
 using BwSshAgent.Linux.Rpc;
+using BwSshAgent.Linux.Services;
 
 namespace BwSshAgent.Linux.ViewModels;
 
 /// <summary>
-/// Read-only status view model. Every value shown comes from daemon RPCs or
+/// Linux GUI shell view model. Every value shown comes from daemon RPCs or
 /// local non-secret environment metadata; this class never reads credential
-/// files, mTLS keys or bearer tokens.
+/// files, mTLS keys or bearer tokens. Approval decisions and LocalGrant
+/// management go through the daemon RPC and PAM re-authentication.
 /// </summary>
 public sealed class MainWindowViewModel : INotifyPropertyChanged
 {
@@ -18,6 +20,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     private readonly IDaemonRpcClient _client;
     private readonly string _osUserName;
     private readonly Func<DateTimeOffset> _utcNow;
+    private readonly INotificationSink? _notifications;
 
     private bool _isLoading;
     private string _daemonStateText = "Loading";
@@ -34,6 +37,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     private string _approvalIdleStatusText = EmptyValue;
     private string _activityIdleStatusText = EmptyValue;
     private string _approvalDisabledReasonText = "";
+    private string _deviceLifecycleAlertText = "";
     private string _deviceErrorText = "";
     private string _deviceHintText = "";
     private string _trustStateText = "Loading";
@@ -42,19 +46,30 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
     private string _krlText = EmptyValue;
     private string _caKeyFingerprintsText = EmptyValue;
     private string _lastRefreshedText = EmptyValue;
+    private string _lastLifecycleNotificationKey = "";
 
     public MainWindowViewModel(
         IDaemonRpcClient client,
         string? osUserName = null,
-        Func<DateTimeOffset>? utcNow = null)
+        Func<DateTimeOffset>? utcNow = null,
+        IPasswordPrompt? passwordPrompt = null,
+        INotificationSink? notifications = null)
     {
         _client = client;
         _osUserName = string.IsNullOrWhiteSpace(osUserName) ? "unknown" : osUserName;
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
+        _notifications = notifications;
         _osUserText = $"{_osUserName} (uid unknown)";
+        Approval = new ApprovalViewModel(client, passwordPrompt ?? new CancellingPasswordPrompt(), notifications);
+        LocalGrants = new LocalGrantViewModel(client, passwordPrompt ?? new CancellingPasswordPrompt(), notifications, _utcNow);
+        DeviceEvents = new DeviceEventsViewModel(client);
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    public ApprovalViewModel Approval { get; }
+    public LocalGrantViewModel LocalGrants { get; }
+    public DeviceEventsViewModel DeviceEvents { get; }
 
     public string SocketPath => _client.SocketPath;
 
@@ -148,6 +163,12 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         private set => SetProperty(ref _approvalDisabledReasonText, value);
     }
 
+    public string DeviceLifecycleAlertText
+    {
+        get => _deviceLifecycleAlertText;
+        private set => SetProperty(ref _deviceLifecycleAlertText, value);
+    }
+
     public string DeviceErrorText
     {
         get => _deviceErrorText;
@@ -224,9 +245,20 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
                 $"\nstate: {daemon.StateDir}";
             ContractWarningText = CheckContractCompatibility(daemon.ContractVersion);
 
+            await LoadDeviceAsync(cancellationToken).ConfigureAwait(false);
+
+            var deviceRegistered = DeviceStateText == "Registered";
+            var approvalTask = Approval.ApprovalEntryEnabled
+                ? Approval.RefreshPendingAsync(cancellationToken)
+                : Task.FromResult(false);
+            var eventsTask = deviceRegistered
+                ? DeviceEvents.RefreshAsync(cancellationToken)
+                : Task.FromResult(false);
             await Task.WhenAll(
-                LoadDeviceAsync(cancellationToken),
-                LoadTrustAsync(cancellationToken)).ConfigureAwait(false);
+                LoadTrustAsync(cancellationToken),
+                eventsTask,
+                approvalTask,
+                LocalGrants.RefreshAsync(cancellationToken)).ConfigureAwait(false);
 
             LastRefreshedText = FormatTimestamp(_utcNow());
         }
@@ -235,6 +267,13 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             IsLoading = false;
         }
     }
+
+    /// <summary>One background poll tick for the approval inbox.</summary>
+    public Task<bool> PollApprovalsOnceAsync(CancellationToken cancellationToken = default) =>
+        Approval.PollOnceAsync(cancellationToken);
+
+    public Task<bool> LoadMoreDeviceEventsAsync(CancellationToken cancellationToken = default) =>
+        DeviceEvents.LoadMoreAsync(cancellationToken);
 
     private void ResetForRefresh()
     {
@@ -252,6 +291,9 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         KrlText = EmptyValue;
         CaKeyFingerprintsText = EmptyValue;
         LastRefreshedText = EmptyValue;
+        Approval.ResetState();
+        LocalGrants.ResetState();
+        DeviceEvents.SetUnavailable("Loading");
     }
 
     private void ShowDaemonUnavailable(DaemonRpcException ex)
@@ -274,6 +316,13 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         ResetDeviceFields();
         TrustStateText = transportDown ? "Unavailable" : "Error";
         ResetTrustFields();
+        Approval.SetDeviceGate(
+            false,
+            transportDown
+                ? "Approval entry disabled: daemon unavailable. Start it with: systemctl --user start ssh-ca-daemon.service"
+                : "Approval entry disabled: daemon error.");
+        LocalGrants.SetUnavailable(transportDown ? "Unavailable" : "Error", DaemonDetailText);
+        DeviceEvents.SetUnavailable(transportDown ? "Unavailable" : "Error", DaemonDetailText);
         if (!transportDown && ex.Kind is not DaemonErrorKind.Configuration)
         {
             DeviceErrorText = DaemonDetailText;
@@ -301,6 +350,14 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             ApprovalIdleStatusText = FormatAssessment(status.ApprovalIdle);
             ActivityIdleStatusText = FormatAssessment(status.ActivityIdle);
             ApprovalDisabledReasonText = status.ApprovalDisabledReason ?? "";
+
+            var approvalEnabled = status.ApprovalCapable && !status.Revoked && !status.ApprovalRevoked &&
+                (status.ApprovalEnabled || string.IsNullOrWhiteSpace(status.ApprovalDisabledReason));
+            var explanation = BuildApprovalDisabledExplanation(status);
+            Approval.SetDeviceGate(approvalEnabled, explanation);
+            LocalGrants.SetDeviceRevocationHint(status.Revoked, status.ApprovalRevoked, status.RevocationReason);
+            DeviceLifecycleAlertText = BuildLifecycleAlert(status);
+            PublishLifecycleNotification(status, DeviceLifecycleAlertText);
         }
         catch (DaemonRpcException ex) when (IsUnregistered(ex))
         {
@@ -308,6 +365,11 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             ResetDeviceFields();
             DeviceErrorText = "";
             DeviceHintText = "This OS user is not enrolled. Run: ssh-ca enroll --token-file <token-file>";
+            Approval.SetDeviceGate(
+                false,
+                "Approval entry disabled: this OS user is not enrolled. Run: ssh-ca enroll --token-file <token-file>");
+            LocalGrants.SetDeviceRevocationHint(false, false, null);
+            DeviceEvents.SetUnavailable("Unavailable", "Device is not registered.");
         }
         catch (DaemonRpcException ex)
         {
@@ -315,7 +377,105 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             ResetDeviceFields();
             DeviceHintText = "";
             DeviceErrorText = DescribeRpcFailure("Device status", ex);
+            Approval.SetDeviceGate(false, "Approval entry disabled: device status failed.");
+            DeviceEvents.SetUnavailable("Error", DeviceErrorText);
         }
+    }
+
+    private static string BuildApprovalDisabledExplanation(DeviceStatus status)
+    {
+        if (status.Revoked)
+        {
+            var reason = string.IsNullOrWhiteSpace(status.RevocationReason) ? "" : $": {status.RevocationReason}";
+            return $"Approval entry disabled: device revoked{reason}.";
+        }
+        if (status.ApprovalRevoked)
+        {
+            var reason = string.IsNullOrWhiteSpace(status.RevocationReason) ? "" : $": {status.RevocationReason}";
+            return $"Approval entry disabled: approval capability revoked{reason}. Ask the CA to reassign this approval device.";
+        }
+        if (!status.ApprovalCapable)
+        {
+            return string.IsNullOrWhiteSpace(status.ApprovalDisabledReason)
+                ? "Approval entry disabled: this device is not approval-capable (approval_capable=false)."
+                : $"Approval entry disabled: approval_capable=false ({status.ApprovalDisabledReason}).";
+        }
+        if (!status.ApprovalEnabled)
+        {
+            return string.IsNullOrWhiteSpace(status.ApprovalDisabledReason)
+                ? "Approval entry disabled: server reports approval_enabled=false."
+                : $"Approval entry disabled: {status.ApprovalDisabledReason}.";
+        }
+        return "";
+    }
+
+    private static string BuildLifecycleAlert(DeviceStatus status)
+    {
+        var alerts = new List<string>();
+        if (status.Revoked)
+        {
+            var at = FormatTimestamp(status.RevokedAt);
+            var reason = string.IsNullOrWhiteSpace(status.RevocationReason) ? "" : $": {status.RevocationReason}";
+            alerts.Add(
+                $"Device revoked ({at}{reason}). Approval entry is disabled, LocalGrants are invalidated and certificate issuance stops; re-enroll a new device.");
+        }
+        if (status.ApprovalRevoked)
+        {
+            var at = FormatTimestamp(status.ApprovalRevokedAt);
+            var reason = string.IsNullOrWhiteSpace(status.RevocationReason) ? "" : $": {status.RevocationReason}";
+            alerts.Add(
+                $"Approval capability revoked ({at}{reason}). Approval entry is disabled and LocalGrant auto-sign is disabled; request CA reassignment.");
+        }
+        if (status.ApprovalIdle is { } approvalIdle &&
+            (approvalIdle.Level is "APPROACHING" or "EXPIRED" || approvalIdle.Approaching || approvalIdle.Expired))
+        {
+            var threshold = FormatThreshold(approvalIdle.ThresholdSeconds);
+            var when = approvalIdle.Expired
+                ? $"expired at {FormatTimestamp(approvalIdle.Deadline)}"
+                : $"approaching: {FormatRemaining(approvalIdle.RemainingSeconds)} remaining until {FormatTimestamp(approvalIdle.Deadline)}";
+            alerts.Add($"Approval idle {approvalIdle.Level} ({threshold} server threshold, {when}).");
+        }
+        if (status.ActivityIdle is { } activityIdle &&
+            (activityIdle.Level is "APPROACHING" or "EXPIRED" || activityIdle.Approaching || activityIdle.Expired))
+        {
+            var threshold = FormatThreshold(activityIdle.ThresholdSeconds);
+            var when = activityIdle.Expired
+                ? $"expired at {FormatTimestamp(activityIdle.Deadline)}"
+                : $"approaching: {FormatRemaining(activityIdle.RemainingSeconds)} remaining until {FormatTimestamp(activityIdle.Deadline)}";
+            alerts.Add($"Activity idle {activityIdle.Level} ({threshold} server threshold, {when}; no heartbeat endpoint — server status only).");
+        }
+        return string.Join("\n", alerts);
+    }
+
+    private void PublishLifecycleNotification(DeviceStatus status, string alertText)
+    {
+        if (string.IsNullOrWhiteSpace(alertText))
+        {
+            _lastLifecycleNotificationKey = "";
+            return;
+        }
+        var key = string.Join("|",
+            status.Revoked,
+            status.ApprovalRevoked,
+            status.ApprovalIdle?.Level ?? "",
+            status.ActivityIdle?.Level ?? "",
+            status.ApprovalCapable);
+        if (string.Equals(key, _lastLifecycleNotificationKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+        _lastLifecycleNotificationKey = key;
+        var revoked = status.Revoked || status.ApprovalRevoked;
+        var title = status.Revoked
+            ? "Device revoked"
+            : status.ApprovalRevoked
+                ? "Approval capability revoked"
+                : "Device lifecycle warning";
+        _notifications?.Notify(new AppNotification(
+            title,
+            alertText,
+            revoked ? NotificationSeverity.Error : NotificationSeverity.Warning,
+            _utcNow()));
     }
 
     private async Task LoadTrustAsync(CancellationToken cancellationToken)
@@ -373,6 +533,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         ApprovalIdleStatusText = EmptyValue;
         ActivityIdleStatusText = EmptyValue;
         ApprovalDisabledReasonText = "";
+        DeviceLifecycleAlertText = "";
     }
 
     private void ResetTrustFields()

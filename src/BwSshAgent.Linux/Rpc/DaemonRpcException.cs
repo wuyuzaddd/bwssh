@@ -22,6 +22,18 @@ public enum DaemonRpcErrorKind
     Unauthorized,
     Forbidden,
     NotFound,
+    AuthFailed,
+    AuthCancelled,
+    AuthTimeout,
+    AuthRateLimited,
+    AuthBackoff,
+    AuthHelperUnavailable,
+    AuthInvalidState,
+    AuthError,
+    ApprovalReauthRequired,
+    ApprovalConflict,
+    ApprovalTimeout,
+    LocalGrantReauthRequired,
 }
 
 /// <summary>Sanitized client-side classification of a daemon RPC/protocol failure.</summary>

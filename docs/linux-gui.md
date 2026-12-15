@@ -1,12 +1,12 @@
-# Linux GUI (Avalonia foundation)
+# Linux GUI (Avalonia): status, approvals, LocalGrant and notifications
 
-`src/BwSshAgent.Linux` is a standalone `net10.0` Avalonia desktop status app for
-Linux. It is a read-only thin UI on top of the per-OS-user `ssh-ca-daemon`
-Unix-socket JSON-RPC daemon. It does **not** reference `BwSshAgent.Core`, the
-Windows-only agent/vault code, and it never reads or persists mTLS private
-keys, device certificates, device tokens or enrollment tokens. The Windows
-projects and macOS build are unchanged; macOS CI remains deferred/manual
-(`run_macos=true`) and is not claimed green.
+`src/BwSshAgent.Linux` is a standalone `net10.0` Avalonia desktop app for
+Linux. It is a thin UI on top of the per-OS-user `ssh-ca-daemon` Unix-socket
+JSON-RPC daemon. It does **not** reference `BwSshAgent.Core`, the Windows-only
+agent/vault code, and it never reads or persists mTLS private keys, device
+certificates, device tokens, approver tokens, LocalGrant signatures or PAM
+responses. Windows projects are unchanged (x64/arm64 non-regression); macOS CI
+remains deferred/manual (`run_macos=true`) and is not claimed green.
 
 ## Vocabulary
 
@@ -14,6 +14,10 @@ projects and macOS build are unchanged; macOS CI remains deferred/manual
   reported by `daemon.status`.
 - **Subject**: the SSH CA identity (`subject_account` / `subject_uuid`) bound to
   the OS user's enrolled device, reported by `device.status`.
+- **PAM re-authentication**: an interactive no-echo PASSWORD challenge proxied
+  through the daemon `auth.start`/`auth.respond`/`auth.cancel` RPC to the root
+  `ssh-ca-pam-helper`. The password is sent only over the same-OS-user Unix
+  socket and is never logged, persisted or cached in the GUI.
 
 ## Build and test
 
@@ -26,10 +30,15 @@ dotnet test --project tests/BwSshAgent.Linux.Tests/BwSshAgent.Linux.Tests.csproj
 ```
 
 The tests are headless and require no display. They start a fake daemon on a
-real Unix domain socket and exercise the production JSON-RPC client and view
-model: normal status, unregistered device, unavailable daemon, timeout,
-disconnect, malformed/oversized responses, JSON-RPC error-code mapping,
-protocol-contract warning, trust unavailable, and threshold states.
+real Unix domain socket and exercise the production JSON-RPC client, PAM flow,
+notification sink and view models: status/trust/device errors, approval
+list/detail display fields, `poll_after_seconds`/`next_cursor` polling, 409
+refreshes, APPROVE/DENY PAM challenge/cancel/failure/timeout, remembered
+authorization, routing/fallback and single-device/two-person 403/409
+classification, LocalGrant list/get/status/enable/reenable/reauth/clear and
+confirmation/TTL validation, device lifecycle history/empty state/server
+thresholds, `approval_capable=false` gating, notifications, and no-secret /
+no-client-audit checks.
 
 ### Linux runtime dependencies
 
@@ -57,9 +66,8 @@ dotnet publish src/BwSshAgent.Linux/BwSshAgent.Linux.csproj \
 ./artifacts/linux-x64/BwSshAgent.Linux
 ```
 
-The CI `linux` job uploads `artifacts/linux-x64` as artifact
-`bwssh-linux-x64`. The publish output contains the app host and the bundled
-.NET runtime; no system .NET installation is required at runtime.
+The CI `linux` job builds the Linux solution, runs the headless tests and uploads
+`artifacts/linux-x64` as artifact `bwssh-linux-x64`.
 
 ## Daemon connection
 
@@ -93,50 +101,159 @@ failures separately from daemon RPC error codes:
 | `-32001` | Unauthorized (HTTP 401 / expired token) |
 | `-32003` | Forbidden (HTTP 403) |
 | `-32004` | Not found (HTTP 404 / self-only rejection) |
+| `-32010`..`-32017` | PAM failure/cancel/timeout/rate-limit/backoff/helper unavailable/invalid state/error |
+| `-32020` | PAM re-authentication required or stale for approval decisions |
+| `-32021` | Approval conflict (HTTP 409): stale revision, already decided, no longer pending |
+| `-32022` | Approval request to the CA timed out |
+| `-32030` | PAM re-authentication required for LocalGrant enable/reauth |
 
-The GUI calls only these read-only methods:
+RPC methods used by the GUI:
 
-- `daemon.status` — daemon version, contract version, uid, pid, paths;
-- `device.status` — Subject, `device_uuid`, `approval_capable`, hostname,
-  last seen/approval, server-provided approval/activity idle thresholds and
-  60/30-day assessments (`NONE` / `APPROACHING` / `EXPIRED`);
-- `trust.status` — CA bundle/key fingerprint metadata, KRL version/ETag and
-  trust sync result from the daemon's read-only status file.
+- `daemon.status`, `trust.status` — daemon/contract/trust metadata;
+- `device.status`, `device.events` — Subject/device status, server idle
+  thresholds, revocation flags and read-only lifecycle history;
+- `approval.pending`, `approval.detail` — pending inbox/detail;
+- `auth.start`, `auth.respond`, `auth.cancel` — interactive PAM challenge;
+- `approval.decide` — signed APPROVE/DENY through the daemon;
+- `localgrant.list`, `localgrant.status`, `localgrant.get`,
+  `localgrant.enable`, `localgrant.reenable`, `localgrant.reauth`,
+  `localgrant.clear` — LocalGrant/auto-sign management.
 
-It does not call `device.enroll`, `cert.request`, `audit.upload`, approval or
-auth RPCs, and does not write any CA or local state. A daemon whose
-`contract_version` major is not `v1` is shown as running with an unsupported
-contract warning.
+The GUI never sends `LOCAL_GRANT`, never writes approval/grant audit records or
+device heartbeat/status events, and never calls `audit.upload`. The CA remains
+the sole authority for approval/grant audit, routing/fallback, Single-Device
+Mode, two-person rules and certificate signing.
 
-## UI states
+## Status, device lifecycle and entry gating
 
 - **Daemon unavailable / empty**: socket missing, connect/request timeout, or
   disconnect, with the `systemctl --user start ssh-ca-daemon.service` hint. OS
   user is still shown with `uid unknown`.
-- **Not registered**: daemon reachable but `device.status` reports this OS user
-  is not enrolled; the UI shows the `ssh-ca enroll --token-file ...` hint and
-  leaves Subject/device fields empty.
-- **Error**: protocol or RPC failures (401/403/404 etc.) are shown in the
-  affected card with a sanitized message; other cards still render when
-  possible.
-- **Trust unavailable**: `trust.status` `available=false` shows the daemon's
-  reason while device status remains visible.
+- **Not registered**: `device.status` reports this OS user is not enrolled; the
+  UI shows the `ssh-ca enroll --token-file ...` hint and disables approval.
 - **Registered**: daemon, OS user (uid), Subject, `device_uuid`,
-  `approval_capable`, approval/activity 60/30-day status, and CA/KRL/trust
-  metadata are displayed read-only.
+  `approval_capable`, hostname, last seen/approval, and CA/KRL/trust metadata.
+- **Idle thresholds**: prompts and labels use the daemon/server fields
+  `approval_idle_revoke_after_seconds` and
+  `heartbeat_idle_revoke_after_seconds` with their quotas/assessments
+  (`NONE`/`APPROACHING`/`EXPIRED`); 60/30-day defaults are never hard-coded.
+  There is no heartbeat endpoint: the GUI only reads server status and never
+  writes status/heartbeat/lifecycle events.
+- **Revoked / approval_revoked**: the device card shows a clear alert with the
+  reason/time, disables the approval entry, and LocalGrant shows that grants
+  were cleared and auto-sign disabled.
+- **`approval_capable=false`**: the approval entry is disabled with an
+  explanation (server reason if present) and no `approval.pending` RPC is
+  attempted.
+- **Device event history**: `device.events` is shown newest-first with
+  pagination via `next_cursor`; an empty stream shows
+  `No device lifecycle events.` as a valid empty state.
+
+## Approvals
+
+The approvals card shows pending requests and a detail panel. Every field is
+from the daemon snapshot:
+
+- Subject, Initiator (hostname/IP/account/device), Target, TransportHop,
+  App_Context/source, Principals, PublicKey algorithm/fingerprint, risk
+  level/flags, attestation, policy ID/reasons, TTL/effective TTL,
+  certificate purpose, connection mode, status, **revision**, **expiry** and
+  **remembered_authorization** (`matched`/scope, local hint only);
+- display-only **routing** (`approver_device_text`, designated device/this
+  device/no designated device) and **Approval Fallback** phase/countdown from
+  `approval_fallback_at`/`routing`, computed with the server-aligned time. The
+  GUI never opens fallback locally and never invents broadcast targets,
+  `required_approvals` or `single_device_mode`.
+
+Polling follows the daemon `poll_after_seconds` (1–60) and `next_cursor`: the
+next poll uses the returned cursor and refreshes from the first page after the
+cursor reaches `none`. A detail or decision 409 conflict refreshes the pending
+list (and detail) and asks the user to review the latest revision before
+retrying; stale revision decisions are never silently overwritten.
+
+### APPROVE / DENY and PAM re-authentication
+
+- **APPROVE** uses the selected revision and optional reason; the optional
+  "Remember this approval" sends audit-only `remembered_authorization`
+  (`enabled`, scope, TTL). **DENY** requires a non-empty reason client-side.
+- Every decision first runs the daemon PAM PASSWORD challenge. The dialog uses
+  no-echo input for non-echo challenges; cancel sends `auth.cancel` and
+  failure/cancel/timeout/helper-unavailable stops before any
+  `approval.decide` RPC. The password is never written to disk, logs, UI state
+  or notifications.
+- `approval.decide` goes only through the daemon, which signs
+  `request_id + "\n" + revision + "\n" + decision` with the enrolled device key
+  and adds the idempotency key. The GUI displays clear messages for:
+  - routing/fallback 403/409 (designated device exclusive window, fallback
+    eligibility);
+  - Single-Device Mode and two-person 403/409;
+  - revision conflict / no longer pending / 404 refresh;
+  - 401 approver token errors (refresh short-lived IdP/MDM token);
+  - `-32020` re-authentication required/stale;
+  - `-32022` timeout with outcome unknown and a refreshed list.
+- The UI explicitly states **永久批准 ≠ 永久证书** — approval and remembered
+  authorization never extend certificate TTL or bypass CA policy.
+
+## LocalGrant and auto-sign
+
+The LocalGrant card manages remembered authorization without exposing secrets:
+
+- Shows non-secret `auto_sign_enabled`, `requires_reauth`/reauthenticated,
+  current/default/min/max TTL (1–1440 min, default 15, max 24h), active grant
+  count, last clear reason/time, last re-auth purpose/time, runtime store path,
+  and grants with exact scope (device/process/Target/Principal/key fingerprint),
+  issued/expiry and remaining time. Signature material, private keys and tokens
+  are never returned to or displayed by the GUI.
+- **Enable / Re-enable auto-sign** requires an explicit secondary confirmation
+  dialog plus PAM re-authentication and a valid TTL before calling
+  `localgrant.enable`/`localgrant.reenable` with `confirmed=true`. Cancel,
+  failure or invalid TTL changes nothing.
+- **Re-authenticate** (`manual`, `unlock`, `resume`) runs PAM then
+  `localgrant.reauth`; it satisfies the post-clear requirement without
+  re-enabling disabled auto-sign by itself.
+- **Clear / Clear + disable auto-sign** calls `localgrant.clear`
+  (`disable_auto_sign`), removes grants from the list, reports
+  `cleared_grants`, and reminds the user that PAM re-authentication is required
+  before auto-sign is used again.
+- Runtime-only and expiry notices are always shown; lock/idle/suspend/unlock/
+  resume/logout/device-revocation/identity-change/manual-clear reasons are
+  explained. Manual clear and lock/revoke hints also mark that PAM is needed.
+- Auto-sign scope is exact; a new process/Target/Principal/key fingerprint
+  mints a new grant. The UI states **永久批准 ≠ 永久证书**.
+
+## Notifications
+
+An in-window toast/banner (with window title prefix) is shown for:
+
+- new pending approvals (each request ID notifies once; pagination does not
+  duplicate), and
+- decision outcomes (approved/denied/issued, certificate ready/pending);
+- decision failures, PAM cancel/failure/timeout, LocalGrant enable/clear
+  results, and device lifecycle warnings (revoked/approval_revoked/idle
+  approaching/expired).
+
+Notifications are informational only, contain no secrets/tokens/private keys,
+and never trigger or repeat approval/grant audit writes.
 
 ## Troubleshooting
 
-1. Check the daemon: `systemctl --user status ssh-ca-daemon.service` and
-   `ssh-ca daemon status`.
-2. Confirm the socket path: `echo "$XDG_RUNTIME_DIR/ssh-ca/daemon.sock"`; if
-   `XDG_RUNTIME_DIR` is unset, use `$XDG_STATE_HOME/ssh-ca/run/daemon.sock`.
-3. If the daemon is down, start it:
-   `systemctl --user start ssh-ca-daemon.service` (or run `ssh-ca-daemon`).
-4. If the device shows **Not registered**, enroll as this OS user:
-   `ssh-ca enroll --token-file /run/secrets/ssh-ca-enrollment-token`.
-5. If trust is unavailable, check that the system `ssh-ca-trust-sync` service
-   has written `/var/lib/ssh-ca/trust/status/status.json`.
-6. If the GUI fails to start on a minimal Ubuntu image, install the Avalonia
-   runtime libraries listed above.
-7. If a custom socket is needed, pass `--socket PATH` (absolute path).
+| Symptom | Likely cause | Resolution |
+|---|---|---|
+| Daemon unavailable / timeouts | `ssh-ca-daemon` not running, socket path mismatch, config error | `systemctl --user status ssh-ca-daemon.service`; `ssh-ca daemon status`; confirm `$XDG_RUNTIME_DIR/ssh-ca/daemon.sock` or pass `--socket` |
+| Approval card disabled with explanation | `approval_capable=false`, non-GUI device, device revoked, approval capability revoked | ask CA/MDM to designate/reassign an approval device and re-enroll/refresh; do not bypass locally |
+| Pending approvals error `401` | missing/invalid/expired short-lived approver token or fingerprint mismatch | provision a fresh PASSWORD approver JWT bound to this device UUID/mTLS fingerprint; check clock |
+| Pending/detail/decision `403` | routing/fallback exclusive window, Single-Device Mode, two-person rule, capability denied | follow the routing/fallback text and CA policy; use the designated device or wait for server fallback |
+| Decision `409` / revision conflict | request changed, already decided, expired/purged | the list refreshes automatically; select the request again, review the latest revision and retry |
+| Decision `-32020` | PAM auth missing/stale or session locked/suspended | unlock/resume and complete the PAM dialog; re-auth if needed |
+| PAM dialog fails/cancels/times out | wrong password, user cancel, timeout, rate limit/backoff, helper down | check `systemctl status ssh-ca-pam-helper.service`, `ssh-ca auth status`; wait for retry window; no decision/grant change was sent |
+| Decision timeout `-32022` | CA slow/unreachable or timeout too short | outcome unknown: review refreshed pending list/CA before retrying; do not blindly repeat |
+| LocalGrant auto-sign disabled after restart/lock | runtime-only grants are cleared on daemon start/reboot/lock/suspend/logout/revocation | unlock/resume, re-authenticate, then confirm Re-enable/Enable with PAM |
+| LocalGrant `-32030` | PAM re-authentication required/stale for enable/reauth | complete the PAM dialog (unlock/resume first if locked) |
+| LocalGrant rejection `LOCAL_GRANT_INVALID: ...` | CA rejected expired/changed scope, signature or policy | check clock/scope; clear grants and re-enable/re-authenticate; inspect CA audit reasons |
+| Device revoked/approval_revoked or idle prompts | server revoked device/capability or server thresholds reached | re-enroll/reassign device; event history is read-only — the GUI never forges heartbeat/status |
+| Trust unavailable | system `ssh-ca-trust-sync` has not written `/var/lib/ssh-ca/trust/status/status.json` | check `ssh-ca-trust-sync.service` and `ssh-ca trust status` |
+| GUI fails to start on minimal Ubuntu | missing Avalonia/X11/GTK runtime libraries | install the packages listed above |
+| Custom socket needed | non-default daemon socket | pass absolute `--socket PATH` |
+
+If the GUI shows **Not registered**, enroll as this OS user:
+`ssh-ca enroll --token-file /run/secrets/ssh-ca-enrollment-token`.
