@@ -28,7 +28,7 @@ public sealed partial class KeysPage : Page, IRefreshable
     public KeysPage()
     {
         InitializeComponent();
-        InfoBars.CollapseWhenClosed(ReauthBar, CaBar, PipeBar, SyncErrorBar, DecryptBar, ActionBar);
+        InfoBars.CollapseWhenClosed(ReauthBar, CaBar, LocalGrantBar, PipeBar, SyncErrorBar, DecryptBar, ActionBar);
     }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
@@ -117,6 +117,7 @@ public sealed partial class KeysPage : Page, IRefreshable
         }).ToList();
 
         RefreshCaBar(caMode);
+        RefreshLocalGrantBar(caMode);
 
         var names = keys.ToDictionary(k => k.CipherId, k => k.Name, StringComparer.OrdinalIgnoreCase);
         var grants = Host.Agent.ActiveGrants.Select(g => DescribeGrant(g.Identity, g.Expires, names)).ToList();
@@ -139,6 +140,35 @@ public sealed partial class KeysPage : Page, IRefreshable
         return L.T(
             $"证书 · 到期 {expires.LocalDateTime:yyyy-MM-dd HH:mm:ss}（{left}） · {key.Fingerprint}",
             $"Certificate · expires {expires.LocalDateTime:yyyy-MM-dd HH:mm:ss} ({left}) · {key.Fingerprint}");
+    }
+
+    private void RefreshLocalGrantBar(bool caMode)
+    {
+        var grants = Host.LocalGrants;
+        var show = caMode && grants != null && grants.AutoSignEnabled && grants.RequiresReauth;
+        LocalGrantBar.Message = CaUiCopy.LocalGrantReauthRequired;
+        LocalGrantBar.IsOpen = show;
+    }
+
+    private async void OnLocalGrantReauth(object sender, RoutedEventArgs e)
+    {
+        var grants = Host.LocalGrants;
+        if (grants == null)
+        {
+            return;
+        }
+        try
+        {
+            await grants.ReauthenticateAsync(LocalGrantReauthPurposes.Manual, CancellationToken.None);
+            ShowAction(InfoBarSeverity.Success, L.T("已重新认证", "Re-authenticated"),
+                L.T("自动签发已恢复，直到下一次锁屏、退出、撤销、解锁或恢复。",
+                    "Auto-sign is available again until the next lock, exit, revocation, unlock or resume."));
+        }
+        catch (Exception ex)
+        {
+            ShowAction(InfoBarSeverity.Error, L.T("再认证失败", "Re-authentication failed"), ex.Message);
+        }
+        Refresh();
     }
 
     private void RefreshCaBar(bool caMode)

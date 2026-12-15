@@ -13,9 +13,10 @@ namespace BwSshAgent.Core.Security;
 /// assertion is separately signed by the enrolled device key. It works in CA mode without needing a
 /// Bitwarden vault or hello.dat.
 /// </summary>
-public sealed class WindowsHelloApprovalGate : IApprovalLocalGate
+public sealed class WindowsHelloApprovalGate : IApprovalLocalGate, ILocalGrantReauthGate
 {
     private const string CredentialName = "BwSshAgent.Approval";
+    private const string LocalGrantCredentialName = "BwSshAgent.LocalGrant";
 
     public async Task<DateTimeOffset> AuthenticateAsync(
         string requestId,
@@ -58,6 +59,76 @@ public sealed class WindowsHelloApprovalGate : IApprovalLocalGate
                 "approval\n" + requestId + "\n" + expectedRevision.ToString(
                     System.Globalization.CultureInfo.InvariantCulture) + "\n" + decision);
             var challenge = SHA256.HashData(challengePayload);
+            var result = await credential.RequestSignAsync(challenge.AsBuffer());
+            if (result.Status != KeyCredentialStatus.Success)
+            {
+                throw new CaApprovalGateException(StatusMessage(result.Status));
+            }
+            return DateTimeOffset.UtcNow;
+        }
+        catch (CaApprovalGateException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw new CaApprovalGateException(
+                L.T("Windows Hello 验证失败：", "Windows Hello verification failed: ") + ex.Message, ex);
+        }
+        finally
+        {
+            await focus.CancelAsync();
+        }
+    }
+
+
+    /// <summary>
+    /// Fresh Windows Hello proof for enabling/re-authenticating LocalGrant auto-sign. The signed
+    /// challenge is bound to the purpose and discarded; it does not authorize any individual issuance.
+    /// </summary>
+    public async Task<DateTimeOffset> ReauthenticateAsync(string purpose, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(purpose) || purpose.Length > 64)
+        {
+            throw new CaApprovalGateException("LocalGrant re-authentication purpose is invalid.");
+        }
+        if (!await HelloProtector.IsSupportedAsync())
+        {
+            throw new CaApprovalGateException(
+                L.T("此设备未设置 Windows Hello，无法启用自动签发。",
+                    "Windows Hello is not set up on this device; auto-sign cannot be enabled."));
+        }
+        using var focus = new CancellationTokenSource();
+        WindowFocus.FocusSecurityPromptWhile(focus.Token);
+        try
+        {
+            var opened = await KeyCredentialManager.OpenAsync(LocalGrantCredentialName);
+            KeyCredential credential;
+            if (opened.Status == KeyCredentialStatus.Success)
+            {
+                credential = opened.Credential;
+            }
+            else if (opened.Status == KeyCredentialStatus.NotFound)
+            {
+                var created = await KeyCredentialManager.RequestCreateAsync(
+                    LocalGrantCredentialName, KeyCredentialCreationOption.FailIfExists);
+                if (created.Status != KeyCredentialStatus.Success)
+                {
+                    throw new CaApprovalGateException(StatusMessage(created.Status));
+                }
+                credential = created.Credential;
+            }
+            else
+            {
+                throw new CaApprovalGateException(StatusMessage(opened.Status));
+            }
+
+            var challenge = SHA256.HashData(Encoding.UTF8.GetBytes("local_grant\n" + purpose));
             var result = await credential.RequestSignAsync(challenge.AsBuffer());
             if (result.Status != KeyCredentialStatus.Success)
             {

@@ -96,6 +96,9 @@ public sealed class CaCertificateRequestBody
     [JsonPropertyName("audit")]
     public required CaAuditContext Audit { get; init; }
 
+    [JsonPropertyName("local_grant")]
+    public CaLocalGrant? LocalGrant { get; init; }
+
     [JsonPropertyName("client")]
     public CaClientInfo? Client { get; init; }
 }

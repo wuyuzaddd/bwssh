@@ -131,7 +131,8 @@ public sealed class CaRuntime : IDisposable
     public CaCredentialProvider CreateProvider(
         Action<string>? diagnostics = null,
         TimeProvider? timeProvider = null,
-        string? clientVersion = null) =>
+        string? clientVersion = null,
+        LocalGrantService? localGrants = null) =>
         new(
             Store,
             Manifest.Profile,
@@ -139,7 +140,8 @@ public sealed class CaRuntime : IDisposable
             CaClients.CreateDeviceFactory(ClientOptions(diagnostics)),
             timeProvider: timeProvider,
             diagnostics: diagnostics,
-            clientVersion: clientVersion);
+            clientVersion: clientVersion,
+            localGrants: localGrants);
 
     /// <summary>Enrollment inputs: all identifiers come from the manifest and MDM profile.</summary>
     public CaEnrollmentSpec EnrollmentSpec() => new()

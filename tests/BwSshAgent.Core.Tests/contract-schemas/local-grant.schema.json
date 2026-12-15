@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LocalGrant",
+  "description": "Client-local authorization remembered by a GUI client. It lets the same process/target/principal reuse a short-lived certificate request without another human prompt, but never changes the certificate TTL and never bypasses CA availability. Limits: 1-1440 minutes, default 15, maximum 24h. The client clears the grant on lock, logout or reboot; enabling auto-sign requires explicit second confirmation plus re-authentication, and unlock/resume requires re-authentication (not every issuance). The CA verifier enforces 0 < expires_at - issued_at <= 24h (CA implementation is a follow-up). The signature covers the UTF-8 canonical payload: grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at. In that payload, issued_at and expires_at MUST be rendered as UTC time.RFC3339Nano (Go trims trailing fractional zeros); the +00:00 offset and fixed 3/6/9-digit fractional precision are not canonical.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "grant_id",
+    "device_uuid",
+    "process_identity",
+    "target_uuid",
+    "principal",
+    "public_key_fingerprint_sha256",
+    "issued_at",
+    "expires_at",
+    "signature"
+  ],
+  "properties": {
+    "grant_id": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "device_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "process_identity": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Stable process-instance identity on the device, e.g. image path plus PID plus creation time.",
+      "pattern": "^[^\\x00\\r\\n]+$"
+    },
+    "target_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "principal": { "$ref": "./common.schema.json#/$defs/Principal" },
+    "public_key_fingerprint_sha256": { "$ref": "./common.schema.json#/$defs/Sha256Fingerprint" },
+    "issued_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "expires_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "signature": {
+      "type": "string",
+      "description": "Base64-encoded device signature over the canonical payload. The signature key is the enrolled device key; key_id is optional.",
+      "contentEncoding": "base64",
+      "minLength": 16,
+      "maxLength": 16384
+    },
+    "signature_key_id": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "Optional identifier of the enrolled device key used to sign the grant."
+    }
+  }
+}
