@@ -67,16 +67,27 @@ public sealed class CaDeviceLifecycleService
             using var client = _clientFactory(identity);
             var status = await client.GetDeviceStatusAsync(
                 identity.DeviceUuid, identity.DeviceToken, ct).ConfigureAwait(false);
+            string? clearError = null;
             if (status.RevokedAt.HasValue || status.ApprovalRevokedAt.HasValue)
             {
                 // Device revocation or approval-capability revocation invalidates any local auto-sign
-                // grant on every status poll, not just on re-enrollment.
-                _localGrants?.OnDeviceRevoked();
+                // grant on every status poll, not just on re-enrollment. A store clear failure must
+                // not block the revoked status update itself.
+                try
+                {
+                    _localGrants?.OnDeviceRevoked();
+                }
+                catch (Exception ex)
+                {
+                    clearError = CaDeviceLifecycleErrors.Describe(ex);
+                    _diagnostics?.Invoke(
+                        "Failed to clear LocalGrants after device revocation: " + clearError);
+                }
             }
             _status = status;
             _assessment = CaDeviceLifecycleEvaluator.Evaluate(status, _time.GetUtcNow());
             _serverTime = _assessment.EvaluatedAt;
-            _lastError = null;
+            _lastError = clearError;
             Changed?.Invoke();
             return status;
         }

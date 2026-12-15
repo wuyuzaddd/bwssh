@@ -33,6 +33,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     private bool _refreshing;
     private bool _deciding;
     private bool _updatingList;
+    private int _navigationGeneration;
 
     private AppHost Host => _window!.Host;
 
@@ -45,6 +46,8 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
+        _navigationGeneration++;
+        ReleaseTimers();
         _window = (MainWindow)e.Parameter;
         _service = Host.Approvals;
         _localDeviceUuid = Host.Ca?.DeviceUuid;
@@ -69,19 +72,27 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
-        _pollTimer?.Stop();
-        if (_pollTimer != null)
-        {
-            _pollTimer.Tick -= OnPollTick;
-        }
-        _countdownTimer?.Stop();
-        if (_countdownTimer != null)
-        {
-            _countdownTimer.Tick -= OnCountdownTick;
-        }
+        _navigationGeneration++;
+        ReleaseTimers();
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
+    }
+
+    private void ReleaseTimers()
+    {
+        if (_pollTimer != null)
+        {
+            _pollTimer.Stop();
+            _pollTimer.Tick -= OnPollTick;
+            _pollTimer = null;
+        }
+        if (_countdownTimer != null)
+        {
+            _countdownTimer.Stop();
+            _countdownTimer.Tick -= OnCountdownTick;
+            _countdownTimer = null;
+        }
     }
 
     public void Refresh()
@@ -123,6 +134,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     {
         var service = _service;
         var cts = _cts;
+        var generation = _navigationGeneration;
         if (service == null || cts == null || _refreshing || _deciding)
         {
             return;
@@ -151,6 +163,10 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
                     statusError = CaDeviceLifecycleErrors.Describe(ex);
                 }
             }
+            if (!IsCurrent(cts, generation))
+            {
+                return;
+            }
             UpdateApprovalGate();
             if (statusError != null)
             {
@@ -160,32 +176,43 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
             {
                 // Device/approval-capability revocation: keep the page usable but disable every
                 // approval entry point and explain why until the device is re-designated.
-                SchedulePoll();
+                SchedulePoll(cts, generation);
                 return;
             }
             await service.RefreshAsync(token);
+            if (!IsCurrent(cts, generation))
+            {
+                return;
+            }
             UpdateRows();
             if (_selectedRequestId != null)
             {
                 if (service.Pending.Any(p => string.Equals(p.RequestId, _selectedRequestId, StringComparison.OrdinalIgnoreCase)))
                 {
                     await LoadDetailAsync(showConflictRefresh: false);
+                    if (!IsCurrent(cts, generation))
+                    {
+                        return;
+                    }
                 }
                 else
                 {
                     ClearDetail();
                 }
             }
-            SchedulePoll();
+            SchedulePoll(cts, generation);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         catch (Exception ex)
         {
-            ShowMessage(InfoBarSeverity.Error, L.T("刷新待审批列表失败", "Could not refresh pending approvals"),
-                CaApprovalErrors.Describe(ex));
-            SchedulePoll();
+            if (IsCurrent(cts, generation))
+            {
+                ShowMessage(InfoBarSeverity.Error, L.T("刷新待审批列表失败", "Could not refresh pending approvals"),
+                    CaApprovalErrors.Describe(ex));
+            }
+            SchedulePoll(cts, generation);
         }
         finally
         {
@@ -194,16 +221,22 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         }
     }
 
-    private void SchedulePoll()
+    private bool IsCurrent(CancellationTokenSource cts, int generation) =>
+        generation == _navigationGeneration &&
+        ReferenceEquals(_cts, cts) &&
+        !cts.IsCancellationRequested;
+
+    private void SchedulePoll(CancellationTokenSource cts, int generation)
     {
-        if (_pollTimer == null || _cts?.IsCancellationRequested == true)
+        var timer = _pollTimer;
+        if (timer == null || !IsCurrent(cts, generation))
         {
             return;
         }
         var seconds = Math.Clamp(_service?.PollAfterSeconds ?? 5, 1, 60);
-        _pollTimer.Interval = TimeSpan.FromSeconds(seconds);
+        timer.Interval = TimeSpan.FromSeconds(seconds);
         PollText.Text = L.T($"每 {seconds} 秒按 poll_after_seconds 自动刷新", $"Auto-refresh every {seconds}s (poll_after_seconds)");
-        _pollTimer.Start();
+        timer.Start();
     }
 
     private void UpdateRows()

@@ -49,6 +49,45 @@ internal sealed class MutableTimeProvider : TimeProvider
 }
 
 /// <summary>AES-GCM protector so store logic can be tested without the DPAPI service.</summary>
+/// <summary>Makes an existing secret file undeletable until disposed, to test fail-closed clear paths.</summary>
+internal sealed class CaDeleteBlock : IDisposable
+{
+    private readonly string _path;
+    private readonly string _directory;
+    private readonly FileAttributes? _attributes;
+    private readonly UnixFileMode? _directoryMode;
+
+    public CaDeleteBlock(string path)
+    {
+        _path = path;
+        _directory = Path.GetDirectoryName(path)!;
+        if (OperatingSystem.IsWindows())
+        {
+            _attributes = File.GetAttributes(path);
+            File.SetAttributes(path, _attributes.Value | FileAttributes.ReadOnly);
+        }
+        else
+        {
+            _directoryMode = File.GetUnixFileMode(_directory);
+            File.SetUnixFileMode(
+                _directory,
+                _directoryMode.Value & ~(UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite));
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_attributes is { } attributes && OperatingSystem.IsWindows())
+        {
+            File.SetAttributes(_path, attributes);
+        }
+        else if (_directoryMode is { } mode && !OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(_directory, mode);
+        }
+    }
+}
+
 internal sealed class TestSecretProtector : ISecretProtector
 {
     private static readonly byte[] Key = SHA256.HashData("bwssh-tests-ca"u8);
