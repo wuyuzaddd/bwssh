@@ -29,4 +29,21 @@ public static class CaUiCopy
 
     public static string CaLocked =>
         L.T("CA 已锁定", "CA locked");
+
+    public static string ApprovalPermanentNote =>
+        L.T("永久批准 ≠ 永久证书：记住此授权只影响本机是否再次提示，不会延长或改变 CA 签发的证书有效期。",
+            "Permanent approval ≠ permanent certificate: remembering this approval only affects local prompting and never extends or changes the CA-issued certificate lifetime.");
+
+    public static string ApprovalDenyReasonRequired =>
+        L.T("拒绝时必须填写原因。", "A reason is required to deny.");
+
+    public static string ApprovalRememberedMatched =>
+        L.T("已匹配本地记住的授权", "Matched remembered authorization");
+
+    public static string ApprovalRememberedNotMatched =>
+        L.T("未匹配本地记住的授权", "No remembered authorization matched");
+
+    public static string ApprovalNoTokenConfigured =>
+        L.T("尚未配置审批令牌来源（approver_token_file / approver_token_env）。",
+            "No approver token source is configured (approver_token_file / approver_token_env).");
 }

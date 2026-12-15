@@ -1,0 +1,386 @@
+using BwSshAgent.App.Services;
+using BwSshAgent.Core;
+using BwSshAgent.Core.Ca;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Navigation;
+
+namespace BwSshAgent.App.Views;
+
+public sealed class ApprovalRow
+{
+    public required string RequestId { get; init; }
+    public required string Title { get; init; }
+    public required string Subtitle { get; init; }
+    public required string Meta { get; init; }
+}
+
+public sealed partial class ApprovalsPage : Page, IRefreshable
+{
+    private MainWindow? _window;
+    private CaApprovalService? _service;
+    private DispatcherQueueTimer? _pollTimer;
+    private CancellationTokenSource? _cts;
+    private string? _selectedRequestId;
+    private CaPendingApproval? _detail;
+    private bool _refreshing;
+    private bool _deciding;
+    private bool _updatingList;
+
+    private AppHost Host => _window!.Host;
+
+    public ApprovalsPage()
+    {
+        InitializeComponent();
+        InfoBars.CollapseWhenClosed(MessageBar);
+        PermanentNoteBar.Message = CaUiCopy.ApprovalPermanentNote;
+    }
+
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        _window = (MainWindow)e.Parameter;
+        _service = Host.Approvals;
+        _cts = new CancellationTokenSource();
+        _pollTimer = DispatcherQueue.CreateTimer();
+        _pollTimer.IsRepeating = true;
+        _pollTimer.Tick += OnPollTick;
+        if (_service == null)
+        {
+            ShowMessage(InfoBarSeverity.Warning, L.T("审批不可用", "Approvals unavailable"),
+                L.T("当前未加载 CA 审批服务，或设备不支持审批。", "The CA approval service is not loaded or this device is not approval-capable."));
+            return;
+        }
+        _ = RefreshAsync(showBusy: true);
+    }
+
+    protected override void OnNavigatedFrom(NavigationEventArgs e)
+    {
+        _pollTimer?.Stop();
+        if (_pollTimer != null)
+        {
+            _pollTimer.Tick -= OnPollTick;
+        }
+        _cts?.Cancel();
+        _cts?.Dispose();
+        _cts = null;
+    }
+
+    public void Refresh()
+    {
+        if (_window != null && _service != null)
+        {
+            _ = RefreshAsync(showBusy: false);
+        }
+    }
+
+    private void OnPollTick(DispatcherQueueTimer sender, object args) => _ = RefreshAsync(showBusy: false);
+
+    private async void OnRefresh(object sender, RoutedEventArgs e) => await RefreshAsync(showBusy: true);
+
+    private async Task RefreshAsync(bool showBusy)
+    {
+        if (_service == null || _cts == null || _refreshing || _deciding)
+        {
+            return;
+        }
+        _refreshing = true;
+        if (showBusy)
+        {
+            ListBusy.IsActive = true;
+        }
+        try
+        {
+            await _service.RefreshAsync(_cts.Token);
+            UpdateRows();
+            if (_selectedRequestId != null)
+            {
+                if (_service.Pending.Any(p => string.Equals(p.RequestId, _selectedRequestId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    await LoadDetailAsync(showConflictRefresh: false);
+                }
+                else
+                {
+                    ClearDetail();
+                }
+            }
+            SchedulePoll();
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            ShowMessage(InfoBarSeverity.Error, L.T("刷新待审批列表失败", "Could not refresh pending approvals"),
+                CaApprovalErrors.Describe(ex));
+            SchedulePoll();
+        }
+        finally
+        {
+            _refreshing = false;
+            ListBusy.IsActive = false;
+        }
+    }
+
+    private void SchedulePoll()
+    {
+        if (_pollTimer == null || _cts?.IsCancellationRequested == true)
+        {
+            return;
+        }
+        var seconds = Math.Clamp(_service?.PollAfterSeconds ?? 5, 1, 60);
+        _pollTimer.Interval = TimeSpan.FromSeconds(seconds);
+        PollText.Text = L.T($"每 {seconds} 秒按 poll_after_seconds 自动刷新", $"Auto-refresh every {seconds}s (poll_after_seconds)");
+        _pollTimer.Start();
+    }
+
+    private void UpdateRows()
+    {
+        var rows = (_service?.Pending ?? [])
+            .Select(p => new ApprovalRow
+            {
+                RequestId = p.RequestId,
+                Title = L.T($"{p.Subject.SubjectAccount} → {p.Target.Hostname}", $"{p.Subject.SubjectAccount} → {p.Target.Hostname}"),
+                Subtitle = L.T(
+                    $"发起端 {p.Initiator.Hostname} · 应用 {p.AppContext} · 风险 {p.Risk.Level} · revision {p.Revision}",
+                    $"Initiator {p.Initiator.Hostname} · app {p.AppContext} · risk {p.Risk.Level} · revision {p.Revision}"),
+                Meta = L.T(
+                    $"到期 {p.ExpiresAt.LocalDateTime:yyyy-MM-dd HH:mm:ss} · {p.ConnectionMode}",
+                    $"Expires {p.ExpiresAt.LocalDateTime:yyyy-MM-dd HH:mm:ss} · {p.ConnectionMode}"),
+            })
+            .ToList();
+        _updatingList = true;
+        try
+        {
+            ApprovalList.ItemsSource = rows;
+            if (_selectedRequestId != null)
+            {
+                var current = rows.FirstOrDefault(r =>
+                    string.Equals(r.RequestId, _selectedRequestId, StringComparison.OrdinalIgnoreCase));
+                if (current != null)
+                {
+                    ApprovalList.SelectedItem = current;
+                }
+                else
+                {
+                    ApprovalList.SelectedItem = null;
+                    ClearDetail();
+                }
+            }
+        }
+        finally
+        {
+            _updatingList = false;
+        }
+        EmptyText.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_updatingList)
+        {
+            return;
+        }
+        if (ApprovalList.SelectedItem is not ApprovalRow row)
+        {
+            if (ApprovalList.SelectedItem == null && _selectedRequestId != null)
+            {
+                ClearDetail();
+            }
+            return;
+        }
+        _selectedRequestId = row.RequestId;
+        await LoadDetailAsync(showConflictRefresh: true);
+    }
+
+    private async Task LoadDetailAsync(bool showConflictRefresh)
+    {
+        if (_service == null || _cts == null || _selectedRequestId == null)
+        {
+            return;
+        }
+        try
+        {
+            var detail = await _service.GetDetailAsync(_selectedRequestId, _cts.Token);
+            ShowDetail(detail);
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+        }
+        catch (CaApprovalConflictException ex)
+        {
+            if (showConflictRefresh)
+            {
+                ShowMessage(InfoBarSeverity.Warning, L.T("请求状态已变化", "Request changed"),
+                    CaApprovalErrors.Describe(ex));
+            }
+            ClearDetail();
+            UpdateRows();
+        }
+        catch (Exception ex)
+        {
+            ShowMessage(InfoBarSeverity.Error, L.T("加载审批详情失败", "Could not load approval detail"),
+                CaApprovalErrors.Describe(ex));
+        }
+    }
+
+    private void ShowDetail(CaPendingApproval p)
+    {
+        _detail = p;
+        NoDetailText.Visibility = Visibility.Collapsed;
+        DetailPanel.Visibility = Visibility.Visible;
+        DetailTitle.Text = L.T(
+            $"{p.Subject.SubjectAccount} → {p.Target.Hostname}",
+            $"{p.Subject.SubjectAccount} → {p.Target.Hostname}");
+        SubjectText.Text = L.T(
+            $"主体 Subject：{p.Subject.SubjectAccount}（{p.Subject.SubjectType}）· UUID {p.Subject.SubjectUuid}" +
+            (string.IsNullOrEmpty(p.Subject.DisplayName) ? "" : $" · {p.Subject.DisplayName}"),
+            $"Subject: {p.Subject.SubjectAccount} ({p.Subject.SubjectType}) · UUID {p.Subject.SubjectUuid}" +
+            (string.IsNullOrEmpty(p.Subject.DisplayName) ? "" : $" · {p.Subject.DisplayName}"));
+        InitiatorText.Text = L.T(
+            $"发起端 Initiator：{p.Initiator.Hostname}（{p.Initiator.Ip}）" +
+            (string.IsNullOrEmpty(p.InitiatorAccount) ? "" : $" · 账号 {p.InitiatorAccount}"),
+            $"Initiator: {p.Initiator.Hostname} ({p.Initiator.Ip})" +
+            (string.IsNullOrEmpty(p.InitiatorAccount) ? "" : $" · account {p.InitiatorAccount}"));
+        TargetText.Text = L.T(
+            $"目标 Target：{p.Target.Hostname}（{p.Target.Ip}）",
+            $"Target: {p.Target.Hostname} ({p.Target.Ip})");
+        TransportHopText.Text = p.TransportHop is { } hop
+            ? L.T($"TransportHop：{hop.Hostname}（{hop.Ip}）· 连接模式 {p.ConnectionMode}",
+                $"TransportHop: {hop.Hostname} ({hop.Ip}) · connection mode {p.ConnectionMode}")
+            : L.T($"TransportHop：无 · 连接模式 {p.ConnectionMode}",
+                $"TransportHop: none · connection mode {p.ConnectionMode}");
+        AppContextText.Text = L.T(
+            $"App_Context：{p.AppContext}（来源 {p.AppContextSource}）",
+            $"App_Context: {p.AppContext} (source {p.AppContextSource})");
+        PrincipalsText.Text = L.T(
+            $"Principals：{string.Join(", ", p.Principals)}",
+            $"Principals: {string.Join(", ", p.Principals)}");
+        PublicKeyText.Text = L.T(
+            $"公钥：{p.PublicKey.Algorithm} · 指纹 {p.PublicKey.FingerprintSha256}" +
+            (string.IsNullOrEmpty(p.PublicKey.Comment) ? "" : $" · {p.PublicKey.Comment}"),
+            $"Public key: {p.PublicKey.Algorithm} · fingerprint {p.PublicKey.FingerprintSha256}" +
+            (string.IsNullOrEmpty(p.PublicKey.Comment) ? "" : $" · {p.PublicKey.Comment}"));
+        RiskText.Text = L.T(
+            $"风险 Risk：{p.Risk.Level}" + (p.Risk.Flags.Count == 0 ? "" : $" · {string.Join(", ", p.Risk.Flags)}"),
+            $"Risk: {p.Risk.Level}" + (p.Risk.Flags.Count == 0 ? "" : $" · {string.Join(", ", p.Risk.Flags)}"));
+        RevisionText.Text = L.T(
+            $"Revision {p.Revision} · 状态 {p.Status} · 创建 {p.CreatedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}",
+            $"Revision {p.Revision} · status {p.Status} · created {p.CreatedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}");
+        var effective = p.EffectiveTtlSeconds is { } ttl ? ttl.ToString() : p.RequestedTtlSeconds.ToString();
+        TimingText.Text = L.T(
+            $"到期 {p.ExpiresAt.LocalDateTime:yyyy-MM-dd HH:mm:ss} · TTL 请求 {p.RequestedTtlSeconds}s / 生效 {effective}s · 用途 {p.CertificatePurpose} · 证明已验证 {p.AttestationVerified}",
+            $"Expires {p.ExpiresAt.LocalDateTime:yyyy-MM-dd HH:mm:ss} · TTL requested {p.RequestedTtlSeconds}s / effective {effective}s · purpose {p.CertificatePurpose} · attestation verified {p.AttestationVerified}");
+        var policy = new List<string>();
+        if (!string.IsNullOrEmpty(p.PolicyId)) policy.Add(L.T("策略 ", "policy ") + p.PolicyId);
+        if (p.PolicyReasons is { Count: > 0 } reasons) policy.Add(string.Join("; ", reasons));
+        PolicyText.Text = L.T("策略：", "Policy: ") + (policy.Count == 0 ? "-" : string.Join(" · ", policy));
+        var remembered = p.RememberedAuthorization;
+        RememberedText.Text = remembered == null || !remembered.Matched
+            ? CaUiCopy.ApprovalRememberedNotMatched + (remembered?.Scope is { } scope ? $" · scope {scope}" : "")
+            : CaUiCopy.ApprovalRememberedMatched + (remembered.Scope is { } matchedScope ? $" · scope {matchedScope}" : "");
+    }
+
+    private void ClearDetail()
+    {
+        _detail = null;
+        _selectedRequestId = null;
+        _updatingList = true;
+        try
+        {
+            ApprovalList.SelectedItem = null;
+        }
+        finally
+        {
+            _updatingList = false;
+        }
+        NoDetailText.Visibility = Visibility.Visible;
+        DetailPanel.Visibility = Visibility.Collapsed;
+        DetailTitle.Text = "";
+        DenyReasonBox.Text = "";
+    }
+
+    private async void OnApprove(object sender, RoutedEventArgs e) =>
+        await SubmitAsync(CaApprovalDecisions.Approve, null);
+
+    private async void OnDeny(object sender, RoutedEventArgs e)
+    {
+        var reason = DenyReasonBox.Text.Trim();
+        if (reason.Length == 0)
+        {
+            ShowMessage(InfoBarSeverity.Warning, L.T("需要拒绝原因", "Reason required"),
+                CaUiCopy.ApprovalDenyReasonRequired);
+            return;
+        }
+        await SubmitAsync(CaApprovalDecisions.Deny, reason);
+    }
+
+    private async Task SubmitAsync(string decision, string? reason)
+    {
+        if (_service == null || _detail == null || _cts == null || _deciding)
+        {
+            return;
+        }
+        var request = _detail;
+        _deciding = true;
+        var shouldRefresh = false;
+        DecisionBusy.IsActive = true;
+        ApproveButton.IsEnabled = false;
+        DenyButton.IsEnabled = false;
+        try
+        {
+            var response = await _service.DecideAsync(
+                request.RequestId, request.Revision, decision, reason, _cts.Token);
+            var title = response.Status == CaRequestStatus.Denied
+                ? L.T("已拒绝", "Denied")
+                : response.Status == CaRequestStatus.Issued
+                    ? L.T("已批准，证书已签发", "Approved; certificate issued")
+                    : L.T("已批准", "Approved");
+            ShowMessage(InfoBarSeverity.Success, title,
+                L.T($"申请 {response.RequestId} · 状态 {response.Status} · revision {response.Revision}",
+                    $"Request {response.RequestId} · status {response.Status} · revision {response.Revision}"));
+            ClearDetail();
+            shouldRefresh = true;
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+        }
+        catch (CaApprovalConflictException ex)
+        {
+            ShowMessage(InfoBarSeverity.Warning, L.T("申请已变化（409）", "Request changed (409)"),
+                CaApprovalErrors.Describe(ex));
+            ClearDetail();
+            shouldRefresh = true;
+        }
+        catch (Exception ex)
+        {
+            var title = ex is CaApprovalGateException
+                ? L.T("Windows Hello 验证失败", "Windows Hello verification failed")
+                : ex is CaApprovalTimeoutException
+                    ? L.T("审批超时", "Approval timed out")
+                    : ex is CaApprovalAuthorizationException
+                        ? L.T("没有审批权限", "No approval permission")
+                        : L.T("审批失败", "Decision failed");
+            ShowMessage(InfoBarSeverity.Error, title, CaApprovalErrors.Describe(ex));
+        }
+        finally
+        {
+            _deciding = false;
+            DecisionBusy.IsActive = false;
+            ApproveButton.IsEnabled = true;
+            DenyButton.IsEnabled = true;
+        }
+        if (shouldRefresh)
+        {
+            await RefreshAsync(showBusy: false);
+        }
+    }
+
+    private void ShowMessage(InfoBarSeverity severity, string title, string message)
+    {
+        MessageBar.Severity = severity;
+        MessageBar.Title = title;
+        MessageBar.Message = message;
+        MessageBar.IsOpen = true;
+    }
+}

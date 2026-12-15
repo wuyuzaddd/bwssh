@@ -76,6 +76,8 @@ Path fields resolve relative to the manifest directory.
 | `targets_sha256` | no (recommended) | SHA-256 over the **raw targets.json bytes**; when present a mismatch fails closed so the target map cannot be swapped |
 | `enrollment_token_file` | one of | One-time token file; deleted after it is read |
 | `enrollment_token_env` | one of | Read the one-time token from an environment variable; mutually exclusive with the file |
+| `approver_token_file` | no | Short-lived approver JWT maintained by the enterprise IdP/MDM (owner-only); read fresh for each approval, never cached or written by bwssh |
+| `approver_token_env` | no | Read the short-lived approver JWT from an environment variable; at most one of file/env may be set |
 | `device_uuid` | no | MDM-assigned device UUID; generated and persisted on first enrollment when omitted |
 | `hostname` | no | Hostname used for enrollment; defaults to `Environment.MachineName` |
 | `profile` | yes | Audit Subject configuration, see below |
@@ -223,7 +225,17 @@ Requested TTLs are clamped to the contract window (60–3600 s); the CA may retu
 - Upload points: before the first issuance of a connection, after each recorded event, on lock, on exit and during the minute timer. Transport failures use exponential backoff (max 3 attempts); a 413 splits the batch and retries.
 - The CA deduplicates by `batch_id` / `event_id`; successfully uploaded events are removed locally.
 
-## 6. Troubleshooting
+## 6. Approval inbox (Windows)
+
+In CA mode, a device with `approval_capable=true` shows an Approvals page in the navigation (configure `approver_token_file` or `approver_token_env` in the manifest).
+
+- List: `GET /v1/approvals/pending`, following `next_cursor` through every page and refreshing automatically after the server's `poll_after_seconds` (1–60 s); detail `GET /v1/approvals/{request_id}` refreshes the latest `revision`.
+- Detail shows Subject, Initiator, Target, TransportHop, App_Context/Source, principals, the public-key algorithm and SHA-256 fingerprint (never the full public key or private key), risk, revision, expiry, policy and `remembered_authorization` matched/scope. The UI explicitly states “Permanent approval ≠ permanent certificate”.
+- Decision: `POST /v1/approvals/{request_id}/decision` is gated by a Windows Hello local prompt first. The body always carries `approver.auth_method=WINDOWS_HELLO`, a base64 signature assertion made with the enrolled device key over UTF-8 `request_id + "\n" + decimal(expected_revision) + "\n" + decision`, and `Idempotency-Key`. DENY requires a reason. The client never sends `LOCAL_GRANT`.
+- 409 (revision conflict/already decided) shows a clear message and refreshes the list/detail; 401/403/timeout/no-permission have distinct errors. The short-lived JWT from `approver_token_file`/`approver_token_env` must carry `sub`, `device_uuid`, `amr=WINDOWS_HELLO`, `auth_time`, `aud` and `exp`, TTL ≤ 5 minutes and bind to the device mTLS certificate fingerprint; bwssh never persists or logs it and adds no CA token endpoint.
+- Approval/grant audit events are produced only by the CA; the client never fabricates `APPROVAL_*`, and Bitwarden mode is unchanged.
+
+## 7. Troubleshooting
 
 | Symptom | Likely cause | Action |
 | --- | --- | --- |
@@ -245,7 +257,7 @@ Diagnostics:
 - On the client, `ssh-add -L` shows the current certificate; `ssh-keygen -L -f <cert.pub>` shows principals, validity and Key ID.
 - To start over: stop bwssh, delete `%LOCALAPPDATA%\BwSshAgent\ca` (old token and outbox included), then have MDM provision a new token. Unuploaded audit events are lost unless they were flushed first.
 
-## 7. Security notes
+## 8. Security notes
 
 - **No TOFU**: TLS trusts only the MDM bundle, pinned by SHA-256; a hostname mismatch fails immediately.
 - **Ephemeral private keys never touch disk**: Ed25519 keys live in process memory only and are zeroed/destroyed on lock, expiry and exit. They never appear in logs, audit records, certificates or caches.
@@ -255,7 +267,7 @@ Diagnostics:
 - **Fail closed**: pin mismatch, unknown targets, expired tokens, 401/403 and certificate-response mismatches all prevent signing.
 - **Network**: HTTPS only; redirects, cookies, compression and embedded credentials are rejected; 401/403 are never retried.
 
-## 8. Automated test scope and manual SSH acceptance
+## 9. Automated test scope and manual SSH acceptance
 
 ### Automated (CI)
 
@@ -298,6 +310,6 @@ On a test server (performed by a CA administrator):
 
 Revocation, approval and policy live on the CA. bwssh does not cache long-lived certificates or implement a local revocation list.
 
-## 9. Non-CA mode
+## 10. Non-CA mode
 
 Bitwarden remains the default. Key management, approvals, audit and all existing behaviour are unchanged; CA code is only constructed when `Mode=CA`. Switching modes does not migrate vault data. Non-CA regressions are covered by the full suite (`CredentialBackendTests` plus the existing Vault/Agent tests).

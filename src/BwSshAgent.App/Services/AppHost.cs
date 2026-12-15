@@ -26,6 +26,7 @@ public sealed class AppHost
     private string? _modeError;
     private CaRuntime? _caRuntime;
     private CaCredentialProvider? _caProvider;
+    private CaApprovalService? _approvals;
     private DateTimeOffset _lastSyncAttempt = DateTimeOffset.MinValue;
     private bool _exiting;
 
@@ -75,6 +76,10 @@ public sealed class AppHost
         {
             _caRuntime = CaRuntime.Load(Settings.CaManifestPath, Path.Combine(AppPaths.Root, "ca"));
             _caProvider = _caRuntime.CreateProvider(Log.Warn, clientVersion: AppVersion);
+            _approvals = _caRuntime.CreateApprovalService(
+                _caRuntime.CreateApproverTokenProvider(),
+                new WindowsHelloApprovalGate(),
+                Log.Warn);
             return _caProvider;
         }
         catch (Exception ex)
@@ -85,6 +90,7 @@ public sealed class AppHost
             _caRuntime?.Dispose();
             _caRuntime = null;
             _caProvider = null;
+            _approvals = null;
             return DisabledCredentialProvider.Instance;
         }
     }
@@ -113,6 +119,9 @@ public sealed class AppHost
     public CaRuntime? CaConfig => _caRuntime;
 
     public CaCredentialProvider? Ca => _caProvider;
+
+    /// <summary>CA approval inbox service; non-null only when CA mode loaded successfully.</summary>
+    public CaApprovalService? Approvals => _approvals;
 
     public AccountManager Accounts { get; }
     public AuditLog Audit { get; }

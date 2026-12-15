@@ -52,6 +52,11 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
     private string _requestId = "";
     private string? _issuedCertificate;
     private string? _certificateRequestPublicKey;
+    private readonly List<string> _approvalErrors = [];
+    private bool _approvalDecided;
+    private int _approvalRevision = 1;
+    private bool _approvalSignatureValid = true;
+    private string _approvalDecidedStatus = "APPROVED";
     private readonly int _enrollPort;
     private readonly int _devicePort;
     private bool _disposed;
@@ -207,6 +212,39 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             lock (_gate)
             {
                 return _certificateRequestPublicKey;
+            }
+        }
+    }
+
+    public string ApprovalRequestId { get; } = Guid.NewGuid().ToString("D");
+    public string? ApproverTokenOverride { get; set; }
+    public bool ApprovalDecided
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _approvalDecided;
+            }
+        }
+    }
+    public bool ApprovalSignatureValid
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _approvalSignatureValid;
+            }
+        }
+    }
+    public IReadOnlyList<string> ApprovalErrors
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _approvalErrors];
             }
         }
     }
@@ -421,6 +459,12 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             return Problem(401, "UNAUTHENTICATED", "mTLS client certificate required");
         }
 
+        if (path.StartsWith("/v1/approvals/", StringComparison.Ordinal) ||
+            path == "/v1/approvals/pending")
+        {
+            return HandleApproval(method, path, headers, body, uri.Query);
+        }
+
         var authorization = Header(headers, "Authorization");
         if (authorization != "Bearer " + _deviceToken)
         {
@@ -440,6 +484,226 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             return UploadAudit(headers, body);
         }
         return Problem(404, "NOT_FOUND", "no such route");
+    }
+
+    private MockResponse HandleApproval(
+        string method,
+        string path,
+        IReadOnlyDictionary<string, string> headers,
+        string body,
+        string query)
+    {
+        var authorization = Header(headers, "Authorization");
+        var approverToken = ApproverTokenOverride;
+        if (string.IsNullOrEmpty(approverToken) || authorization != "Bearer " + approverToken)
+        {
+            return Problem(401, "UNAUTHENTICATED", "approver token rejected");
+        }
+        if (path == "/v1/approvals/pending" && method == "GET")
+        {
+            var items = new JsonArray();
+            bool decided;
+            int revision;
+            lock (_gate)
+            {
+                decided = _approvalDecided;
+                revision = _approvalRevision;
+            }
+            if (!decided)
+            {
+                items.Add(PendingApprovalNode(revision));
+            }
+            return Json(200, new JsonObject
+            {
+                ["items"] = items,
+                ["next_cursor"] = null,
+                ["server_time"] = DateTimeOffset.UtcNow,
+                ["poll_after_seconds"] = 2,
+            });
+        }
+        if (path == $"/v1/approvals/{ApprovalRequestId}" && method == "GET")
+        {
+            bool decided;
+            int revision;
+            lock (_gate)
+            {
+                decided = _approvalDecided;
+                revision = _approvalRevision;
+            }
+            if (decided)
+            {
+                return Problem(409, "APPROVAL_ALREADY_DECIDED", "request is no longer pending");
+            }
+            return Json(200, PendingApprovalNode(revision));
+        }
+        if (path == $"/v1/approvals/{ApprovalRequestId}/decision" && method == "POST")
+        {
+            return DecideApproval(headers, body);
+        }
+        return Problem(404, "NOT_FOUND", "no such approval route");
+    }
+
+    private JsonObject PendingApprovalNode(int revision)
+    {
+        string deviceUuid;
+        lock (_gate)
+        {
+            deviceUuid = _deviceUuid;
+        }
+        return new JsonObject
+        {
+            ["request_id"] = ApprovalRequestId,
+            ["revision"] = revision,
+            ["status"] = "PENDING",
+            ["created_at"] = DateTimeOffset.UtcNow.AddSeconds(-5),
+            ["expires_at"] = DateTimeOffset.UtcNow.AddMinutes(2),
+            ["requested_ttl_seconds"] = 300,
+            ["effective_ttl_seconds"] = 300,
+            ["certificate_purpose"] = "STANDARD",
+            ["connection_mode"] = "DIRECT",
+            ["subject"] = new JsonObject
+            {
+                ["subject_uuid"] = CaTestData.SubjectUuid,
+                ["subject_account"] = "alice@corp.example.com",
+                ["subject_type"] = "HUMAN",
+                ["owner_subject_uuid"] = null,
+            },
+            ["approver_device_uuid"] = deviceUuid,
+            ["initiator"] = new JsonObject
+            {
+                ["device_uuid"] = deviceUuid,
+                ["hostname"] = "win-alice-01",
+                ["ip"] = "10.10.20.15",
+                ["platform"] = "WINDOWS",
+                ["client_type"] = "WINDOWS_GUI",
+                ["approval_capable"] = true,
+            },
+            ["target"] = new JsonObject
+            {
+                ["device_uuid"] = CaTestData.TargetUuid,
+                ["hostname"] = "prod-db-01",
+                ["ip"] = "10.0.30.8",
+            },
+            ["transport_hop"] = null,
+            ["initiator_account"] = "CORP\\alice",
+            ["app_context"] = "vscode",
+            ["app_context_source"] = "PROCESS_TREE",
+            ["principals"] = new JsonArray(JsonValue.Create("deploy")),
+            ["public_key"] = new JsonObject
+            {
+                ["algorithm"] = "ssh-ed25519",
+                ["fingerprint_sha256"] = "SHA256:" + new string('A', 43),
+                ["comment"] = "alice@win-alice-01",
+            },
+            ["risk"] = new JsonObject
+            {
+                ["level"] = "LOW",
+                ["flags"] = new JsonArray(),
+            },
+            ["attestation_verified"] = true,
+            ["policy_id"] = "sshca-prod-v3",
+            ["policy_reasons"] = new JsonArray(JsonValue.Create("principal allowed")),
+            ["remembered_authorization"] = new JsonObject
+            {
+                ["matched"] = false,
+                ["scope"] = "APP_AND_TARGET",
+            },
+        };
+    }
+
+    private MockResponse DecideApproval(
+        IReadOnlyDictionary<string, string> headers,
+        string body)
+    {
+        var idempotency = Header(headers, "Idempotency-Key");
+        if (idempotency is not { Length: >= 16 and <= 128 })
+        {
+            return Problem(400, "VALIDATION_FAILED", "missing Idempotency-Key");
+        }
+        CaApprovalDecisionRequest request;
+        try
+        {
+            request = JsonSerializer.Deserialize<CaApprovalDecisionRequest>(body, CaJson.Options)
+                      ?? throw new JsonException("empty");
+        }
+        catch (JsonException)
+        {
+            return Problem(400, "VALIDATION_FAILED", "malformed decision");
+        }
+        bool decided;
+        int revision;
+        lock (_gate)
+        {
+            decided = _approvalDecided;
+            revision = _approvalRevision;
+        }
+        if (decided)
+        {
+            return Problem(409, "APPROVAL_ALREADY_DECIDED", "request is no longer pending");
+        }
+        if (request.ExpectedRevision != revision)
+        {
+            return Problem(409, "REVISION_CONFLICT", "expected_revision does not match");
+        }
+        if (request.Decision is not ("APPROVE" or "DENY") ||
+            (request.Decision == "DENY" && string.IsNullOrWhiteSpace(request.Reason)))
+        {
+            return Problem(422, "VALIDATION_FAILED", "invalid decision");
+        }
+        if (request.Approver.AuthMethod == "LOCAL_GRANT")
+        {
+            lock (_gate)
+            {
+                _approvalErrors.Add("client sent LOCAL_GRANT");
+            }
+            return Problem(403, "FORBIDDEN", "LOCAL_GRANT is CA-only");
+        }
+        if (request.Approver.AuthMethod != "WINDOWS_HELLO" ||
+            !string.Equals(request.Approver.DeviceUuid, DeviceUuid, StringComparison.OrdinalIgnoreCase))
+        {
+            return Problem(403, "FORBIDDEN", "approver identity does not match");
+        }
+        var payload = CaApprovalAssertion.CanonicalPayload(
+            ApprovalRequestId, request.ExpectedRevision, request.Decision);
+        bool signatureValid;
+        try
+        {
+            using var key = _devicePublicKey is { } parameters ? ECDsa.Create(parameters) : null;
+            signatureValid = key != null && key.VerifyData(
+                payload,
+                Convert.FromBase64String(request.Approver.Assertion ?? ""),
+                HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence);
+        }
+        catch (Exception ex) when (ex is FormatException or CryptographicException)
+        {
+            signatureValid = false;
+        }
+        if (!signatureValid)
+        {
+            lock (_gate)
+            {
+                _approvalSignatureValid = false;
+                _approvalErrors.Add("approval assertion did not verify");
+            }
+            return Problem(403, "FORBIDDEN", "ASSERTION_INVALID");
+        }
+        lock (_gate)
+        {
+            _approvalDecided = true;
+            _approvalRevision = revision + 1;
+            _approvalDecidedStatus = request.Decision == "DENY" ? "DENIED" : "APPROVED";
+        }
+        return Json(200, new JsonObject
+        {
+            ["request_id"] = ApprovalRequestId,
+            ["status"] = _approvalDecidedStatus,
+            ["revision"] = _approvalRevision,
+            ["decided_at"] = DateTimeOffset.UtcNow,
+            ["decided_by"] = request.Approver.Account,
+            ["certificate_ready"] = false,
+            ["poll_after_seconds"] = 0,
+        });
     }
 
     private bool ValidateClientCertificate(X509Certificate2 certificate)
