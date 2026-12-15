@@ -63,4 +63,12 @@ public static class CaUiCopy
     public static string ApprovalNoTokenConfigured =>
         L.T("尚未配置审批令牌来源（approver_token_file / approver_token_env）。",
             "No approver token source is configured (approver_token_file / approver_token_env).");
+
+    public static string DeviceReassignApprovalPrompt =>
+        L.T("设备已撤销或接近/超过闲置阈值，请重新指定审批设备。",
+            "The device is revoked or near/over an idle threshold; re-designate an approval device.");
+
+    public static string DeviceEventsEmpty =>
+        L.T("暂无设备生命周期事件。该事件流只读，与证书审计日志分开。",
+            "No device lifecycle events yet. This read-only stream is separate from the certificate audit log.");
 }

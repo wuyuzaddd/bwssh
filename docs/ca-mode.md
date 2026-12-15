@@ -234,6 +234,7 @@ CA 模式下，仅 `approval_capable=true` 的设备在导航栏显示“审批�
 - 决策：`POST /v1/approvals/{request_id}/decision`，必须先通过 Windows Hello 本地门禁；请求固定携带 `approver.auth_method=WINDOWS_HELLO`、由已注册设备密钥对 UTF-8 `request_id + "\n" + decimal(expected_revision) + "\n" + decision` 的签名断言（base64）以及 `Idempotency-Key`。DENY 必须填写原因。客户端永远不发送 `LOCAL_GRANT`。
 - 409（revision 冲突/已被处理）会显示明确提示并刷新列表/详情；401/403/超时/无权限有独立提示。`approver_token_file`/`approver_token_env` 读取的短时 JWT 必须包含 `sub`、`device_uuid`、`amr=WINDOWS_HELLO`、`auth_time`、`aud`、`exp`，TTL ≤5 分钟并与设备 mTLS 证书指纹绑定；bwssh 不落盘、不写日志，也不提供 CA token 签发端点。
 - 审批/授权审计事件只由 CA 产生；客户端不伪造 `APPROVAL_*`，原有 Bitwarden 模式不受影响。
+- 设备生命周期（契约 v1.4.0）：设备页通过设备令牌 + mTLS 读取 `GET /v1/devices/{device_uuid}` 与 `GET /v1/devices/{device_uuid}/events`，展示 `approval_capable`、`last_seen_at`、`last_approval_at`、`approval_revoked_at`、`revoked_at`/原因、`revision` 以及服务端下发的无审批/无认证活动闲置阈值。v1 没有 heartbeat 写入端点；`last_seen_at`/`last_approval_at` 为空时按 `created_at` 回退并标记未知，恰好等于阈值即视为到期；接近阈值、已撤销或 `approval_capable=false` 时提示重新指定审批设备，并禁用审批入口且说明原因。事件历史只读、按 `next_cursor` 分页、有明确空状态，不展示 token/私钥等敏感材料；审批页每次轮询和决策后都会刷新设备状态，以便在设备撤销或审批能力撤销后立即禁用审批入口。
 
 ## 7. LocalGrant 与自动签发（Windows）
 
