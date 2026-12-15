@@ -109,6 +109,177 @@ public sealed class ConcurrencyTests
     }
 
     [Fact]
+    public async Task Poll_started_during_pam_returns_after_pam_success_without_readding_decided_request()
+    {
+        using var authEntered = new ManualResetEventSlim(false);
+        using var releaseAuth = new ManualResetEventSlim(false);
+        using var decideEntered = new ManualResetEventSlim(false);
+        using var releaseDecide = new ManualResetEventSlim(false);
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "approval.pending")
+            {
+                pollEntered.Set();
+                releasePoll.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.ApprovalPendingJson(
+                    [TestJson.ApprovalItemJson()],
+                    pollAfterSeconds: 2));
+            }
+            if (method == "auth.start")
+            {
+                authEntered.Set();
+                releaseAuth.Wait(TimeSpan.FromSeconds(5));
+                return Challenge();
+            }
+            if (method == "auth.respond")
+            {
+                return AuthSuccess();
+            }
+            if (method == "approval.decide")
+            {
+                decideEntered.Set();
+                releaseDecide.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.DecisionResponseJson());
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var vm = new ApprovalViewModel(
+            Client(daemon),
+            new FakePasswordPrompt(),
+            new RecordingNotificationSink(),
+            new RecordingUiDispatcher());
+        vm.SetDeviceGate(true, "");
+
+        var approveTask = vm.ApproveAsync(TestJson.RequestId, 3, null, null, TestContext.Current.CancellationToken);
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        var pollTask = vm.PollOnceAsync(TestContext.Current.CancellationToken);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+
+        releaseAuth.Set();
+        Assert.True(decideEntered.Wait(TimeSpan.FromSeconds(3)));
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
+        Assert.Empty(vm.Approvals);
+
+        releaseDecide.Set();
+        Assert.True(await approveTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
+        Assert.Empty(vm.Approvals);
+        Assert.Contains("APPROVED", vm.LastDecisionText);
+    }
+
+    [Fact]
+    public async Task Poll_started_during_decide_returns_after_decision_without_readding_decided_request()
+    {
+        using var decideEntered = new ManualResetEventSlim(false);
+        using var releaseDecide = new ManualResetEventSlim(false);
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "approval.pending")
+            {
+                pollEntered.Set();
+                releasePoll.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.ApprovalPendingJson(
+                    [TestJson.ApprovalItemJson()],
+                    pollAfterSeconds: 2));
+            }
+            if (method == "auth.start")
+            {
+                return Challenge();
+            }
+            if (method == "auth.respond")
+            {
+                return AuthSuccess();
+            }
+            if (method == "approval.decide")
+            {
+                decideEntered.Set();
+                releaseDecide.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.DecisionResponseJson());
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var vm = new ApprovalViewModel(
+            Client(daemon),
+            new FakePasswordPrompt(),
+            new RecordingNotificationSink(),
+            new RecordingUiDispatcher());
+        vm.SetDeviceGate(true, "");
+
+        var approveTask = vm.ApproveAsync(TestJson.RequestId, 3, null, null, TestContext.Current.CancellationToken);
+        Assert.True(decideEntered.Wait(TimeSpan.FromSeconds(3)));
+        var pollTask = vm.PollOnceAsync(TestContext.Current.CancellationToken);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+
+        releaseDecide.Set();
+        Assert.True(await approveTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
+        Assert.Empty(vm.Approvals);
+
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
+        Assert.Empty(vm.Approvals);
+        Assert.Contains("APPROVED", vm.LastDecisionText);
+    }
+
+    [Fact]
+    public async Task Poll_started_before_pam_returns_during_pam_without_applying_stale_pending_list()
+    {
+        using var authEntered = new ManualResetEventSlim(false);
+        using var releaseAuth = new ManualResetEventSlim(false);
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "approval.pending")
+            {
+                pollEntered.Set();
+                releasePoll.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.ApprovalPendingJson(
+                    [TestJson.ApprovalItemJson()],
+                    pollAfterSeconds: 2));
+            }
+            if (method == "auth.start")
+            {
+                authEntered.Set();
+                releaseAuth.Wait(TimeSpan.FromSeconds(5));
+                return Challenge();
+            }
+            if (method == "auth.respond")
+            {
+                return AuthSuccess();
+            }
+            if (method == "approval.decide")
+            {
+                return FakeReply.Result(TestJson.DecisionResponseJson());
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var vm = new ApprovalViewModel(
+            Client(daemon),
+            new FakePasswordPrompt(),
+            new RecordingNotificationSink(),
+            new RecordingUiDispatcher());
+        vm.SetDeviceGate(true, "");
+
+        var pollTask = vm.PollOnceAsync(TestContext.Current.CancellationToken);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        var approveTask = vm.ApproveAsync(TestJson.RequestId, 3, null, null, TestContext.Current.CancellationToken);
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
+        Assert.Empty(vm.Approvals);
+
+        releaseAuth.Set();
+        Assert.True(await approveTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
+        Assert.Empty(vm.Approvals);
+        Assert.Contains("APPROVED", vm.LastDecisionText);
+    }
+
+    [Fact]
     public async Task Concurrent_approve_is_rejected_while_action_gate_is_busy()
     {
         using var authEntered = new ManualResetEventSlim(false);

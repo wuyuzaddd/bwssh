@@ -216,7 +216,7 @@ public sealed class MainWindowViewModel : ViewModelBase
         private set => SetProperty(ref _lastRefreshedText, value);
     }
 
-    public async Task RefreshAsync(CancellationToken cancellationToken = default)
+    public async Task<bool> RefreshAsync(CancellationToken cancellationToken = default)
     {
         await Ui.InvokeAsync(() => IsLoading = true).ConfigureAwait(false);
         try
@@ -237,7 +237,7 @@ public sealed class MainWindowViewModel : ViewModelBase
                     ShowDaemonUnavailable(ex);
                     LastRefreshedText = refreshedAt;
                 }).ConfigureAwait(false);
-                return;
+                return false;
             }
 
             var contractWarning = CheckContractCompatibility(daemon.ContractVersion);
@@ -269,6 +269,7 @@ public sealed class MainWindowViewModel : ViewModelBase
                 LocalGrants.RefreshAsync(cancellationToken)).ConfigureAwait(false);
 
             await Ui.InvokeAsync(() => LastRefreshedText = FormatTimestamp(_utcNow())).ConfigureAwait(false);
+            return true;
         }
         finally
         {

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using BwSshAgent.Linux.Models;
 using BwSshAgent.Linux.Rpc;
 using BwSshAgent.Linux.Services;
 using BwSshAgent.Linux.ViewModels;
@@ -385,4 +386,132 @@ public sealed class MainWindowPollerTests
             await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2));
         }
     }
+    [Fact]
+    public async Task Initial_refresh_failure_uses_backoff_and_retries()
+    {
+        var clock = DateTimeOffset.Parse("2026-12-15T08:00:05Z");
+        var delays = new List<TimeSpan>();
+        MainWindowPoller? poller = null;
+        var daemonStatusCalls = 0;
+        await using var daemon = FullDaemon((method, _) =>
+        {
+            if (method == "daemon.status" &&
+                Interlocked.Increment(ref daemonStatusCalls) == 1)
+            {
+                return FakeReply.Error(-32000, "daemon status unavailable");
+            }
+            return null;
+        });
+        var vm = CreateViewModel(daemon);
+        poller = new MainWindowPoller(
+            vm,
+            statusInterval: TimeSpan.FromSeconds(100),
+            initialBackoff: TimeSpan.FromSeconds(5),
+            maxBackoff: TimeSpan.FromSeconds(30),
+            delay: (duration, _) =>
+            {
+                delays.Add(duration);
+                clock += duration;
+                if (delays.Count >= 2)
+                {
+                    poller?.Close();
+                }
+                return Task.CompletedTask;
+            },
+            utcNow: () => clock);
+
+        poller.Start();
+        await poller.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, daemonStatusCalls);
+        Assert.Contains(daemon.Requests, r => r.Method == "device.status");
+        Assert.Equal(TimeSpan.FromSeconds(5), delays[0]);
+        Assert.True(delays.Count >= 2);
+    }
+
+    [Fact]
+    public async Task Unexpected_refresh_and_poll_exceptions_are_retried_without_terminating_the_loop()
+    {
+        await using var daemon = FullDaemon();
+        var inner = new DaemonRpcClient(new DaemonClientOptions(
+            daemon.SocketPath,
+            TimeSpan.FromMilliseconds(500),
+            TimeSpan.FromMilliseconds(3000)));
+        var client = new FaultInjectingRpcClient(inner, daemonStatusThrows: 1, deviceStatusThrows: 1);
+        var vm = new MainWindowViewModel(
+            client,
+            "alice",
+            () => DateTimeOffset.Parse("2026-12-15T08:00:05Z"),
+            new FakePasswordPrompt(),
+            new RecordingNotificationSink(),
+            new RecordingUiDispatcher());
+        var poller = new MainWindowPoller(
+            vm,
+            statusInterval: TimeSpan.FromMilliseconds(20),
+            initialBackoff: TimeSpan.FromMilliseconds(20),
+            maxBackoff: TimeSpan.FromMilliseconds(60));
+        poller.Start();
+        try
+        {
+            await WaitUntilAsync(() => vm.DeviceStateText == "Registered", timeoutMs: 4000);
+            Assert.True(poller.IsActive);
+            Assert.True(daemon.Requests.Count(r => r.Method == "device.status") >= 1);
+        }
+        finally
+        {
+            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    private sealed class FaultInjectingRpcClient : IDaemonRpcClient
+    {
+        private readonly IDaemonRpcClient _inner;
+        private int _daemonStatusThrowsRemaining;
+        private int _deviceStatusThrowsRemaining;
+
+        public FaultInjectingRpcClient(
+            IDaemonRpcClient inner,
+            int daemonStatusThrows,
+            int deviceStatusThrows)
+        {
+            _inner = inner;
+            _daemonStatusThrowsRemaining = daemonStatusThrows;
+            _deviceStatusThrowsRemaining = deviceStatusThrows;
+        }
+
+        public string SocketPath => _inner.SocketPath;
+
+        public Task<T> CallAsync<T>(
+            string method,
+            object? parameters,
+            CancellationToken cancellationToken = default)
+        {
+            if (typeof(T) == typeof(DaemonStatus) && Consume(ref _daemonStatusThrowsRemaining))
+            {
+                throw new InvalidOperationException("injected unexpected daemon.status failure");
+            }
+            if (typeof(T) == typeof(DeviceStatus) && Consume(ref _deviceStatusThrowsRemaining))
+            {
+                throw new InvalidOperationException("injected unexpected device.status failure");
+            }
+            return _inner.CallAsync<T>(method, parameters, cancellationToken);
+        }
+
+        private static bool Consume(ref int remaining)
+        {
+            while (true)
+            {
+                var value = Volatile.Read(ref remaining);
+                if (value <= 0)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref remaining, value - 1, value) == value)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
 }

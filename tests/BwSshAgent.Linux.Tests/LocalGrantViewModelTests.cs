@@ -324,4 +324,337 @@ public sealed class LocalGrantViewModelTests
         Assert.Contains("manual, unlock or resume", vm.ErrorText);
         Assert.Empty(daemon.Requests);
     }
+    [Fact]
+    public async Task Stale_status_poll_during_enable_does_not_overwrite_enable_result()
+    {
+        using var authEntered = new ManualResetEventSlim(false);
+        using var releaseAuth = new ManualResetEventSlim(false);
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "localgrant.status")
+            {
+                pollEntered.Set();
+                releasePoll.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.LocalGrantStatusJson(
+                    autoSignEnabled: false,
+                    requiresReauth: true,
+                    reauthenticated: false,
+                    activeGrantCount: 1));
+            }
+            if (method == "auth.start")
+            {
+                authEntered.Set();
+                releaseAuth.Wait(TimeSpan.FromSeconds(5));
+                return Challenge();
+            }
+            if (method == "auth.respond")
+            {
+                return AuthSuccess();
+            }
+            if (method == "localgrant.enable")
+            {
+                return EnableResult(enabled: true);
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var (vm, _, _) = Create(daemon);
+        var token = TestContext.Current.CancellationToken;
+
+        var enableTask = vm.EnableAutoSignAsync(20, confirmed: true, reenable: false, token);
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        var pollTask = vm.PollStatusAsync(token);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+
+        releaseAuth.Set();
+        Assert.True(await enableTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.True(vm.AutoSignEnabled);
+        Assert.Equal("Enabled", vm.AutoSignStatusText);
+        Assert.Contains("current 20 min", vm.TtlText);
+        Assert.Contains("0 active", vm.ActiveGrantCountText);
+
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.True(vm.AutoSignEnabled);
+        Assert.Equal("Enabled", vm.AutoSignStatusText);
+        Assert.Contains("current 20 min", vm.TtlText);
+        Assert.Contains("0 active", vm.ActiveGrantCountText);
+        Assert.Equal("", vm.ClearReasonHintText);
+        Assert.DoesNotContain("PAM re-authentication required", vm.ReauthStatusText);
+    }
+
+    [Fact]
+    public async Task Stale_status_poll_during_reauth_does_not_overwrite_reauth_result()
+    {
+        using var authEntered = new ManualResetEventSlim(false);
+        using var releaseAuth = new ManualResetEventSlim(false);
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "localgrant.status")
+            {
+                pollEntered.Set();
+                releasePoll.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.LocalGrantStatusJson(
+                    autoSignEnabled: true,
+                    requiresReauth: true,
+                    reauthenticated: false,
+                    activeGrantCount: 1));
+            }
+            if (method == "auth.start")
+            {
+                authEntered.Set();
+                releaseAuth.Wait(TimeSpan.FromSeconds(5));
+                return Challenge();
+            }
+            if (method == "auth.respond")
+            {
+                return AuthSuccess();
+            }
+            if (method == "localgrant.reauth")
+            {
+                var status = TestJson.LocalGrantStatusJson(
+                    autoSignEnabled: true,
+                    requiresReauth: false,
+                    reauthenticated: true,
+                    activeGrantCount: 1);
+                return FakeReply.Result(TestJson.Json($$"""
+                {
+                  "status": {{status.GetProperty("status").GetRawText()}},
+                  "purpose": "unlock",
+                  "reauthenticated_at": "2026-12-15T08:00:05Z"
+                }
+                """));
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var (vm, _, _) = Create(daemon);
+        var token = TestContext.Current.CancellationToken;
+
+        var reauthTask = vm.ReauthenticateAsync("unlock", token);
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        var pollTask = vm.PollStatusAsync(token);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+
+        releaseAuth.Set();
+        Assert.True(await reauthTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.Contains("recently authenticated", vm.ReauthStatusText);
+        Assert.Contains("Re-authenticated LocalGrant", vm.LastActionText);
+
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.Contains("recently authenticated", vm.ReauthStatusText);
+        Assert.DoesNotContain("PAM re-authentication required", vm.ReauthStatusText);
+        Assert.Contains("Re-authenticated LocalGrant", vm.LastActionText);
+    }
+
+    [Fact]
+    public async Task Stale_status_poll_during_clear_does_not_overwrite_clear_result()
+    {
+        using var clearEntered = new ManualResetEventSlim(false);
+        using var releaseClear = new ManualResetEventSlim(false);
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        var statusCalls = 0;
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "localgrant.list")
+            {
+                return FakeReply.Result(TestJson.LocalGrantListJson());
+            }
+            if (method == "localgrant.status")
+            {
+                var call = Interlocked.Increment(ref statusCalls);
+                if (call == 1)
+                {
+                    return FakeReply.Result(TestJson.LocalGrantStatusJson(
+                        autoSignEnabled: true,
+                        requiresReauth: false,
+                        reauthenticated: true,
+                        activeGrantCount: 1));
+                }
+                pollEntered.Set();
+                releasePoll.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.LocalGrantStatusJson(
+                    autoSignEnabled: true,
+                    requiresReauth: false,
+                    reauthenticated: true,
+                    activeGrantCount: 1));
+            }
+            if (method == "localgrant.clear")
+            {
+                clearEntered.Set();
+                releaseClear.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.LocalGrantClearJson());
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var (vm, _, _) = Create(daemon);
+        var token = TestContext.Current.CancellationToken;
+        Assert.True(await vm.RefreshAsync(token));
+        Assert.Single(vm.Grants);
+
+        var clearTask = vm.ClearAsync(disableAutoSign: true, token);
+        Assert.True(clearEntered.Wait(TimeSpan.FromSeconds(3)));
+        var pollTask = vm.PollStatusAsync(token);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+
+        releaseClear.Set();
+        Assert.True(await clearTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.False(vm.AutoSignEnabled);
+        Assert.Equal("Disabled", vm.AutoSignStatusText);
+        Assert.Equal("0 active", vm.ActiveGrantCountText);
+
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.Empty(vm.Grants);
+        Assert.False(vm.AutoSignEnabled);
+        Assert.Equal("Disabled", vm.AutoSignStatusText);
+        Assert.Equal("0 active", vm.ActiveGrantCountText);
+        Assert.Contains("manually cleared", vm.ClearReasonHintText);
+        Assert.Contains("manual_revoke", vm.LastClearText);
+    }
+
+    [Fact]
+    public async Task Poll_started_before_manual_refresh_does_not_overwrite_revocation_status()
+    {
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        var statusCalls = 0;
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "localgrant.list")
+            {
+                return FakeReply.Result(TestJson.LocalGrantListJson([]));
+            }
+            if (method == "localgrant.status")
+            {
+                var call = Interlocked.Increment(ref statusCalls);
+                if (call == 1)
+                {
+                    pollEntered.Set();
+                    releasePoll.Wait(TimeSpan.FromSeconds(5));
+                    return FakeReply.Result(TestJson.LocalGrantStatusJson(
+                        autoSignEnabled: true,
+                        requiresReauth: false,
+                        reauthenticated: true,
+                        activeGrantCount: 1));
+                }
+                return FakeReply.Result(TestJson.LocalGrantStatusJson(
+                    autoSignEnabled: false,
+                    requiresReauth: true,
+                    reauthenticated: false,
+                    activeGrantCount: 0,
+                    lastClearReason: "device_revoked",
+                    lastClearAt: DateTimeOffset.Parse("2026-12-15T08:00:05Z")));
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var (vm, _, _) = Create(daemon);
+        var token = TestContext.Current.CancellationToken;
+
+        var pollTask = vm.PollStatusAsync(token);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(await vm.RefreshAsync(token));
+        Assert.False(vm.AutoSignEnabled);
+        Assert.Contains("Device or approval-capability revocation", vm.ClearReasonHintText);
+
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.False(vm.AutoSignEnabled);
+        Assert.Equal("Disabled", vm.AutoSignStatusText);
+        Assert.Equal("0 active", vm.ActiveGrantCountText);
+        Assert.Contains("Device or approval-capability revocation", vm.ClearReasonHintText);
+        Assert.Contains("device_revoked", vm.LastClearText);
+    }
+
+    [Fact]
+    public async Task Concurrent_status_loads_do_not_clear_is_loading_early()
+    {
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        using var refreshEntered = new ManualResetEventSlim(false);
+        using var releaseRefresh = new ManualResetEventSlim(false);
+        var statusCalls = 0;
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "localgrant.list")
+            {
+                return FakeReply.Result(TestJson.LocalGrantListJson());
+            }
+            if (method == "localgrant.status")
+            {
+                var call = Interlocked.Increment(ref statusCalls);
+                if (call == 1)
+                {
+                    pollEntered.Set();
+                    releasePoll.Wait(TimeSpan.FromSeconds(5));
+                }
+                else if (call == 2)
+                {
+                    refreshEntered.Set();
+                    releaseRefresh.Wait(TimeSpan.FromSeconds(5));
+                }
+                return FakeReply.Result(TestJson.LocalGrantStatusJson(
+                    autoSignEnabled: true,
+                    requiresReauth: false,
+                    reauthenticated: true,
+                    activeGrantCount: 1));
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var (vm, _, _) = Create(daemon);
+        var token = TestContext.Current.CancellationToken;
+
+        var pollTask = vm.PollStatusAsync(token);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(vm.IsLoading);
+        var refreshTask = vm.RefreshAsync(token);
+        Assert.True(refreshEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(vm.IsLoading);
+
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.True(vm.IsLoading);
+        releaseRefresh.Set();
+        Assert.True(await refreshTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.False(vm.IsLoading);
+    }
+
+    [Fact]
+    public async Task Stale_status_poll_during_device_revocation_does_not_overwrite_revocation_hint()
+    {
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        await using var daemon = new FakeDaemon((method, _) =>
+        {
+            if (method == "localgrant.status")
+            {
+                pollEntered.Set();
+                releasePoll.Wait(TimeSpan.FromSeconds(5));
+                return FakeReply.Result(TestJson.LocalGrantStatusJson(
+                    autoSignEnabled: true,
+                    requiresReauth: false,
+                    reauthenticated: true,
+                    activeGrantCount: 1));
+            }
+            return FakeReply.Error(-32601, "unknown " + method);
+        });
+        var (vm, _, _) = Create(daemon);
+        var token = TestContext.Current.CancellationToken;
+
+        var pollTask = vm.PollStatusAsync(token);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        vm.SetDeviceRevocationHint(revoked: true, approvalRevoked: false, reason: "lost device");
+        Assert.Contains("Device revoked", vm.DeviceInvalidationHintText);
+        Assert.Contains("lost device", vm.DeviceInvalidationHintText);
+
+        releasePoll.Set();
+        Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.Contains("Device revoked", vm.DeviceInvalidationHintText);
+        Assert.Contains("lost device", vm.DeviceInvalidationHintText);
+    }
+
 }
