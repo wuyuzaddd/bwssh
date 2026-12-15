@@ -48,46 +48,40 @@ internal sealed class MutableTimeProvider : TimeProvider
     public void Advance(TimeSpan delta) => _now += delta;
 }
 
-/// <summary>AES-GCM protector so store logic can be tested without the DPAPI service.</summary>
-/// <summary>Makes an existing secret file undeletable until disposed, to test fail-closed clear paths.</summary>
-internal sealed class CaDeleteBlock : IDisposable
+/// <summary>
+/// Injectable LocalGrant store delete callback that fails while armed, so fail-closed clear paths
+/// can be tested deterministically without depending on file permissions (which root bypasses).
+/// </summary>
+internal sealed class CaDeleteBlock
 {
-    private readonly string _path;
-    private readonly string _directory;
-    private readonly FileAttributes? _attributes;
-    private readonly UnixFileMode? _directoryMode;
+    private int _failing;
 
-    public CaDeleteBlock(string path)
+    public void Delete(string path)
     {
-        _path = path;
-        _directory = Path.GetDirectoryName(path)!;
-        if (OperatingSystem.IsWindows())
+        if (Volatile.Read(ref _failing) != 0)
         {
-            _attributes = File.GetAttributes(path);
-            File.SetAttributes(path, _attributes.Value | FileAttributes.ReadOnly);
+            throw new IOException("Simulated LocalGrant store delete failure.");
         }
-        else
+        if (File.Exists(path))
         {
-            _directoryMode = File.GetUnixFileMode(_directory);
-            File.SetUnixFileMode(
-                _directory,
-                _directoryMode.Value & ~(UnixFileMode.UserWrite | UnixFileMode.GroupWrite | UnixFileMode.OtherWrite));
+            File.Delete(path);
         }
     }
 
-    public void Dispose()
+    /// <summary>Arms the callback to fail until the returned scope is disposed.</summary>
+    public IDisposable Block()
     {
-        if (_attributes is { } attributes && OperatingSystem.IsWindows())
-        {
-            File.SetAttributes(_path, attributes);
-        }
-        else if (_directoryMode is { } mode && !OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(_directory, mode);
-        }
+        Volatile.Write(ref _failing, 1);
+        return new Scope(this);
+    }
+
+    private sealed class Scope(CaDeleteBlock owner) : IDisposable
+    {
+        public void Dispose() => Volatile.Write(ref owner._failing, 0);
     }
 }
 
+/// <summary>AES-GCM protector so store logic can be tested without the DPAPI service.</summary>
 internal sealed class TestSecretProtector : ISecretProtector
 {
     private static readonly byte[] Key = SHA256.HashData("bwssh-tests-ca"u8);

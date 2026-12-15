@@ -80,13 +80,19 @@ public class CaLocalGrantTests
         public required FixedReauthGate Gate { get; init; }
         public required MutableTimeProvider Time { get; init; }
         public required CaDeviceIdentity Identity { get; init; }
+        public required CaDeleteBlock DeleteBlock { get; init; }
 
         public static ServiceFixture Create(ISecretProtector? protector = null)
         {
             var dir = new CaTempDirectory();
             var time = new MutableTimeProvider();
             var identity = AuditTestSupport.Identity();
-            var store = new LocalGrantStore(Path.Combine(dir.Path, "grants"), protector ?? new TestSecretProtector(), time);
+            var deleteBlock = new CaDeleteBlock();
+            var store = new LocalGrantStore(
+                Path.Combine(dir.Path, "grants"),
+                protector ?? new TestSecretProtector(),
+                time,
+                deleteBlock.Delete);
             var gate = new FixedReauthGate();
             var service = new LocalGrantService(store, () => identity, gate, time);
             return new ServiceFixture
@@ -97,6 +103,7 @@ public class CaLocalGrantTests
                 Gate = gate,
                 Time = time,
                 Identity = identity,
+                DeleteBlock = deleteBlock,
             };
         }
 
@@ -477,7 +484,7 @@ public class CaLocalGrantTests
             Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
             Assert.True(File.Exists(fixture.Store.FilePath));
 
-            using (new CaDeleteBlock(fixture.Store.FilePath))
+            using (fixture.DeleteBlock.Block())
             {
                 Assert.Throws<CaConfigurationException>(() => clear(fixture.Service));
             }
