@@ -236,7 +236,18 @@ CA 模式下，仅 `approval_capable=true` 的设备在导航栏显示“审批�
 - 审批/授权审计事件只由 CA 产生；客户端不伪造 `APPROVAL_*`，原有 Bitwarden 模式不受影响。
 - 设备生命周期（契约 v1.4.0）：设备页通过设备令牌 + mTLS 读取 `GET /v1/devices/{device_uuid}` 与 `GET /v1/devices/{device_uuid}/events`，展示 `approval_capable`、`last_seen_at`、`last_approval_at`、`approval_revoked_at`、`revoked_at`/原因、`revision` 以及服务端下发的无审批/无认证活动闲置阈值。v1 没有 heartbeat 写入端点；`last_seen_at`/`last_approval_at` 为空时按 `created_at` 回退并标记未知，恰好等于阈值即视为到期；接近阈值、已撤销或 `approval_capable=false` 时提示重新指定审批设备，并禁用审批入口且说明原因。事件历史只读、按 `next_cursor` 分页、有明确空状态，不展示 token/私钥等敏感材料；审批页每次轮询和决策后都会刷新设备状态，以便在设备撤销或审批能力撤销后立即禁用审批入口。
 
-## 7. 故障排查
+## 7. LocalGrant 与自动签发（Windows）
+
+设置 → CA 面板显示 LocalGrant 区域。LocalGrant 是客户端本地的免审批授权，不是服务端长期授权，不改变证书 TTL，也不允许离线签发。
+
+- 作用域固定且严格：设备 UUID + 进程实例（镜像路径 + PID + 创建时间）+ Target UUID + 单个 Principal + 请求公钥 SHA-256 指纹；任一不匹配都不会复用。
+- 有效期 1–1440 分钟（默认 15，最大 24h）；过期授权本地拒绝并从存储中清理。
+- 存储为单个 DPAPI（CurrentUser）保护的 blob（`ca\local-grants.dat`），不含私钥或 bearer token；新进程启动时丢弃旧 blob，授权不跨重启。
+- 锁屏、睡眠/挂起、退出、重启、手动撤销、设备撤权会立即清除授权。解锁/恢复需要重新通过 Windows Hello 再认证；启用自动签发还需显式二次确认勾选 + Windows Hello 再认证；不要求每次签发都再认证。
+- 启用自动签发且已再认证时，bwssh 使用注册设备的 ECDSA P-256 密钥（SHA-256 上的 ASN.1 DER 签名）对契约规范载荷 `grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at`（UTC RFC3339Nano 时间戳）签名，并在 `POST /v1/certificates` 中携带 `local_grant`。不存在人工 `auto_sign` 响应字段；可观察结果是 `ISSUED` 或 Problem/签发失败原因。
+- CA 是审批/授权审计的唯一事实源；bwssh 不产生 `LOCAL_GRANT` / `AUTO_SIGN` 审批审计事件，也不离线签发。
+
+## 8. 故障排查
 
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
@@ -258,17 +269,18 @@ CA 模式下，仅 `approval_capable=true` 的设备在导航栏显示“审批�
 - 客户端可用 `ssh-add -L` 确认当前证书；`ssh-keygen -L -f <cert.pub>` 查看 Principal、有效期、Key ID。
 - 若要重新开始注册：停止 bwssh，删除 `%LOCALAPPDATA%\BwSshAgent\ca`（含旧 token 与审计发件箱），再让 MDM 下发新 token。审计未上传的事件会丢失，除非先完成上传。
 
-## 8. 安全说明
+## 9. 安全说明
 
 - **没有 TOFU**：TLS 只信任 MDM 固定的 bundle，且 bundle 由 SHA-256 固定；主机名不匹配立即失败。
 - **临时私钥不落盘**：Ed25519 私钥只在进程内存中；锁定、过期、退出时清零/销毁；不会写入日志、审计、证书或缓存。
 - **设备私钥受 DPAPI 保护**：mTLS PFX、device token、设备 UUID 一起存放在 `ca-identity.dat`，只有当前 Windows 用户可解密；文件本身是密文，不包含 PEM/JSON 明文。
+- **LocalGrant 存储受 DPAPI 保护并绑定进程**：`ca\local-grants.dat` 为密文，锁屏/退出/撤销即清除，重启后丢弃；授权绑定到精确的设备/进程/目标/Principal/公钥指纹。
 - **证书最小化**：短时（默认 5 分钟）、仅目标 Principal；不含设备 UUID；不能用于其他目标（CA 侧策略 + TTL）。
 - **审计防篡改**：批次由设备注册密钥签名；`key_id` 绑定设备 UUID；本地仅缓存、不提供用户查询接口。
 - **失败关闭**：pin 不匹配、targets 不认识、token 过期、401/403、证书校验不一致时都不签名。
 - **网络**：只允许 HTTPS，禁止重定向、Cookie、压缩和凭据内嵌；401/403 不重试。
 
-## 9. 自动化测试范围与手动 SSH 验收
+## 10. 自动化测试范围与手动 SSH 验收
 
 ### 自动化（CI）
 
@@ -311,6 +323,6 @@ CI 不启动真实 `sshd`，因此“服务器接受证书并完成登录”属�
 
 CA 侧吊销、审批与策略由 CA 服务负责；bwssh 不缓存长期证书，也不实现本地吊销列表。
 
-## 10. 非 CA 模式
+## 11. 非 CA 模式
 
 默认仍是 Bitwarden 模式，行为、密钥管理、审批、审计与之前完全一致。CA 模式的代码只在 `Mode=CA` 时构造；切换模式不需要迁移现有密码库数据。非 CA 回归由完整测试套件覆盖（`CredentialBackendTests` 及既有 Vault/Agent 测试）。

@@ -129,6 +129,8 @@ internal static class AuditSchema
     private static readonly JsonSchema EventSchema = Schemas["audit-event.schema.json"];
     private static readonly JsonSchema BatchSchema = Schemas["audit-batch.schema.json"];
     private static readonly JsonSchema ContextSchema = Schemas["audit-context.schema.json"];
+    private static readonly JsonSchema CertificateRequestSchema = Schemas["certificate-request.schema.json"];
+    private static readonly JsonSchema LocalGrantSchema = Schemas["local-grant.schema.json"];
 
     private static Dictionary<string, JsonSchema> LoadAll()
     {
@@ -159,6 +161,14 @@ internal static class AuditSchema
 
     public static void ValidateContext(CaAuditContext context) =>
         Validate(ContextSchema, JsonNode.Parse(Serialize(context))!, "AuditContext");
+
+    public static void ValidateCertificateRequest(CaCertificateRequestBody request, System.Text.Json.JsonSerializerOptions options) =>
+        Validate(CertificateRequestSchema, JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(request, options))!,
+            "CertificateRequest");
+
+    public static void ValidateLocalGrant(CaLocalGrant grant, System.Text.Json.JsonSerializerOptions options) =>
+        Validate(LocalGrantSchema, JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(grant, options))!,
+            "LocalGrant");
 
     public static string Serialize<T>(T value) =>
         System.Text.Json.JsonSerializer.Serialize(value, CaAuditJson.Options);

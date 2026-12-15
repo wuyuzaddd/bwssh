@@ -27,6 +27,7 @@ public sealed class AppHost
     private CaRuntime? _caRuntime;
     private CaCredentialProvider? _caProvider;
     private CaApprovalService? _approvals;
+    private LocalGrantService? _localGrants;
     private CaDeviceLifecycleService? _deviceLifecycle;
     private DateTimeOffset _lastSyncAttempt = DateTimeOffset.MinValue;
     private bool _exiting;
@@ -76,7 +77,19 @@ public sealed class AppHost
         try
         {
             _caRuntime = CaRuntime.Load(Settings.CaManifestPath, Path.Combine(AppPaths.Root, "ca"));
-            _caProvider = _caRuntime.CreateProvider(Log.Warn, clientVersion: AppVersion);
+            _localGrants?.Dispose();
+            var grantStore = new LocalGrantStore(Path.Combine(AppPaths.Root, "ca"));
+            _localGrants = new LocalGrantService(
+                grantStore,
+                () => _caRuntime?.Store.LoadIdentity(),
+                new WindowsHelloApprovalGate())
+            {
+                TtlMinutes = Settings.LocalGrantMinutes,
+            };
+            _caProvider = _caRuntime.CreateProvider(
+                Log.Warn,
+                clientVersion: AppVersion,
+                localGrants: _localGrants);
             _approvals = _caRuntime.CreateApprovalService(
                 _caRuntime.CreateApproverTokenProvider(),
                 new WindowsHelloApprovalGate(),
@@ -90,9 +103,11 @@ public sealed class AppHost
             _modeError = L.T("CA 配置无效：", "Invalid CA configuration: ") + ex.Message;
             _backend = CredentialBackend.Disabled;
             _caRuntime?.Dispose();
+            _localGrants?.Dispose();
             _caRuntime = null;
             _caProvider = null;
             _approvals = null;
+            _localGrants = null;
             _deviceLifecycle = null;
             return DisabledCredentialProvider.Instance;
         }
@@ -125,6 +140,9 @@ public sealed class AppHost
 
     /// <summary>CA approval inbox service; non-null only when CA mode loaded successfully.</summary>
     public CaApprovalService? Approvals => _approvals;
+
+    /// <summary>LocalGrant/auto-sign lifecycle service; non-null only when CA mode loaded successfully.</summary>
+    public LocalGrantService? LocalGrants => _localGrants;
 
     /// <summary>Read-only device lifecycle status/event service; non-null only when CA mode loaded successfully.</summary>
     public CaDeviceLifecycleService? DeviceLifecycle => _deviceLifecycle;
@@ -167,8 +185,9 @@ public sealed class AppHost
         Session.Unlocked += OnUnlocked;
         Session.Pin.Changed += RaiseStateChanged;
         Session.Hello.Changed += RaiseStateChanged;
-        Credentials.Unlocked += RaiseStateChanged;
-        Credentials.LockedOrLoggedOut += RaiseStateChanged;
+        Credentials.Unlocked += OnCredentialsUnlocked;
+        Credentials.LockedOrLoggedOut += OnCredentialsLocked;
+        _localGrants?.Changed += RaiseStateChanged;
         if (_caProvider != null)
         {
             _caProvider.StatusChanged += RaiseStateChanged;
@@ -176,8 +195,26 @@ public sealed class AppHost
         Accounts.SyncStateChanged += RaiseStateChanged;
         Agent.GrantsChanged += RaiseStateChanged;
         Pipe.StateChanged += RaiseStateChanged;
-        Tray.SessionLocked += () => LockIf(Settings.LockOnSystemLock, L.T("系统锁屏", "system lock"));
-        Tray.Suspending += () => LockIf(Settings.LockOnSleep, L.T("系统睡眠", "system sleep"));
+        Tray.SessionLocked += () =>
+        {
+            _localGrants?.OnLocked();
+            LockIf(Settings.LockOnSystemLock, L.T("系统锁屏", "system lock"));
+        };
+        Tray.SessionUnlocked += () =>
+        {
+            _localGrants?.OnUnlocked();
+            RaiseStateChanged();
+        };
+        Tray.Suspending += () =>
+        {
+            _localGrants?.OnSuspended();
+            LockIf(Settings.LockOnSleep, L.T("系统睡眠", "system sleep"));
+        };
+        Tray.Resuming += () =>
+        {
+            _localGrants?.OnResumed();
+            RaiseStateChanged();
+        };
 
         if (_backend == CredentialBackend.Disabled)
         {
@@ -345,6 +382,10 @@ public sealed class AppHost
     {
         try
         {
+            if (_localGrants != null)
+            {
+                _localGrants.TtlMinutes = Settings.LocalGrantMinutes;
+            }
             Settings.Save();
         }
         catch (Exception ex)
@@ -371,7 +412,9 @@ public sealed class AppHost
     {
         if (_backend == CredentialBackend.Ca)
         {
-            // Locking a CA session destroys every in-memory key and certificate; signing fails closed.
+            // Locking a CA session destroys every in-memory key and certificate and clears LocalGrants;
+            // auto-sign requires a fresh re-authentication after unlock.
+            _localGrants?.OnLocked();
             _caProvider?.Lock();
             RaiseStateChanged();
             return;
@@ -414,6 +457,7 @@ public sealed class AppHost
                 throw new CaConfigurationException(_caProvider.LastError ??
                     L.T("注册已返回，但本机无法读取新的设备身份。", "Enrollment returned, but the new device identity could not be read."));
             }
+            _localGrants?.OnDeviceRevoked();
             RaiseStateChanged();
             return identity;
         }
@@ -445,6 +489,24 @@ public sealed class AppHost
         {
             Dispatcher.TryEnqueue(() => _ = SyncNowAsync());
         }
+    }
+
+    private void OnCredentialsUnlocked()
+    {
+        if (_backend == CredentialBackend.Ca)
+        {
+            _localGrants?.OnUnlocked();
+        }
+        RaiseStateChanged();
+    }
+
+    private void OnCredentialsLocked()
+    {
+        if (_backend == CredentialBackend.Ca)
+        {
+            _localGrants?.OnLocked();
+        }
+        RaiseStateChanged();
     }
 
     private void OnTimer()
@@ -505,6 +567,7 @@ public sealed class AppHost
             }
         }
         Session.Lock(L.T("退出", "Exit"));
+        _localGrants?.OnLoggedOut();
         _caProvider?.Lock();
         try
         {
@@ -521,6 +584,7 @@ public sealed class AppHost
         {
         }
         _caProvider?.Dispose();
+        _localGrants?.Dispose();
         _caRuntime?.Dispose();
         Toasts.Unregister();
         Tray.Dispose();

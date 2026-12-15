@@ -14,6 +14,7 @@ public sealed partial class SettingsPage : Page, IRefreshable
 {
     private MainWindow? _window;
     private bool _loading;
+    private bool _localGrantToggleBusy;
     private AppHost Host => _window!.Host;
 
     public SettingsPage()
@@ -29,6 +30,9 @@ public sealed partial class SettingsPage : Page, IRefreshable
         var s = Host.Settings;
         ModeBox.SelectedIndex = s.Mode == AppMode.CA ? 1 : 0;
         CaManifestBox.Text = s.CaManifestPath;
+        LocalGrantMinutesBox.Value = s.LocalGrantMinutes;
+        LocalGrantScopeText.Text = CaUiCopy.LocalGrantScopeDescription;
+        LocalGrantNoteText.Text = CaUiCopy.LocalGrantAutoSignNote;
         CaPanel.Visibility = s.Mode == AppMode.CA ? Visibility.Visible : Visibility.Collapsed;
         PromptModeBox.SelectedIndex = (int)s.PromptMode;
         ApprovalUiBox.SelectedIndex = (int)s.ApprovalUi;
@@ -83,6 +87,7 @@ public sealed partial class SettingsPage : Page, IRefreshable
         }
         LogoutButton.IsEnabled = Host.Settings.Mode != AppMode.CA;
         CaStatusText.Text = DescribeCaStatus();
+        RefreshLocalGrant();
         _loading = false;
     }
 
@@ -112,6 +117,158 @@ public sealed partial class SettingsPage : Page, IRefreshable
         return L.T(
             $"已注册 · 设备 {ca.DeviceUuid} · 当前证书 {ca.PublicKeys.Count} 张{approval}",
             $"Enrolled · device {ca.DeviceUuid} · {ca.PublicKeys.Count} certificate(s){approval}");
+    }
+
+    private void RefreshLocalGrant()
+    {
+        var service = Host.LocalGrants;
+        LocalGrantMinutesBox.Value = Host.Settings.LocalGrantMinutes;
+        LocalGrantAutoSignSwitch.IsOn = service?.AutoSignEnabled == true;
+        if (service == null)
+        {
+            LocalGrantStatusText.Text = L.T("CA 后端未加载；LocalGrant 不可用。", "The CA backend is not loaded; LocalGrant is unavailable.");
+            LocalGrantReauthButton.IsEnabled = false;
+            ClearLocalGrantsButton.IsEnabled = false;
+            return;
+        }
+        var ttl = service.TtlMinutes;
+        var status = service.AutoSignEnabled
+            ? service.RequiresReauth ? CaUiCopy.LocalGrantReauthRequired : CaUiCopy.LocalGrantEnabled
+            : L.T("自动签发未启用。", "Auto-sign is disabled.");
+        LocalGrantStatusText.Text = L.T(
+            $"{status} · TTL {ttl} 分钟（默认 15，最大 24h） · 当前本地授权 {service.ActiveGrantCount} 条",
+            $"{status} · TTL {ttl} min (default 15, max 24h) · {service.ActiveGrantCount} active local grant(s)");
+        LocalGrantReauthButton.IsEnabled = service.AutoSignEnabled && service.RequiresReauth;
+        ClearLocalGrantsButton.IsEnabled = service.ActiveGrantCount > 0 || service.AutoSignEnabled;
+    }
+
+    private async void OnLocalGrantAutoSignToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading || _localGrantToggleBusy)
+        {
+            return;
+        }
+        var service = Host.LocalGrants;
+        if (LocalGrantAutoSignSwitch.IsOn && service == null)
+        {
+            RevertLocalGrantToggle(false);
+            ShowMessage(InfoBarSeverity.Warning, L.T("LocalGrant 不可用", "LocalGrant unavailable"),
+                L.T("CA 后端未加载，无法启用自动签发。", "The CA backend is not loaded; auto-sign cannot be enabled."));
+            return;
+        }
+        if (!LocalGrantAutoSignSwitch.IsOn)
+        {
+            service?.DisableAutoSign();
+            Refresh();
+            return;
+        }
+        var confirm = new CheckBox
+        {
+            Content = L.T(
+                "我确认启用自动签发，并理解其作用域为设备 + 进程实例 + 目标 + Principal + 公钥指纹，不会改变证书 TTL，也不允许离线签发。",
+                "I confirm enabling auto-sign and understand it is bound to device + process instance + target + principal + public-key fingerprint, never changes certificate TTL and never permits offline issuance."),
+            IsChecked = false,
+        };
+        var panel = new StackPanel
+        {
+            Spacing = 10,
+            Children =
+            {
+                new TextBlock { Text = CaUiCopy.LocalGrantAutoSignNote, TextWrapping = TextWrapping.Wrap },
+                confirm,
+            },
+        };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = L.T("确认启用自动签发", "Confirm enabling auto-sign"),
+            Content = panel,
+            PrimaryButtonText = L.T("确认并验证 Windows Hello", "Confirm and verify Windows Hello"),
+            CloseButtonText = L.T("取消", "Cancel"),
+            DefaultButton = ContentDialogButton.Close,
+            IsPrimaryButtonEnabled = false,
+        };
+        confirm.Checked += (_, _) => dialog.IsPrimaryButtonEnabled = true;
+        confirm.Unchecked += (_, _) => dialog.IsPrimaryButtonEnabled = false;
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        {
+            RevertLocalGrantToggle(false);
+            return;
+        }
+        _localGrantToggleBusy = true;
+        try
+        {
+            var ttl = double.IsNaN(LocalGrantMinutesBox.Value)
+                ? Host.Settings.LocalGrantMinutes
+                : (int)LocalGrantMinutesBox.Value;
+            Host.Settings.LocalGrantMinutes = ttl;
+            service!.TtlMinutes = ttl;
+            Host.SaveSettings();
+            await service.EnableAutoSignAsync(confirmed: true, ttl, CancellationToken.None);
+            ShowMessage(InfoBarSeverity.Success, L.T("已启用自动签发", "Auto-sign enabled"),
+                L.T("Windows Hello 已再认证。锁屏、退出、重启、撤销、解锁或恢复后会清除或要求重新认证。",
+                    "Windows Hello re-authenticated. Lock, exit, restart, revocation, unlock or resume will clear grants or require re-authentication."));
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("Enabling LocalGrant auto-sign failed: " + ex.Message);
+            RevertLocalGrantToggle(false);
+            ShowMessage(InfoBarSeverity.Error, L.T("无法启用自动签发", "Could not enable auto-sign"), ex.Message);
+        }
+        finally
+        {
+            _localGrantToggleBusy = false;
+            Refresh();
+        }
+    }
+
+    private void RevertLocalGrantToggle(bool isOn)
+    {
+        _loading = true;
+        LocalGrantAutoSignSwitch.IsOn = isOn;
+        _loading = false;
+    }
+
+    private async void OnLocalGrantReauth(object sender, RoutedEventArgs e)
+    {
+        var service = Host.LocalGrants;
+        if (service == null)
+        {
+            return;
+        }
+        try
+        {
+            await service.ReauthenticateAsync(LocalGrantReauthPurposes.Manual, CancellationToken.None);
+            ShowMessage(InfoBarSeverity.Success, L.T("已重新认证", "Re-authenticated"),
+                L.T("自动签发已恢复，直到下一次锁屏、退出、撤销、解锁或恢复。",
+                    "Auto-sign is available again until the next lock, exit, revocation, unlock or resume."));
+        }
+        catch (Exception ex)
+        {
+            ShowMessage(InfoBarSeverity.Error, L.T("再认证失败", "Re-authentication failed"), ex.Message);
+        }
+        Refresh();
+    }
+
+    private async void OnClearLocalGrants(object sender, RoutedEventArgs e)
+    {
+        var service = Host.LocalGrants;
+        if (service == null)
+        {
+            return;
+        }
+        if (!await Dialogs.ConfirmAsync(XamlRoot,
+                L.T("清除本地授权？", "Clear local grants?"),
+                L.T("所有 LocalGrant 将立即删除，自动签发需要重新进行 Windows Hello 再认证。",
+                    "All LocalGrants are removed immediately and auto-sign requires Windows Hello re-authentication."),
+                L.T("清除", "Clear")))
+        {
+            return;
+        }
+        service.RevokeAllGrants();
+        ShowMessage(InfoBarSeverity.Success, L.T("已清除本地授权", "Local grants cleared"),
+            L.T("自动签发已暂停，请重新认证以继续。", "Auto-sign is paused; re-authenticate to continue."));
+        Refresh();
     }
 
     private void OnModeChanged(object sender, SelectionChangedEventArgs e)
@@ -229,6 +386,14 @@ public sealed partial class SettingsPage : Page, IRefreshable
         else if (sender == TimeoutBox)
         {
             s.ApprovalTimeoutSeconds = value;
+        }
+        else if (sender == LocalGrantMinutesBox)
+        {
+            s.LocalGrantMinutes = Math.Clamp(value, 1, 1440);
+            if (Host.LocalGrants != null)
+            {
+                Host.LocalGrants.TtlMinutes = s.LocalGrantMinutes;
+            }
         }
         else if (sender == IdleBox)
         {
