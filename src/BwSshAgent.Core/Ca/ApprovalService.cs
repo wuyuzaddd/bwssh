@@ -351,7 +351,11 @@ public sealed class CaApprovalService
             throw new CaApprovalException("The approver token is bound to a different device UUID.");
         }
         var fingerprint = identity.GetMtlsCertificateSha256();
-        if (!string.Equals(token.DeviceMtlsFingerprintSha256, fingerprint, StringComparison.OrdinalIgnoreCase))
+        var tokenFingerprint = token.DeviceMtlsFingerprintSha256;
+        if (string.IsNullOrWhiteSpace(tokenFingerprint) ||
+            tokenFingerprint.Length != 64 ||
+            !tokenFingerprint.All(Uri.IsHexDigit) ||
+            !string.Equals(tokenFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
         {
             throw new CaApprovalException("The approver token is not bound to this device's mTLS certificate.");
         }
@@ -396,10 +400,10 @@ public static class CaApprovalErrors
 {
     public static string Describe(Exception ex) => ex switch
     {
-        CaApprovalConflictException conflict when IsSingleDevice(conflict.Problem?.Detail) =>
+        CaApprovalConflictException conflict when IsSingleDevice(conflict.Problem) =>
             L.T("Single-Device Mode 仅允许 1 名审批人（409）：", "Single-Device Mode allows exactly one approver (409): ") +
             (conflict.Problem?.Describe() ?? conflict.Message),
-        CaApprovalConflictException conflict when IsTwoPerson(conflict.Problem?.Detail) =>
+        CaApprovalConflictException conflict when IsTwoPerson(conflict.Problem) =>
             L.T("双人审批未满足（409）：", "Two-person approval is not satisfied (409): ") +
             (conflict.Problem?.Describe() ?? conflict.Message),
         CaApprovalConflictException conflict when conflict.AlreadyDecided =>
@@ -411,13 +415,13 @@ public static class CaApprovalErrors
         CaApprovalAuthorizationException { Unauthorized: true } =>
             L.T("审批令牌无效或已过期（401），请重新获取短时审批令牌。",
                 "The approver token was rejected or expired (401); obtain a fresh short-lived token."),
-        CaApprovalAuthorizationException { Forbidden: true } auth when IsSingleDevice(auth.Problem?.Detail) =>
+        CaApprovalAuthorizationException { Forbidden: true } auth when IsSingleDevice(auth.Problem) =>
             L.T("Single-Device Mode 仅允许 1 名审批人（403）：", "Single-Device Mode allows exactly one approver (403): ") +
             (auth.Problem?.Describe() ?? auth.Message),
-        CaApprovalAuthorizationException { Forbidden: true } auth when IsTwoPerson(auth.Problem?.Detail) =>
+        CaApprovalAuthorizationException { Forbidden: true } auth when IsTwoPerson(auth.Problem) =>
             L.T("双人审批未满足（403）：", "Two-person approval is not satisfied (403): ") +
             (auth.Problem?.Describe() ?? auth.Message),
-        CaApprovalAuthorizationException { Forbidden: true } auth when IsRouting(auth.Problem?.Detail) =>
+        CaApprovalAuthorizationException { Forbidden: true } auth when IsRouting(auth.Problem) =>
             L.T("审批路由或资格被拒绝（403）：", "Approval routing or eligibility was denied (403): ") +
             (auth.Problem?.Describe() ?? auth.Message),
         CaApprovalAuthorizationException { Forbidden: true } auth =>
@@ -433,15 +437,15 @@ public static class CaApprovalErrors
             L.T("审批请求超时或 CA 不可达，请刷新后重试。",
                 "The approval request timed out or the CA was unreachable; refresh and retry."),
         CaApprovalGateException gate => gate.Message,
-        CaApprovalException approval when IsSingleDevice(approval.Problem?.Detail) =>
+        CaApprovalException approval when IsSingleDevice(approval.Problem) =>
             L.T("Single-Device Mode 仅允许 1 名审批人；服务端拒绝：",
                 "Single-Device Mode allows exactly one approver; the CA rejected: ") +
             (approval.Problem?.Describe() ?? approval.Message),
-        CaApprovalException approval when IsTwoPerson(approval.Problem?.Detail) =>
+        CaApprovalException approval when IsTwoPerson(approval.Problem) =>
             L.T("双人审批未满足（需要不同 Subject，且至少一人非发起人）；服务端拒绝：",
                 "Two-person approval is not satisfied (distinct Subjects and at least one non-initiator required); the CA rejected: ") +
             (approval.Problem?.Describe() ?? approval.Message),
-        CaApprovalException approval when IsRouting(approval.Problem?.Detail) =>
+        CaApprovalException approval when IsRouting(approval.Problem) =>
             L.T("审批路由或资格被拒绝：", "Approval routing or eligibility was denied: ") +
             (approval.Problem?.Describe() ?? approval.Message),
         CaApprovalException approval => approval.Message,
@@ -455,26 +459,46 @@ public static class CaApprovalErrors
         _ => L.T("审批操作失败。", "The approval operation failed."),
     };
 
-    private static bool IsSingleDevice(string? detail) =>
-        detail != null &&
-        (detail.Contains("single-device", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("single_device", StringComparison.OrdinalIgnoreCase));
+    private static bool IsSingleDevice(CaProblem? problem) =>
+        ProblemMatches(problem,
+            "SINGLE_DEVICE_REQUIRES_EXACTLY_ONE_APPROVAL",
+            "SINGLE_DEVICE_APPROVALS_CAPPED",
+            "SINGLE_DEVICE_EXCEPTION",
+            "single-device",
+            "single_device");
 
-    private static bool IsTwoPerson(string? detail) =>
-        detail != null &&
-        (detail.Contains("second approver", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("two-person", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("non-initiator", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("different subject", StringComparison.OrdinalIgnoreCase));
+    private static bool IsTwoPerson(CaProblem? problem) =>
+        ProblemMatches(problem,
+            "TWO_PERSON_REQUIRES_SECOND_APPROVER",
+            "TWO_PERSON",
+            "second approver",
+            "two-person",
+            "non-initiator",
+            "different subject");
 
-    private static bool IsRouting(string? detail) =>
-        detail != null &&
-        (detail.Contains("routing", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("routed", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("fallback", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("exclusive approval window", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("approval is routed", StringComparison.OrdinalIgnoreCase) ||
-         detail.Contains("first approval must come", StringComparison.OrdinalIgnoreCase));
+    private static bool IsRouting(CaProblem? problem) =>
+        ProblemMatches(problem,
+            "APPROVAL_ROUTING_DENIED",
+            "APPROVER_ROUTING_DENIED",
+            "routing",
+            "routed",
+            "fallback",
+            "exclusive approval window",
+            "approval is routed",
+            "first approval must come");
+
+    private static bool ProblemMatches(CaProblem? problem, params string[] tokens)
+    {
+        var code = problem?.Code;
+        if (!string.IsNullOrEmpty(code) &&
+            tokens.Any(token => string.Equals(code, token, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+        var detail = problem?.Detail;
+        return !string.IsNullOrEmpty(detail) &&
+               tokens.Any(token => detail.Contains(token, StringComparison.OrdinalIgnoreCase));
+    }
 }
 
 internal static class CaApprovalClientTypes

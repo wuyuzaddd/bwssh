@@ -13,6 +13,7 @@ public sealed class CaDeviceLifecycleService
     private readonly Func<CaDeviceIdentity, CaClient> _clientFactory;
     private readonly TimeProvider _time;
     private readonly Action<string>? _diagnostics;
+    private readonly LocalGrantService? _localGrants;
     private readonly HashSet<string> _requestedCursors = new(StringComparer.Ordinal);
     private CaDeviceStatus? _status;
     private CaDeviceLifecycleAssessment? _assessment;
@@ -25,8 +26,9 @@ public sealed class CaDeviceLifecycleService
         DeviceIdentityStore store,
         Func<CaDeviceIdentity, CaClient> clientFactory,
         TimeProvider? timeProvider = null,
-        Action<string>? diagnostics = null)
-        : this(store.LoadIdentity, clientFactory, timeProvider, diagnostics)
+        Action<string>? diagnostics = null,
+        LocalGrantService? localGrants = null)
+        : this(store.LoadIdentity, clientFactory, timeProvider, diagnostics, localGrants)
     {
     }
 
@@ -34,12 +36,14 @@ public sealed class CaDeviceLifecycleService
         Func<CaDeviceIdentity?> identityLoader,
         Func<CaDeviceIdentity, CaClient> clientFactory,
         TimeProvider? timeProvider = null,
-        Action<string>? diagnostics = null)
+        Action<string>? diagnostics = null,
+        LocalGrantService? localGrants = null)
     {
         _identityLoader = identityLoader ?? throw new ArgumentNullException(nameof(identityLoader));
         _clientFactory = clientFactory ?? throw new ArgumentNullException(nameof(clientFactory));
         _time = timeProvider ?? TimeProvider.System;
         _diagnostics = diagnostics;
+        _localGrants = localGrants;
     }
 
     public CaDeviceStatus? Status => _status;
@@ -63,6 +67,12 @@ public sealed class CaDeviceLifecycleService
             using var client = _clientFactory(identity);
             var status = await client.GetDeviceStatusAsync(
                 identity.DeviceUuid, identity.DeviceToken, ct).ConfigureAwait(false);
+            if (status.RevokedAt.HasValue || status.ApprovalRevokedAt.HasValue)
+            {
+                // Device revocation or approval-capability revocation invalidates any local auto-sign
+                // grant on every status poll, not just on re-enrollment.
+                _localGrants?.OnDeviceRevoked();
+            }
             _status = status;
             _assessment = CaDeviceLifecycleEvaluator.Evaluate(status, _time.GetUtcNow());
             _serverTime = _assessment.EvaluatedAt;
@@ -111,7 +121,7 @@ public sealed class CaDeviceLifecycleService
         var cursor = _nextCursor;
         try
         {
-            if (!_requestedCursors.Add(cursor))
+            if (_requestedCursors.Contains(cursor))
             {
                 throw new CaProtocolException("Device lifecycle event list repeated a next_cursor.");
             }
@@ -122,6 +132,9 @@ public sealed class CaDeviceLifecycleService
             {
                 throw new CaProtocolException("Device lifecycle event list repeated a next_cursor.");
             }
+            // Only remember the cursor after the page was fetched and validated so a failed
+            // Load more can retry the same cursor instead of being poisoned.
+            _requestedCursors.Add(cursor);
             var combined = _events.ToList();
             var seen = combined.Select(e => e.EventId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var item in page.Items)

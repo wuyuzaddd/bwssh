@@ -121,10 +121,13 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
 
     private async Task RefreshAsync(bool showBusy)
     {
-        if (_service == null || _cts == null || _refreshing || _deciding)
+        var service = _service;
+        var cts = _cts;
+        if (service == null || cts == null || _refreshing || _deciding)
         {
             return;
         }
+        var token = cts.Token;
         _refreshing = true;
         if (showBusy)
         {
@@ -137,9 +140,9 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
             {
                 try
                 {
-                    await _lifecycle.RefreshStatusAsync(_cts.Token);
+                    await _lifecycle.RefreshStatusAsync(token);
                 }
-                catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                     return;
                 }
@@ -160,11 +163,11 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
                 SchedulePoll();
                 return;
             }
-            await _service.RefreshAsync(_cts.Token);
+            await service.RefreshAsync(token);
             UpdateRows();
             if (_selectedRequestId != null)
             {
-                if (_service.Pending.Any(p => string.Equals(p.RequestId, _selectedRequestId, StringComparison.OrdinalIgnoreCase)))
+                if (service.Pending.Any(p => string.Equals(p.RequestId, _selectedRequestId, StringComparison.OrdinalIgnoreCase)))
                 {
                     await LoadDetailAsync(showConflictRefresh: false);
                 }
@@ -175,7 +178,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
             }
             SchedulePoll();
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         catch (Exception ex)
@@ -264,16 +267,20 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
 
     private async Task LoadDetailAsync(bool showConflictRefresh)
     {
-        if (_service == null || _cts == null || _selectedRequestId == null)
+        var service = _service;
+        var cts = _cts;
+        var requestId = _selectedRequestId;
+        if (service == null || cts == null || requestId == null)
         {
             return;
         }
+        var token = cts.Token;
         try
         {
-            var detail = await _service.GetDetailAsync(_selectedRequestId, _cts.Token);
+            var detail = await service.GetDetailAsync(requestId, token);
             ShowDetail(detail);
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         catch (CaApprovalConflictException ex)
@@ -396,17 +403,20 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
 
     private async Task SubmitAsync(string decision, string? reason)
     {
-        if (_service == null || _detail == null || _cts == null || _deciding)
+        var service = _service;
+        var request = _detail;
+        var cts = _cts;
+        if (service == null || request == null || cts == null || _deciding)
         {
             return;
         }
+        var token = cts.Token;
         if (!_approvalEnabled)
         {
             ShowMessage(InfoBarSeverity.Warning, L.T("审批入口已禁用", "Approval entry is disabled"),
                 _approvalDisabledReason ?? CaUiCopy.DeviceReassignApprovalPrompt);
             return;
         }
-        var request = _detail;
         _deciding = true;
         var shouldRefresh = false;
         DecisionBusy.IsActive = true;
@@ -414,8 +424,8 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         DenyButton.IsEnabled = false;
         try
         {
-            var response = await _service.DecideAsync(
-                request.RequestId, request.Revision, decision, reason, _cts.Token);
+            var response = await service.DecideAsync(
+                request.RequestId, request.Revision, decision, reason, token);
             var title = response.Status == CaRequestStatus.Denied
                 ? L.T("已拒绝", "Denied")
                 : response.Status == CaRequestStatus.Issued
@@ -427,7 +437,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
             ClearDetail();
             shouldRefresh = true;
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         catch (CaApprovalConflictException ex)
