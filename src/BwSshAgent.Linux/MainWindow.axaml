@@ -2,21 +2,32 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="BwSshAgent.Linux.MainWindow"
         Title="bwssh Linux — ssh-ca status"
-        Width="900"
-        Height="780"
-        MinWidth="620"
-        MinHeight="480">
+        Width="980"
+        Height="900"
+        MinWidth="700"
+        MinHeight="520">
   <DockPanel LastChildFill="True">
     <Border DockPanel.Dock="Top" Padding="20,14" Background="#1F2937">
       <DockPanel LastChildFill="True">
         <Button DockPanel.Dock="Right" Content="Refresh" Click="OnRefreshClick" />
         <StackPanel>
-          <TextBlock Text="bwssh Linux · ssh-ca status" FontSize="20" FontWeight="SemiBold" Foreground="White" />
-          <TextBlock Text="Read-only status from the per-OS-user ssh-ca daemon (Unix socket JSON-RPC)."
+          <TextBlock Text="bwssh Linux · ssh-ca status, approvals &amp; LocalGrant" FontSize="20" FontWeight="SemiBold" Foreground="White" />
+          <TextBlock Text="All actions go through the per-OS-user ssh-ca daemon Unix-socket JSON-RPC. Secrets are never stored or logged."
                      Foreground="#D1D5DB" TextWrapping="Wrap" />
         </StackPanel>
       </DockPanel>
     </Border>
+
+    <Border x:Name="ToastBanner" DockPanel.Dock="Top" IsVisible="False" Padding="14,8" Background="#FEF3C7" BorderBrush="#F59E0B" BorderThickness="0,0,0,1">
+      <DockPanel LastChildFill="True">
+        <Button DockPanel.Dock="Right" Content="Dismiss" Click="OnDismissToastClick" />
+        <StackPanel>
+          <TextBlock x:Name="ToastTitle" FontWeight="SemiBold" />
+          <TextBlock x:Name="ToastMessage" TextWrapping="Wrap" />
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
     <ScrollViewer Padding="20">
       <StackPanel Spacing="14">
         <Border Padding="14" CornerRadius="6" BorderThickness="1" BorderBrush="#D1D5DB">
@@ -34,7 +45,7 @@
           <StackPanel Spacing="6">
             <TextBlock Text="OS user (uid)" FontSize="17" FontWeight="SemiBold" />
             <TextBlock Text="{Binding OsUserText}" TextWrapping="Wrap" />
-            <TextBlock Text="An OS user (uid) is the local Unix account; a Subject is the SSH CA identity." 
+            <TextBlock Text="An OS user (uid) is the local Unix account; a Subject is the SSH CA identity."
                        Foreground="#6B7280" TextWrapping="Wrap" />
           </StackPanel>
         </Border>
@@ -63,8 +74,175 @@
               <TextBlock Grid.Row="8" Grid.Column="0" Text="Approval disabled" Foreground="#4B5563" />
               <TextBlock Grid.Row="8" Grid.Column="1" Text="{Binding ApprovalDisabledReasonText}" TextWrapping="Wrap" />
             </Grid>
+            <TextBlock Text="{Binding DeviceLifecycleAlertText}" Foreground="#B91C1C" TextWrapping="Wrap" />
             <TextBlock Text="{Binding DeviceHintText}" Foreground="#1D4ED8" TextWrapping="Wrap" />
             <TextBlock Text="{Binding DeviceErrorText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+
+            <TextBlock Text="Device lifecycle events" FontWeight="SemiBold" Margin="0,8,0,0" />
+            <TextBlock Text="{Binding DeviceEvents.StateText}" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding DeviceEvents.ErrorText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+            <ListBox ItemsSource="{Binding DeviceEvents.Events}" MaxHeight="180">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <StackPanel Spacing="2">
+                    <TextBlock Text="{Binding SummaryText}" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding DetailsText}" Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
+                    <TextBlock Text="{Binding EventId, StringFormat='event {0}'}" Foreground="#6B7280" FontSize="11" />
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+            <Button Content="Load more events" Click="OnLoadMoreEventsClick" IsEnabled="{Binding DeviceEvents.HasMore}" />
+            <TextBlock Text="{Binding DeviceEvents.NextCursorText, StringFormat='next_cursor: {0}'}" Foreground="#6B7280" FontSize="11" />
+          </StackPanel>
+        </Border>
+
+        <Border Padding="14" CornerRadius="6" BorderThickness="1" BorderBrush="#D1D5DB">
+          <StackPanel Spacing="6">
+            <TextBlock Text="Approvals" FontSize="17" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding Approval.ApprovalEntryExplanation}" Foreground="#B45309" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding Approval.PermanentApprovalNotice}" Foreground="#7C2D12" TextWrapping="Wrap" FontWeight="SemiBold" />
+            <StackPanel Spacing="6" IsEnabled="{Binding Approval.ApprovalEntryEnabled}">
+              <TextBlock Text="{Binding Approval.StateText}" FontWeight="SemiBold" />
+              <TextBlock Text="{Binding Approval.ErrorText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding Approval.StatusMessageText}" Foreground="#1D4ED8" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding Approval.LastDecisionText}" TextWrapping="Wrap" />
+              <TextBlock Text="{Binding Approval.NextCursorText, StringFormat='next_cursor: {0}'}" Foreground="#6B7280" FontSize="11" />
+              <TextBlock Text="{Binding Approval.PollAfterSeconds, StringFormat='poll_after_seconds: {0}'}" Foreground="#6B7280" FontSize="11" />
+
+              <ListBox x:Name="ApprovalList"
+                       ItemsSource="{Binding Approval.Approvals}"
+                       SelectionChanged="OnApprovalSelectionChanged"
+                       MaxHeight="180">
+                <ListBox.ItemTemplate>
+                  <DataTemplate>
+                    <TextBlock Text="{Binding SummaryText}" TextWrapping="Wrap" />
+                  </DataTemplate>
+                </ListBox.ItemTemplate>
+              </ListBox>
+
+              <Border Padding="10" CornerRadius="4" BorderThickness="1" BorderBrush="#E5E7EB">
+                <StackPanel Spacing="5">
+                  <TextBlock Text="Approval detail" FontWeight="SemiBold" />
+                  <TextBlock Text="{Binding Approval.DetailErrorText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+                  <Grid ColumnDefinitions="170,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="4">
+                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Subject" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding Approval.SelectedApproval.SubjectText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="1" Grid.Column="0" Text="Initiator" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Approval.SelectedApproval.InitiatorText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Target" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding Approval.SelectedApproval.TargetText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="3" Grid.Column="0" Text="TransportHop" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding Approval.SelectedApproval.TransportHopText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="4" Grid.Column="0" Text="App_Context" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding Approval.SelectedApproval.AppContextText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="5" Grid.Column="0" Text="Risk" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding Approval.SelectedApproval.RiskText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="6" Grid.Column="0" Text="Revision" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="6" Grid.Column="1" Text="{Binding Approval.SelectedApproval.RevisionText}" />
+                    <TextBlock Grid.Row="7" Grid.Column="0" Text="Expires" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="7" Grid.Column="1" Text="{Binding Approval.SelectedApproval.ExpiresText}" />
+                    <TextBlock Grid.Row="8" Grid.Column="0" Text="Remembered authorization" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="8" Grid.Column="1" Text="{Binding Approval.SelectedApproval.RememberedAuthorizationText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="9" Grid.Column="0" Text="Routing" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="9" Grid.Column="1" Text="{Binding Approval.SelectedApproval.RoutingText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="10" Grid.Column="0" Text="Approval Fallback" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="10" Grid.Column="1" Text="{Binding Approval.SelectedApproval.FallbackText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="11" Grid.Column="0" Text="Principals / key" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="11" Grid.Column="1" Text="{Binding Approval.SelectedApproval.PrincipalsText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="12" Grid.Column="0" Text="Public key" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="12" Grid.Column="1" Text="{Binding Approval.SelectedApproval.PublicKeyText}" TextWrapping="Wrap" />
+                    <TextBlock Grid.Row="13" Grid.Column="0" Text="Policy / TTL" Foreground="#4B5563" />
+                    <TextBlock Grid.Row="13" Grid.Column="1" Text="{Binding Approval.SelectedApproval.PolicyText}" TextWrapping="Wrap" />
+                  </Grid>
+                  <TextBlock Text="{Binding Approval.SelectedApproval.TtlText, StringFormat='TTL: {0}'}" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding Approval.SelectedApproval.CertificatePurposeText, StringFormat='certificate_purpose: {0}'}" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding Approval.SelectedApproval.ConnectionModeText, StringFormat='connection_mode: {0}'}" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding Approval.SelectedApproval.AttestationText, StringFormat='attestation: {0}'}" TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+
+              <TextBox x:Name="DecisionReasonBox" Watermark="Reason (required for DENY)" TextWrapping="Wrap" />
+              <CheckBox Content="Remember this approval (audit-only hint)" IsChecked="{Binding Approval.RememberAuthorization}" />
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <TextBlock Text="Remember scope" VerticalAlignment="Center" Foreground="#4B5563" />
+                <ComboBox x:Name="RememberScopeBox" SelectionChanged="OnRememberScopeChanged" Width="180">
+                  <ComboBoxItem Content="APP_AND_TARGET" IsSelected="True" />
+                  <ComboBoxItem Content="APP_ONLY" />
+                  <ComboBoxItem Content="TARGET_ONLY" />
+                </ComboBox>
+                <TextBlock Text="TTL seconds" VerticalAlignment="Center" Foreground="#4B5563" />
+                <TextBox x:Name="RememberTtlBox" Width="100" Text="3600" TextChanged="OnRememberTtlChanged" />
+              </StackPanel>
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button Content="APPROVE" Click="OnApproveClick" IsEnabled="{Binding Approval.HasSelectedApproval}" />
+                <Button Content="DENY" Click="OnDenyClick" IsEnabled="{Binding Approval.HasSelectedApproval}" />
+              </StackPanel>
+              <TextBlock Text="PAM re-authentication is required for every APPROVE/DENY; the password dialog is no-echo and never stored or logged. The client writes no approval/grant audit events."
+                         Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
+            </StackPanel>
+          </StackPanel>
+        </Border>
+
+        <Border Padding="14" CornerRadius="6" BorderThickness="1" BorderBrush="#D1D5DB">
+          <StackPanel Spacing="6">
+            <TextBlock Text="LocalGrant &amp; auto-sign" FontSize="17" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding LocalGrants.RuntimeOnlyNotice}" Foreground="#B45309" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding LocalGrants.PermanentApprovalNotice}" Foreground="#7C2D12" TextWrapping="Wrap" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding LocalGrants.DeviceInvalidationHintText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding LocalGrants.ClearReasonHintText}" Foreground="#B45309" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding LocalGrants.StateText}" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding LocalGrants.ErrorText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding LocalGrants.StatusMessageText}" Foreground="#1D4ED8" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding LocalGrants.LastActionText}" TextWrapping="Wrap" />
+            <Grid ColumnDefinitions="190,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="4">
+              <TextBlock Grid.Row="0" Grid.Column="0" Text="Auto-sign" Foreground="#4B5563" />
+              <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding LocalGrants.AutoSignStatusText}" />
+              <TextBlock Grid.Row="1" Grid.Column="0" Text="Re-authentication" Foreground="#4B5563" />
+              <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding LocalGrants.ReauthStatusText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="2" Grid.Column="0" Text="TTL" Foreground="#4B5563" />
+              <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding LocalGrants.TtlText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="3" Grid.Column="0" Text="Active grants" Foreground="#4B5563" />
+              <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding LocalGrants.ActiveGrantCountText}" />
+              <TextBlock Grid.Row="4" Grid.Column="0" Text="Last clear" Foreground="#4B5563" />
+              <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding LocalGrants.LastClearText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="5" Grid.Column="0" Text="Last re-auth" Foreground="#4B5563" />
+              <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding LocalGrants.LastReauthText}" TextWrapping="Wrap" />
+            </Grid>
+            <TextBlock Text="{Binding LocalGrants.StorePathText, StringFormat='Runtime store: {0}'}" Foreground="#6B7280" FontSize="11" TextWrapping="Wrap" />
+
+            <ListBox x:Name="LocalGrantList" ItemsSource="{Binding LocalGrants.Grants}" SelectionChanged="OnLocalGrantSelectionChanged" MaxHeight="180">
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <StackPanel Spacing="2">
+                    <TextBlock Text="{Binding SummaryText}" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding ScopeText}" Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
+                    <TextBlock Text="{Binding ExpiresText, StringFormat='expires: {0}'}" Foreground="#6B7280" FontSize="11" />
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+
+            <TextBlock Text="{Binding LocalGrants.SelectedGrantText}" Foreground="#6B7280" FontSize="11" TextWrapping="Wrap" />
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <TextBlock Text="TTL minutes (1–1440)" VerticalAlignment="Center" Foreground="#4B5563" />
+              <TextBox x:Name="LocalGrantTtlBox" Width="100" Text="15" />
+              <TextBlock Text="Re-auth purpose" VerticalAlignment="Center" Foreground="#4B5563" />
+              <ComboBox x:Name="ReauthPurposeBox" Width="150">
+                <ComboBoxItem Content="manual" IsSelected="True" />
+                <ComboBoxItem Content="unlock" />
+                <ComboBoxItem Content="resume" />
+              </ComboBox>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Button Content="Enable auto-sign" Click="OnEnableAutoSignClick" />
+              <Button Content="Re-enable auto-sign" Click="OnReenableAutoSignClick" />
+              <Button Content="Re-authenticate" Click="OnLocalGrantReauthClick" />
+              <Button Content="Clear LocalGrants" Click="OnClearLocalGrantsClick" />
+              <Button Content="Clear + disable auto-sign" Click="OnDisableAutoSignClick" />
+            </StackPanel>
+            <TextBlock Text="Enabling/re-enabling auto-sign requires explicit secondary confirmation plus PAM re-authentication. Grant scope is exact (device/process/Target/Principal/key fingerprint)."
+                       Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
           </StackPanel>
         </Border>
 

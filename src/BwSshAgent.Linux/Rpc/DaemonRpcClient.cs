@@ -288,6 +288,18 @@ public sealed class DaemonRpcClient : IDaemonRpcClient, IAsyncDisposable
         -32001 => DaemonRpcErrorKind.Unauthorized,
         -32003 => DaemonRpcErrorKind.Forbidden,
         -32004 => DaemonRpcErrorKind.NotFound,
+        -32010 => DaemonRpcErrorKind.AuthFailed,
+        -32011 => DaemonRpcErrorKind.AuthCancelled,
+        -32012 => DaemonRpcErrorKind.AuthTimeout,
+        -32013 => DaemonRpcErrorKind.AuthRateLimited,
+        -32014 => DaemonRpcErrorKind.AuthBackoff,
+        -32015 => DaemonRpcErrorKind.AuthHelperUnavailable,
+        -32016 => DaemonRpcErrorKind.AuthInvalidState,
+        -32017 => DaemonRpcErrorKind.AuthError,
+        -32020 => DaemonRpcErrorKind.ApprovalReauthRequired,
+        -32021 => DaemonRpcErrorKind.ApprovalConflict,
+        -32022 => DaemonRpcErrorKind.ApprovalTimeout,
+        -32030 => DaemonRpcErrorKind.LocalGrantReauthRequired,
         _ => DaemonRpcErrorKind.Unknown,
     };
 

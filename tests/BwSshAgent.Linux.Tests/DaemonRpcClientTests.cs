@@ -149,6 +149,32 @@ public sealed class DaemonRpcClientTests
         Assert.Equal("sanitized message", ex.Message);
     }
 
+    [Theory]
+    [InlineData(-32010, DaemonRpcErrorKind.AuthFailed)]
+    [InlineData(-32011, DaemonRpcErrorKind.AuthCancelled)]
+    [InlineData(-32012, DaemonRpcErrorKind.AuthTimeout)]
+    [InlineData(-32013, DaemonRpcErrorKind.AuthRateLimited)]
+    [InlineData(-32014, DaemonRpcErrorKind.AuthBackoff)]
+    [InlineData(-32015, DaemonRpcErrorKind.AuthHelperUnavailable)]
+    [InlineData(-32016, DaemonRpcErrorKind.AuthInvalidState)]
+    [InlineData(-32017, DaemonRpcErrorKind.AuthError)]
+    [InlineData(-32020, DaemonRpcErrorKind.ApprovalReauthRequired)]
+    [InlineData(-32021, DaemonRpcErrorKind.ApprovalConflict)]
+    [InlineData(-32022, DaemonRpcErrorKind.ApprovalTimeout)]
+    [InlineData(-32030, DaemonRpcErrorKind.LocalGrantReauthRequired)]
+    public async Task CallAsync_maps_approval_localgrant_and_pam_error_codes(int code, DaemonRpcErrorKind expected)
+    {
+        await using var daemon = new FakeDaemon((_, _) => FakeReply.Error(code, "sanitized message"));
+        await using var client = new DaemonRpcClient(FastOptions(daemon.SocketPath));
+
+        var ex = await Assert.ThrowsAsync<DaemonRpcException>(() =>
+            client.CallAsync<DaemonStatus>("approval.pending", null, CancellationToken.None));
+
+        Assert.Equal(DaemonErrorKind.Rpc, ex.Kind);
+        Assert.Equal(code, ex.RpcCode);
+        Assert.Equal(expected, ex.RpcErrorKind);
+    }
+
     [Fact]
     public async Task CallAsync_maps_missing_socket_to_connection_failed()
     {
