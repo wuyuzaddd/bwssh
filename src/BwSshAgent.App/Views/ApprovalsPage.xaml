@@ -9,6 +9,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
         <Grid ColumnSpacing="8">
@@ -24,8 +25,9 @@
                 <FontIcon Glyph="&#xE72C;" FontSize="14" />
             </Button>
         </Grid>
-        <InfoBar x:Name="MessageBar" Grid.Row="1" IsOpen="False" IsClosable="True" />
-        <Grid Grid.Row="2" ColumnSpacing="16">
+        <InfoBar x:Name="CapabilityBar" Grid.Row="1" IsOpen="False" IsClosable="False" Severity="Warning" />
+        <InfoBar x:Name="MessageBar" Grid.Row="2" IsOpen="False" IsClosable="True" />
+        <Grid Grid.Row="3" ColumnSpacing="16">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="340" />
                 <ColumnDefinition Width="*" />

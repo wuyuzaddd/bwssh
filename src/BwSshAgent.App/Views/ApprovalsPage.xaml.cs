@@ -20,6 +20,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
 {
     private MainWindow? _window;
     private CaApprovalService? _service;
+    private CaDeviceLifecycleService? _lifecycle;
     private DispatcherQueueTimer? _pollTimer;
     private DispatcherQueueTimer? _countdownTimer;
     private CancellationTokenSource? _cts;
@@ -27,6 +28,8 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     private CaPendingApproval? _detail;
     private string? _localDeviceUuid;
     private CaApprovalFallbackPhase _lastFallbackPhase;
+    private string? _approvalDisabledReason;
+    private bool _approvalEnabled = true;
     private bool _refreshing;
     private bool _deciding;
     private bool _updatingList;
@@ -36,7 +39,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     public ApprovalsPage()
     {
         InitializeComponent();
-        InfoBars.CollapseWhenClosed(MessageBar);
+        InfoBars.CollapseWhenClosed(CapabilityBar, MessageBar);
         PermanentNoteBar.Message = CaUiCopy.ApprovalPermanentNote;
     }
 
@@ -45,6 +48,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         _window = (MainWindow)e.Parameter;
         _service = Host.Approvals;
         _localDeviceUuid = Host.Ca?.DeviceUuid;
+        _lifecycle = Host.DeviceLifecycle;
         _cts = new CancellationTokenSource();
         _pollTimer = DispatcherQueue.CreateTimer();
         _pollTimer.IsRepeating = true;
@@ -128,6 +132,34 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         }
         try
         {
+            string? statusError = null;
+            if (_lifecycle != null)
+            {
+                try
+                {
+                    await _lifecycle.RefreshStatusAsync(_cts.Token);
+                }
+                catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    statusError = CaDeviceLifecycleErrors.Describe(ex);
+                }
+            }
+            UpdateApprovalGate();
+            if (statusError != null)
+            {
+                ShowMessage(InfoBarSeverity.Warning, L.T("刷新设备状态失败", "Could not refresh device status"), statusError);
+            }
+            if (!_approvalEnabled)
+            {
+                // Device/approval-capability revocation: keep the page usable but disable every
+                // approval entry point and explain why until the device is re-designated.
+                SchedulePoll();
+                return;
+            }
             await _service.RefreshAsync(_cts.Token);
             UpdateRows();
             if (_selectedRequestId != null)
@@ -368,6 +400,12 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         {
             return;
         }
+        if (!_approvalEnabled)
+        {
+            ShowMessage(InfoBarSeverity.Warning, L.T("审批入口已禁用", "Approval entry is disabled"),
+                _approvalDisabledReason ?? CaUiCopy.DeviceReassignApprovalPrompt);
+            return;
+        }
         var request = _detail;
         _deciding = true;
         var shouldRefresh = false;
@@ -414,12 +452,51 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         {
             _deciding = false;
             DecisionBusy.IsActive = false;
-            ApproveButton.IsEnabled = true;
-            DenyButton.IsEnabled = true;
+            UpdateApprovalGate();
         }
         if (shouldRefresh)
         {
             await RefreshAsync(showBusy: false);
+        }
+    }
+
+    private void UpdateApprovalGate()
+    {
+        var assessment = _lifecycle?.Assessment;
+        var status = _lifecycle?.Status;
+        if (assessment != null && status != null)
+        {
+            _approvalEnabled = assessment.ApprovalEnabled;
+            _approvalDisabledReason = _approvalEnabled
+                ? null
+                : CaDeviceLifecycleCopy.ApprovalDisabledReason(assessment, status);
+        }
+        else if (Host.Ca?.ApprovalCapable != true)
+        {
+            _approvalEnabled = false;
+            _approvalDisabledReason = L.T(
+                "当前设备未声明审批能力（approval_capable=false），审批入口已禁用。请重新指定审批设备。",
+                "This device is not approval-capable (approval_capable=false); approval entry is disabled. Re-designate an approval device.");
+        }
+        else
+        {
+            _approvalEnabled = true;
+            _approvalDisabledReason = null;
+        }
+        CapabilityBar.IsOpen = !_approvalEnabled;
+        CapabilityBar.Severity = assessment is { DeviceRevoked: true } or { ApprovalCapabilityRevoked: true }
+            ? InfoBarSeverity.Error
+            : InfoBarSeverity.Warning;
+        CapabilityBar.Message = _approvalDisabledReason ?? "";
+        if (!_approvalEnabled)
+        {
+            ApproveButton.IsEnabled = false;
+            DenyButton.IsEnabled = false;
+        }
+        else if (!_deciding)
+        {
+            ApproveButton.IsEnabled = true;
+            DenyButton.IsEnabled = true;
         }
     }
 

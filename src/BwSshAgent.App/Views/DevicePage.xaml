@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="BwSshAgent.App.Views.DevicePage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:l="using:BwSshAgent.App"
+    xmlns:local="using:BwSshAgent.App.Views">
+    <Grid Margin="32,24,32,24" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Spacing="2">
+                <TextBlock Text="{l:T Zh='设备生命周期', En='Device lifecycle'}" Style="{StaticResource TitleTextBlockStyle}" />
+                <TextBlock x:Name="SubtitleText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+            </StackPanel>
+            <Button Grid.Column="1" VerticalAlignment="Bottom" Click="OnRefresh"
+                    ToolTipService.ToolTip="{l:T Zh='立即刷新设备状态与事件', En='Refresh device status and events'}">
+                <FontIcon Glyph="&#xE72C;" FontSize="14" />
+            </Button>
+        </Grid>
+        <InfoBar x:Name="ReassignmentBar" Grid.Row="1" IsOpen="False" IsClosable="False" Severity="Warning" />
+        <InfoBar x:Name="MessageBar" Grid.Row="2" IsOpen="False" IsClosable="True" />
+        <ScrollViewer Grid.Row="3">
+            <StackPanel Spacing="12">
+                <Border Style="{StaticResource CardStyle}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="{l:T Zh='状态', En='Status'}" Style="{StaticResource SubtitleTextBlockStyle}" />
+                        <TextBlock x:Name="CapabilityText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="IdentityText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="ApprovalTimesText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="RevocationText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="RevisionText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="ThresholdsText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="IdleText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="{l:T Zh='v1 没有心跳写入端点；认证活动以服务端返回的 last_seen_at 为准，闲置阈值来自服务端。', En='v1 has no heartbeat write endpoint; authentication activity comes from server last_seen_at, and idle thresholds come from the server.'}" />
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource CardStyle}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="{l:T Zh='设备事件历史（只读）', En='Device event history (read-only)'}" Style="{StaticResource SubtitleTextBlockStyle}" />
+                        <Grid>
+                            <ListView x:Name="EventList" SelectionMode="None" IsItemClickEnabled="False">
+                                <ListView.ItemTemplate>
+                                    <DataTemplate x:DataType="local:DeviceEventRow">
+                                        <StackPanel Spacing="3" Padding="0,8">
+                                            <TextBlock Text="{x:Bind Title}" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
+                                            <TextBlock Text="{x:Bind Subtitle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                            <TextBlock Text="{x:Bind Meta}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ListView.ItemTemplate>
+                            </ListView>
+                            <TextBlock x:Name="EmptyEventsText" Visibility="Collapsed" Margin="8" TextWrapping="Wrap"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="LoadMoreButton" Visibility="Collapsed" Click="OnLoadMore"
+                                    Content="{l:T Zh='加载更多事件', En='Load more events'}" />
+                            <ProgressRing x:Name="EventsBusy" IsActive="False" Width="20" Height="20" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</Page>

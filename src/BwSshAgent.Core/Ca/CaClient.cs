@@ -367,6 +367,60 @@ public sealed class CaClient : IDisposable
         }
     }
 
+    /// <summary>GET /v1/devices/{device_uuid} with device token + mTLS (client must be bound to the device cert).</summary>
+    public async Task<CaDeviceStatus> GetDeviceStatusAsync(
+        string deviceUuid,
+        string deviceToken,
+        CancellationToken ct)
+    {
+        RequireUuid(deviceUuid, "device_uuid");
+        var token = Authorization(deviceToken);
+        var reply = await SendAsync(
+            () => GetRequest($"v1/devices/{deviceUuid}", token),
+            "device status",
+            ct);
+        var status = DeserializeLifecycle<CaDeviceStatus>(reply, "device status");
+        CaDeviceLifecycleValidation.ValidateStatus(status);
+        if (!string.Equals(status.DeviceUuid, deviceUuid, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CaProtocolException("Device status device_uuid does not match the requested device.");
+        }
+        return status;
+    }
+
+    /// <summary>GET /v1/devices/{device_uuid}/events with device token + mTLS and cursor pagination.</summary>
+    public async Task<CaDeviceLifecycleEventPage> ListDeviceEventsAsync(
+        string deviceUuid,
+        string deviceToken,
+        string? cursor,
+        int limit,
+        CancellationToken ct)
+    {
+        RequireUuid(deviceUuid, "device_uuid");
+        var token = Authorization(deviceToken);
+        if (limit is < CaDeviceLifecycleValidation.MinLimit or > CaDeviceLifecycleValidation.MaxLimit)
+        {
+            throw new CaValidationException("limit must be between 1 and 200.");
+        }
+        if (cursor is { Length: > 512 })
+        {
+            throw new CaValidationException("cursor must be at most 512 characters.");
+        }
+        var query = new List<string> { "limit=" + limit };
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            query.Add("cursor=" + Uri.EscapeDataString(cursor));
+        }
+        var path = $"v1/devices/{deviceUuid}/events?" + string.Join('&', query);
+        var reply = await SendAsync(
+            () => GetRequest(path, token),
+            "device lifecycle events",
+            ct);
+        var page = DeserializeLifecycle<CaDeviceLifecycleEventPage>(reply, "device lifecycle event list");
+        CaDeviceLifecycleValidation.ValidateEventPage(page, deviceUuid);
+        return page;
+    }
+
     private static HttpRequestMessage GetRequest(string path, string approverToken)
     {
         var request = new HttpRequestMessage(HttpMethod.Get, path);
@@ -566,6 +620,19 @@ public sealed class CaClient : IDisposable
         try
         {
             return JsonSerializer.Deserialize<T>(reply.Body, CaApprovalJson.Options)
+                   ?? throw new CaProtocolException($"CA returned an empty {what}.");
+        }
+        catch (JsonException ex)
+        {
+            throw new CaProtocolException($"CA returned a malformed {what}.", ex);
+        }
+    }
+
+    private static T DeserializeLifecycle<T>(CaReply reply, string what)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(reply.Body, CaDeviceLifecycleJson.Options)
                    ?? throw new CaProtocolException($"CA returned an empty {what}.");
         }
         catch (JsonException ex)

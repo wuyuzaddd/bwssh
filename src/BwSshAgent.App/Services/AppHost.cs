@@ -27,6 +27,7 @@ public sealed class AppHost
     private CaRuntime? _caRuntime;
     private CaCredentialProvider? _caProvider;
     private CaApprovalService? _approvals;
+    private CaDeviceLifecycleService? _deviceLifecycle;
     private DateTimeOffset _lastSyncAttempt = DateTimeOffset.MinValue;
     private bool _exiting;
 
@@ -80,6 +81,7 @@ public sealed class AppHost
                 _caRuntime.CreateApproverTokenProvider(),
                 new WindowsHelloApprovalGate(),
                 Log.Warn);
+            _deviceLifecycle = _caRuntime.CreateDeviceLifecycleService(Log.Warn);
             return _caProvider;
         }
         catch (Exception ex)
@@ -91,6 +93,7 @@ public sealed class AppHost
             _caRuntime = null;
             _caProvider = null;
             _approvals = null;
+            _deviceLifecycle = null;
             return DisabledCredentialProvider.Instance;
         }
     }
@@ -122,6 +125,9 @@ public sealed class AppHost
 
     /// <summary>CA approval inbox service; non-null only when CA mode loaded successfully.</summary>
     public CaApprovalService? Approvals => _approvals;
+
+    /// <summary>Read-only device lifecycle status/event service; non-null only when CA mode loaded successfully.</summary>
+    public CaDeviceLifecycleService? DeviceLifecycle => _deviceLifecycle;
 
     public AccountManager Accounts { get; }
     public AuditLog Audit { get; }
