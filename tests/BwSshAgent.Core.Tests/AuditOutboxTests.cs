@@ -1,5 +1,7 @@
 using System.Text;
+using BwSshAgent.Core.Audit;
 using BwSshAgent.Core.Ca;
+using BwSshAgent.Core.Storage;
 
 namespace BwSshAgent.Core.Tests;
 
@@ -342,5 +344,183 @@ public class AuditOutboxTests
         Assert.Equal(0, pipeline.Cleanup());
         Assert.Null(await pipeline.FlushAsync(TimeSpan.FromMilliseconds(5), TestContext.Current.CancellationToken));
         Assert.Empty(failures);
+    }
+
+    [Fact]
+    public void DefaultOutboxLimitsAreSevenDaysFiveThousandEventsAndFourMiB()
+    {
+        using var dir = new CaTempDirectory();
+        var options = new CaAuditOutboxOptions
+        {
+            Directory = AuditTestSupport.OutboxDirectory(dir),
+        };
+        Assert.Equal(5000, options.MaxEvents);
+        Assert.Equal(4L << 20, options.MaxBytes);
+        Assert.Equal(TimeSpan.FromDays(7), options.Retention);
+
+        var now = DateTimeOffset.UtcNow;
+        using var countOutbox = new CaAuditOutbox(new CaAuditOutboxOptions
+        {
+            Directory = Path.Combine(dir.Path, "count"),
+            PlainText = true,
+        });
+        var events = Enumerable.Range(0, 5001)
+            .Select(_ => AuditTestSupport.Event(0) with
+            {
+                EventId = Guid.NewGuid().ToString("D"),
+                EventTime = now,
+                RecordedAt = now,
+            })
+            .ToList();
+        countOutbox.Append(events);
+        var countStats = countOutbox.Stats();
+        Assert.Equal(5000, countStats.Pending);
+        Assert.DoesNotContain(countOutbox.Peek(500), e => e.EventId == events[0].EventId);
+        Assert.Contains(countOutbox.Get([events[^1].EventId]), e => e.EventId == events[^1].EventId);
+
+        using var byteOutbox = new CaAuditOutbox(new CaAuditOutboxOptions
+        {
+            Directory = Path.Combine(dir.Path, "bytes"),
+            PlainText = true,
+        });
+        var reasons = Enumerable.Repeat(new string('x', 256), 32).ToArray();
+        var largeEvents = Enumerable.Range(0, 600)
+            .Select(_ => AuditTestSupport.Event(0) with
+            {
+                EventId = Guid.NewGuid().ToString("D"),
+                EventTime = now,
+                RecordedAt = now,
+                PolicyReasons = reasons,
+            })
+            .ToList();
+        byteOutbox.Append(largeEvents);
+        var byteStats = byteOutbox.Stats();
+        Assert.True(byteStats.Pending < largeEvents.Count, "the 4 MiB byte cap must drop oldest events");
+        Assert.InRange(byteStats.PendingBytes, 1L, 4L << 20);
+        Assert.Contains(byteOutbox.Get([largeEvents[^1].EventId]),
+            e => e.EventId == largeEvents[^1].EventId);
+
+        var time = new MutableTimeProvider();
+        using var retentionOutbox = new CaAuditOutbox(new CaAuditOutboxOptions
+        {
+            Directory = Path.Combine(dir.Path, "retention"),
+            PlainText = true,
+            Time = time,
+        });
+        var start = time.GetUtcNow();
+        retentionOutbox.Append(AuditTestSupport.Event(0) with
+        {
+            EventId = Guid.NewGuid().ToString("D"),
+            EventTime = start,
+            RecordedAt = start,
+        });
+        time.Advance(TimeSpan.FromDays(6));
+        Assert.Equal(0, retentionOutbox.Cleanup());
+        Assert.Single(retentionOutbox.Peek(10));
+        time.Advance(TimeSpan.FromDays(2));
+        Assert.Equal(1, retentionOutbox.Cleanup());
+        Assert.Empty(retentionOutbox.Peek(10));
+    }
+
+    [Fact]
+    public void LocalDesktopAuditLogRemainsThirtyDaysAndIsSeparateFromTheCaOutbox()
+    {
+        var previousRoot = AppPaths.Root;
+        var root = Path.Combine(Path.GetTempPath(), "bwssh-local-audit-" + Guid.NewGuid().ToString("N"));
+        AppPaths.Root = root;
+        try
+        {
+            var log = new AuditLog();
+            Assert.Equal(30, log.RetentionDays);
+            var oldFile = Path.Combine(
+                AppPaths.AuditDir, $"audit-{DateTime.Now.Date.AddDays(-31):yyyyMMdd}.jsonl");
+            var recentFile = Path.Combine(
+                AppPaths.AuditDir, $"audit-{DateTime.Now.Date.AddDays(-29):yyyyMMdd}.jsonl");
+            File.WriteAllText(oldFile, "{}\n");
+            File.WriteAllText(recentFile, "{}\n");
+
+            log.Cleanup();
+
+            Assert.False(File.Exists(oldFile));
+            Assert.True(File.Exists(recentFile));
+        }
+        finally
+        {
+            AppPaths.Root = previousRoot;
+            try
+            {
+                Directory.Delete(root, recursive: true);
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    [Fact]
+    public void ContractV140LocalGrantAuditFieldsValidateAndClientEventsNeverCarryThem()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var baseEvent = AuditTestSupport.Event(0) with { EventTime = now, RecordedAt = now };
+        var grantId = Guid.NewGuid().ToString("D");
+        var approved = baseEvent with
+        {
+            EventType = CaAuditEventTypes.ApprovalGranted,
+            RequestOrigin = "WINDOWS_APPROVAL",
+            ApproverUuid = CaTestData.SubjectUuid,
+            ApproverAccount = "alice@corp.example.com",
+            ApproverDeviceUuid = CaTestData.DeviceUuid,
+            ApprovalMethod = "LOCAL_GRANT",
+            ApprovedAt = now,
+            GrantId = grantId,
+            GrantType = "LOCAL_GRANT",
+            LocalGrantStatus = "VERIFIED",
+            AutoSign = true,
+        };
+        CaAuditEventValidator.Validate(approved);
+        AuditSchema.ValidateEvent(approved);
+
+        var rejected = baseEvent with
+        {
+            EventType = CaAuditEventTypes.IssuanceFailed,
+            GrantId = grantId,
+            GrantType = "LOCAL_GRANT",
+            LocalGrantStatus = "REJECTED:GRANT_EXPIRED",
+            DecisionReason = "local_grant rejected: GRANT_EXPIRED",
+        };
+        CaAuditEventValidator.Validate(rejected);
+        AuditSchema.ValidateEvent(rejected);
+
+        Assert.Throws<CaAuditValidationException>(() =>
+            CaAuditEventValidator.Validate(approved with { GrantId = null }));
+        Assert.Throws<CaAuditValidationException>(() =>
+            CaAuditEventValidator.Validate(approved with { GrantType = null }));
+        Assert.Throws<CaAuditValidationException>(() =>
+            CaAuditEventValidator.Validate(approved with { LocalGrantStatus = "REJECTED:GRANT_EXPIRED" }));
+        Assert.Throws<CaAuditValidationException>(() =>
+            CaAuditEventValidator.Validate(approved with { ApprovalMethod = "WINDOWS_HELLO" }));
+        Assert.Throws<CaAuditValidationException>(() =>
+            CaAuditEventValidator.Validate(rejected with { AutoSign = true }));
+        Assert.Throws<CaAuditValidationException>(() =>
+            CaAuditEventValidator.Validate(rejected with { EventType = CaAuditEventTypes.ApprovalGranted }));
+        Assert.Throws<CaAuditValidationException>(() =>
+            CaAuditEventValidator.Validate(approved with { ApprovalAssertionVerified = true }));
+        Assert.Throws<CaAuditValidationException>(() =>
+            CaAuditEventValidator.Validate(approved with { ApprovalAuthenticatedAt = now }));
+
+        foreach (var clientEvent in new[] { AuditTestSupport.Event(0), AuditTestSupport.IssuedEvent(0) })
+        {
+            Assert.Null(clientEvent.GrantId);
+            Assert.Null(clientEvent.GrantType);
+            Assert.Null(clientEvent.LocalGrantStatus);
+            Assert.Null(clientEvent.AutoSign);
+            Assert.Null(clientEvent.ApprovalAssertionVerified);
+            Assert.Null(clientEvent.ApprovalAuthenticatedAt);
+            var wire = AuditSchema.Serialize(clientEvent);
+            Assert.DoesNotContain("Grant_ID", wire, StringComparison.Ordinal);
+            Assert.DoesNotContain("Auto_Sign", wire, StringComparison.Ordinal);
+            Assert.DoesNotContain("Local_Grant_Status", wire, StringComparison.Ordinal);
+            Assert.DoesNotContain("APPROVAL_", wire, StringComparison.Ordinal);
+        }
     }
 }

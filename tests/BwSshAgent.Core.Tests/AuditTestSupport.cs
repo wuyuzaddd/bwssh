@@ -134,6 +134,8 @@ internal static class AuditSchema
     private static readonly JsonSchema ContextSchema = Schemas["audit-context.schema.json"];
     private static readonly JsonSchema CertificateRequestSchema = Schemas["certificate-request.schema.json"];
     private static readonly JsonSchema LocalGrantSchema = Schemas["local-grant.schema.json"];
+    private static readonly JsonSchema DeviceStatusSchema = Schemas["device-status.schema.json"];
+    private static readonly JsonSchema DeviceLifecycleEventSchema = Schemas["device-lifecycle-event.schema.json"];
 
     private static Dictionary<string, JsonSchema> LoadAll()
     {
@@ -172,6 +174,12 @@ internal static class AuditSchema
     public static void ValidateLocalGrant(CaLocalGrant grant, System.Text.Json.JsonSerializerOptions options) =>
         Validate(LocalGrantSchema, JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(grant, options))!,
             "LocalGrant");
+
+    public static void ValidateDeviceStatus(CaDeviceStatus status) =>
+        Validate(DeviceStatusSchema, JsonNode.Parse(Serialize(status))!, "DeviceStatus");
+
+    public static void ValidateDeviceLifecycleEvent(CaDeviceLifecycleEvent evt) =>
+        Validate(DeviceLifecycleEventSchema, JsonNode.Parse(Serialize(evt))!, "DeviceLifecycleEvent");
 
     public static string Serialize<T>(T value) =>
         System.Text.Json.JsonSerializer.Serialize(value, CaAuditJson.Options);

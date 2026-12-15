@@ -36,6 +36,9 @@ public static partial class CaAuditEventRules
     [GeneratedRegex(@"^[A-Z][A-Z0-9_]{1,63}$")]
     private static partial Regex RoutingDenialPattern();
 
+    [GeneratedRegex(@"^(VERIFIED|REJECTED:[A-Z0-9_]+)$")]
+    private static partial Regex LocalGrantStatusPattern();
+
     public static bool IsUuid(string? value) => value != null && UuidPattern().IsMatch(value);
 
     public static bool IsHostname(string? value) =>
@@ -65,6 +68,9 @@ public static partial class CaAuditEventRules
 
     public static bool IsRoutingDenialReason(string? value) =>
         value != null && RoutingDenialPattern().IsMatch(value);
+
+    public static bool IsLocalGrantStatus(string? value) =>
+        value != null && LocalGrantStatusPattern().IsMatch(value);
 }
 
 /// <summary>Rejects events the CA would answer with 400/422 so bad records never enter the retry queue.</summary>
@@ -239,6 +245,22 @@ public static class CaAuditEventValidator
         {
             throw Invalid("Approval_Method is invalid");
         }
+        if (e.GrantId != null && !CaAuditEventRules.IsUuid(e.GrantId))
+        {
+            throw Invalid("Grant_ID must be a canonical UUID");
+        }
+        if (e.GrantType != null && e.GrantType != "LOCAL_GRANT")
+        {
+            throw Invalid("Grant_Type must be LOCAL_GRANT");
+        }
+        if (e.LocalGrantStatus != null && !CaAuditEventRules.IsLocalGrantStatus(e.LocalGrantStatus))
+        {
+            throw Invalid("Local_Grant_Status is invalid");
+        }
+        if (e.ApprovalAuthenticatedAt is { } approvalAuthenticatedAt && approvalAuthenticatedAt == default)
+        {
+            throw Invalid("Approval_Authenticated_At must be a valid timestamp when present");
+        }
         if (e.PrevRecordHash != null && !Hex64(e.PrevRecordHash)) throw Invalid("Prev_Record_Hash is invalid");
         if (e.RecordHash != null && !Hex64(e.RecordHash)) throw Invalid("Record_Hash is invalid");
 
@@ -269,6 +291,32 @@ public static class CaAuditEventValidator
             {
                 throw Invalid("APPROVAL_ROUTING_DENIED requires approver fields, AttemptedAt and Routing_Denial_Reason, and no ApprovedAt/Decision_Reason");
             }
+        }
+        if (e.GrantId != null && (e.GrantType != "LOCAL_GRANT" || e.LocalGrantStatus == null))
+        {
+            throw Invalid("Grant_ID requires Grant_Type=LOCAL_GRANT and Local_Grant_Status");
+        }
+        if (e.AutoSign == true &&
+            (e.EventType != CaAuditEventTypes.ApprovalGranted || e.GrantId == null ||
+             e.GrantType != "LOCAL_GRANT" || e.LocalGrantStatus != "VERIFIED" ||
+             e.ApprovalMethod != "LOCAL_GRANT"))
+        {
+            throw Invalid(
+                "Auto_Sign=true requires EventType=APPROVAL_GRANTED, Grant_ID, Grant_Type=LOCAL_GRANT, Local_Grant_Status=VERIFIED and Approval_Method=LOCAL_GRANT");
+        }
+        if (e.LocalGrantStatus is { } localGrantStatus &&
+            localGrantStatus.StartsWith("REJECTED:", StringComparison.Ordinal) &&
+            (e.EventType != CaAuditEventTypes.IssuanceFailed || e.GrantId == null ||
+             e.GrantType != "LOCAL_GRANT" || e.AutoSign == true))
+        {
+            throw Invalid(
+                "Local_Grant_Status=REJECTED:<REASON> requires EventType=ISSUANCE_FAILED, Grant_ID, Grant_Type=LOCAL_GRANT and Auto_Sign not true");
+        }
+        if (e.ApprovalMethod == "LOCAL_GRANT" &&
+            (e.ApprovalAssertionVerified != null || e.ApprovalAuthenticatedAt != null))
+        {
+            throw Invalid(
+                "Approval_Assertion_Verified and Approval_Authenticated_At must be omitted for LOCAL_GRANT");
         }
     }
 

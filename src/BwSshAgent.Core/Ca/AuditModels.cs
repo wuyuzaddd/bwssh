@@ -126,6 +126,12 @@ public sealed record CaAuditEvent
     [JsonPropertyName("Approver_Account")] public string? ApproverAccount { get; init; }
     [JsonPropertyName("Approval_Method")] public string? ApprovalMethod { get; init; }
     [JsonPropertyName("ApprovedAt")] public DateTimeOffset? ApprovedAt { get; init; }
+    [JsonPropertyName("Grant_ID")] public string? GrantId { get; init; }
+    [JsonPropertyName("Grant_Type")] public string? GrantType { get; init; }
+    [JsonPropertyName("Local_Grant_Status")] public string? LocalGrantStatus { get; init; }
+    [JsonPropertyName("Auto_Sign")] public bool? AutoSign { get; init; }
+    [JsonPropertyName("Approval_Assertion_Verified")] public bool? ApprovalAssertionVerified { get; init; }
+    [JsonPropertyName("Approval_Authenticated_At")] public DateTimeOffset? ApprovalAuthenticatedAt { get; init; }
     [JsonPropertyName("AttemptedAt")] public DateTimeOffset? AttemptedAt { get; init; }
     [JsonPropertyName("Decision_Reason")] public string? DecisionReason { get; init; }
     [JsonPropertyName("Routing_Denial_Reason")] public string? RoutingDenialReason { get; init; }

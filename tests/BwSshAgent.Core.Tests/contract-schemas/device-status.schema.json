@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeviceStatus",
+  "description": "Response for GET /v1/devices/{device_uuid}. The endpoint returns this bare DeviceStatus object. Device tokens may query only their own device; admin tokens may query any device; non-self device-token queries return 404. There is no heartbeat endpoint in v1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "device_uuid",
+    "subject_uuid",
+    "client_type",
+    "platform",
+    "hostname",
+    "approval_capable",
+    "revision",
+    "created_at",
+    "updated_at",
+    "approval_idle_revoke_after_seconds",
+    "heartbeat_idle_revoke_after_seconds"
+  ],
+  "properties": {
+    "device_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "subject_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "subject_account": {
+      "anyOf": [
+        { "type": "string", "maxLength": 256 },
+        { "type": "null" }
+      ]
+    },
+    "client_type": { "$ref": "./common.schema.json#/$defs/ClientType" },
+    "platform": { "$ref": "./common.schema.json#/$defs/Platform" },
+    "hostname": { "$ref": "./common.schema.json#/$defs/Hostname" },
+    "approval_capable": { "type": "boolean" },
+    "approval_revoked_at": {
+      "anyOf": [
+        { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        { "type": "null" }
+      ]
+    },
+    "last_seen_at": {
+      "anyOf": [
+        { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        { "type": "null" }
+      ]
+    },
+    "last_approval_at": {
+      "anyOf": [
+        { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        { "type": "null" }
+      ]
+    },
+    "revoked_at": {
+      "anyOf": [
+        { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        { "type": "null" }
+      ]
+    },
+    "revocation_reason": {
+      "anyOf": [
+        { "type": "string", "maxLength": 1024 },
+        { "type": "null" }
+      ]
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic state revision for optimistic UI refresh."
+    },
+    "created_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "updated_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "approval_idle_revoke_after_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 5184000,
+      "description": "Idle period after which approval_capable is automatically revoked. Default 5184000 seconds (60 days)."
+    },
+    "heartbeat_idle_revoke_after_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 2592000,
+      "description": "Idle period after which heartbeat loss revokes approval capability. Default 2592000 seconds (30 days)."
+    }
+  }
+}

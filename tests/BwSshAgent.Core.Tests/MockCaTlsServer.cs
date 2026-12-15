@@ -46,17 +46,26 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
     private readonly List<string> _auditRawBatches = [];
     private readonly List<string> _auditVerificationErrors = [];
     private readonly List<string> _serverErrors = [];
+    private readonly List<CaAuditEvent> _caAuditEvents = [];
+    private readonly List<string> _caAuditErrors = [];
+    private readonly List<JsonObject> _deviceEvents = [];
     private ECParameters? _devicePublicKey;
     private string _deviceUuid = "";
     private string _deviceToken = "";
     private string _requestId = "";
     private string? _issuedCertificate;
     private string? _certificateRequestPublicKey;
+    private CaAuditContext? _pendingCertificateAudit;
+    private IReadOnlyList<string>? _pendingCertificatePrincipals;
+    private int _pendingCertificateTtl;
     private readonly List<string> _approvalErrors = [];
     private bool _approvalDecided;
+    private bool _approvalExpired;
     private int _approvalRevision = 1;
     private bool _approvalSignatureValid = true;
     private string _approvalDecidedStatus = "APPROVED";
+    private string? _approvalDecisionReason;
+    private bool _rejectLocalGrantOnce;
     private readonly int _enrollPort;
     private readonly int _devicePort;
     private bool _disposed;
@@ -216,8 +225,94 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         }
     }
 
+    public IReadOnlyList<CaAuditEvent> CaAuditEvents
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _caAuditEvents];
+            }
+        }
+    }
+
+    public IReadOnlyList<string> CaAuditErrors
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _caAuditErrors];
+            }
+        }
+    }
+
     public string ApprovalRequestId { get; } = Guid.NewGuid().ToString("D");
     public string? ApproverTokenOverride { get; set; }
+    public MockApproverIdp? ApproverIdp { get; set; }
+    public bool RequireApprovalForCertificates { get; set; }
+    public bool UseDesignatedApproverDevice { get; set; }
+    public string? DesignatedApproverDeviceUuid { get; set; }
+    public DateTimeOffset? ApprovalFallbackAt { get; set; }
+    public bool EnforceRoutingFallback { get; set; }
+    public (int Status, string Code, string Detail)? DecisionProblemOverride { get; set; }
+    public bool ExpirePendingApproval
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _approvalExpired;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                _approvalExpired = value;
+            }
+        }
+    }
+    public bool EnrollApprovalCapable { get; set; } = true;
+    public bool RejectLocalGrantOnce
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _rejectLocalGrantOnce;
+            }
+        }
+        set
+        {
+            lock (_gate)
+            {
+                _rejectLocalGrantOnce = value;
+            }
+        }
+    }
+    public string LocalGrantRejectionReason { get; set; } = "GRANT_REJECTED_BY_POLICY";
+    public bool DeviceApprovalCapable { get; set; } = true;
+    public DateTimeOffset DeviceCreatedAt { get; set; } = DateTimeOffset.UtcNow.AddDays(-1);
+    public DateTimeOffset? LastSeenAt { get; set; }
+    public DateTimeOffset? LastApprovalAt { get; set; }
+    public DateTimeOffset? ApprovalRevokedAt { get; set; }
+    public DateTimeOffset? DeviceRevokedAt { get; set; }
+    public string? DeviceRevocationReason { get; set; }
+    public long DeviceRevision { get; set; } = 1;
+    public long ApprovalIdleRevokeAfterSeconds { get; set; } = 60L * 24 * 3600;
+    public long HeartbeatIdleRevokeAfterSeconds { get; set; } = 30L * 24 * 3600;
+    public int DeviceEventsPageSize { get; set; } = 50;
+    public string ApprovalDecidedStatus
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _approvalDecidedStatus;
+            }
+        }
+    }
     public bool ApprovalDecided
     {
         get
@@ -408,6 +503,8 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             400 => "Bad Request",
             401 => "Unauthorized",
             403 => "Forbidden",
+            409 => "Conflict",
+            410 => "Gone",
             422 => "Unprocessable Entity",
             500 => "Internal Server Error",
             _ => "OK",
@@ -483,7 +580,134 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         {
             return UploadAudit(headers, body);
         }
+        if (path.StartsWith("/v1/devices/", StringComparison.Ordinal) && method == "GET")
+        {
+            return HandleDevice(path, uri.Query);
+        }
         return Problem(404, "NOT_FOUND", "no such route");
+    }
+
+    private MockResponse HandleDevice(string path, string query)
+    {
+        var deviceUuid = DeviceUuid;
+        if (path == $"/v1/devices/{deviceUuid}")
+        {
+            return Json(200, new JsonObject
+            {
+                ["device_uuid"] = deviceUuid,
+                ["subject_uuid"] = CaTestData.SubjectUuid,
+                ["subject_account"] = "alice@corp.example.com",
+                ["client_type"] = "WINDOWS_GUI",
+                ["platform"] = "WINDOWS",
+                ["hostname"] = "win-alice-01",
+                ["approval_capable"] = DeviceApprovalCapable,
+                ["approval_revoked_at"] = TimeNode(ApprovalRevokedAt),
+                ["last_seen_at"] = TimeNode(LastSeenAt),
+                ["last_approval_at"] = TimeNode(LastApprovalAt),
+                ["revoked_at"] = TimeNode(DeviceRevokedAt),
+                ["revocation_reason"] = DeviceRevocationReason is null ? null : JsonValue.Create(DeviceRevocationReason),
+                ["revision"] = DeviceRevision,
+                ["created_at"] = DeviceCreatedAt,
+                ["updated_at"] = DateTimeOffset.UtcNow,
+                ["approval_idle_revoke_after_seconds"] = ApprovalIdleRevokeAfterSeconds,
+                ["heartbeat_idle_revoke_after_seconds"] = HeartbeatIdleRevokeAfterSeconds,
+            });
+        }
+        if (path == $"/v1/devices/{deviceUuid}/events")
+        {
+            var limit = 50;
+            string? cursor = null;
+            foreach (var part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var kv = part.Split('=', 2);
+                var name = Uri.UnescapeDataString(kv[0]);
+                var value = kv.Length > 1 ? Uri.UnescapeDataString(kv[1]) : "";
+                if (name == "limit")
+                {
+                    if (!int.TryParse(value, out limit) || limit is < 1 or > 200)
+                    {
+                        return Problem(400, "VALIDATION_FAILED", "invalid limit");
+                    }
+                }
+                else if (name == "cursor")
+                {
+                    cursor = value;
+                }
+            }
+            var offset = 0;
+            if (!string.IsNullOrEmpty(cursor) && (!int.TryParse(cursor, out offset) || offset < 0))
+            {
+                return Problem(400, "VALIDATION_FAILED", "invalid cursor");
+            }
+            List<JsonObject> snapshot;
+            lock (_gate)
+            {
+                snapshot = _deviceEvents.Select(e => (JsonObject)e.DeepClone()).ToList();
+            }
+            var pageSize = Math.Clamp(DeviceEventsPageSize, 1, limit);
+            var page = snapshot.Skip(offset).Take(pageSize).ToList();
+            var next = offset + page.Count < snapshot.Count ? (offset + page.Count).ToString() : null;
+            return Json(200, new JsonObject
+            {
+                ["items"] = new JsonArray(page.Select(p => (JsonNode?)p).ToArray()),
+                ["next_cursor"] = next is null ? null : JsonValue.Create(next),
+                ["server_time"] = DateTimeOffset.UtcNow,
+            });
+        }
+        return Problem(404, "NOT_FOUND", "device not found");
+    }
+
+    public void AddDeviceEvent(
+        string eventType,
+        string actor,
+        string reason,
+        JsonObject? details = null,
+        DateTimeOffset? eventTime = null)
+    {
+        var now = eventTime ?? DateTimeOffset.UtcNow;
+        var deviceUuid = DeviceUuid;
+        var node = new JsonObject
+        {
+            ["SchemaVersion"] = "1.0",
+            ["EventID"] = Guid.NewGuid().ToString("D"),
+            ["DeviceUUID"] = deviceUuid,
+            ["SubjectUUID"] = CaTestData.SubjectUuid,
+            ["EventType"] = eventType,
+            ["Actor"] = actor,
+            ["Reason"] = reason,
+            ["EventTime"] = now,
+            ["RecordedAt"] = now,
+        };
+        if (details is not null)
+        {
+            node["Details"] = details.DeepClone();
+        }
+        lock (_gate)
+        {
+            _deviceEvents.Add(node);
+        }
+    }
+
+    private static JsonNode? TimeNode(DateTimeOffset? value) =>
+        value is { } timestamp ? JsonValue.Create(timestamp) : null;
+
+    private void RecordCaAuditEvent(CaAuditEvent e)
+    {
+        try
+        {
+            CaAuditEventValidator.Validate(e);
+            lock (_gate)
+            {
+                _caAuditEvents.Add(e);
+            }
+        }
+        catch (CaException ex)
+        {
+            lock (_gate)
+            {
+                _caAuditErrors.Add(ex.Message);
+            }
+        }
     }
 
     private MockResponse HandleApproval(
@@ -494,22 +718,38 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         string query)
     {
         var authorization = Header(headers, "Authorization");
-        var approverToken = ApproverTokenOverride;
-        if (string.IsNullOrEmpty(approverToken) || authorization != "Bearer " + approverToken)
+        var idp = ApproverIdp;
+        if (idp != null)
         {
-            return Problem(401, "UNAUTHENTICATED", "approver token rejected");
+            var bearer = authorization != null && authorization.StartsWith("Bearer ", StringComparison.Ordinal)
+                ? authorization["Bearer ".Length..]
+                : null;
+            if (bearer == null || !idp.ValidateToken(bearer, DeviceUuid))
+            {
+                return Problem(401, "UNAUTHENTICATED", "approver token rejected");
+            }
+        }
+        else
+        {
+            var approverToken = ApproverTokenOverride;
+            if (string.IsNullOrEmpty(approverToken) || authorization != "Bearer " + approverToken)
+            {
+                return Problem(401, "UNAUTHENTICATED", "approver token rejected");
+            }
         }
         if (path == "/v1/approvals/pending" && method == "GET")
         {
             var items = new JsonArray();
             bool decided;
+            bool expired;
             int revision;
             lock (_gate)
             {
                 decided = _approvalDecided;
+                expired = _approvalExpired;
                 revision = _approvalRevision;
             }
-            if (!decided)
+            if (!decided && !expired)
             {
                 items.Add(PendingApprovalNode(revision));
             }
@@ -524,11 +764,17 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         if (path == $"/v1/approvals/{ApprovalRequestId}" && method == "GET")
         {
             bool decided;
+            bool expired;
             int revision;
             lock (_gate)
             {
-                decided = _approvalDecided;
+                decided = _approvalDecided || _approvalExpired;
+                expired = _approvalExpired;
                 revision = _approvalRevision;
+            }
+            if (expired)
+            {
+                return Problem(410, "APPROVAL_EXPIRED", "request has expired");
             }
             if (decided)
             {
@@ -550,6 +796,10 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         {
             deviceUuid = _deviceUuid;
         }
+        var approverDeviceUuid = UseDesignatedApproverDevice
+            ? DesignatedApproverDeviceUuid
+            : deviceUuid;
+        var fallbackAt = ApprovalFallbackAt;
         return new JsonObject
         {
             ["request_id"] = ApprovalRequestId,
@@ -568,7 +818,10 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
                 ["subject_type"] = "HUMAN",
                 ["owner_subject_uuid"] = null,
             },
-            ["approver_device_uuid"] = deviceUuid,
+            ["approver_device_uuid"] = string.IsNullOrEmpty(approverDeviceUuid)
+                ? null
+                : JsonValue.Create(approverDeviceUuid),
+            ["approval_fallback_at"] = TimeNode(fallbackAt),
             ["initiator"] = new JsonObject
             {
                 ["device_uuid"] = deviceUuid,
@@ -631,15 +884,25 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             return Problem(400, "VALIDATION_FAILED", "malformed decision");
         }
         bool decided;
+        bool expired;
         int revision;
         lock (_gate)
         {
             decided = _approvalDecided;
+            expired = _approvalExpired;
             revision = _approvalRevision;
+        }
+        if (expired)
+        {
+            return Problem(410, "APPROVAL_EXPIRED", "request has expired");
         }
         if (decided)
         {
             return Problem(409, "APPROVAL_ALREADY_DECIDED", "request is no longer pending");
+        }
+        if (DecisionProblemOverride is { } problemOverride)
+        {
+            return Problem(problemOverride.Status, problemOverride.Code, problemOverride.Detail);
         }
         if (request.ExpectedRevision != revision)
         {
@@ -662,6 +925,13 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             !string.Equals(request.Approver.DeviceUuid, DeviceUuid, StringComparison.OrdinalIgnoreCase))
         {
             return Problem(403, "FORBIDDEN", "approver identity does not match");
+        }
+        if (EnforceRoutingFallback && ApprovalFallbackAt is { } fallbackAt &&
+            fallbackAt > DateTimeOffset.UtcNow)
+        {
+            RecordRoutingDenial(request, "APPROVAL_FALLBACK_NOT_OPEN");
+            return Problem(403, "APPROVAL_ROUTING_DENIED",
+                "approval is routed to the designated device; Approval Fallback is not open");
         }
         var payload = CaApprovalAssertion.CanonicalPayload(
             ApprovalRequestId, request.ExpectedRevision, request.Decision);
@@ -688,22 +958,83 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             }
             return Problem(403, "FORBIDDEN", "ASSERTION_INVALID");
         }
+        var now = DateTimeOffset.UtcNow;
+        string status;
         lock (_gate)
         {
             _approvalDecided = true;
             _approvalRevision = revision + 1;
+            _approvalDecisionReason = request.Reason;
             _approvalDecidedStatus = request.Decision == "DENY" ? "DENIED" : "APPROVED";
+            status = _approvalDecidedStatus;
         }
+        RecordHumanDecisionAudit(request, status, now);
         return Json(200, new JsonObject
         {
             ["request_id"] = ApprovalRequestId,
-            ["status"] = _approvalDecidedStatus,
-            ["revision"] = _approvalRevision,
-            ["decided_at"] = DateTimeOffset.UtcNow,
+            ["status"] = status,
+            ["revision"] = revision + 1,
+            ["decided_at"] = now,
             ["decided_by"] = request.Approver.Account,
             ["certificate_ready"] = false,
             ["poll_after_seconds"] = 0,
         });
+    }
+
+    private CaAuditEvent PendingAuditBase(string eventIdSourceRequest)
+    {
+        CaAuditContext context;
+        IReadOnlyList<string> principals;
+        int ttl;
+        lock (_gate)
+        {
+            context = _pendingCertificateAudit ?? CaTestData.Audit();
+            principals = _pendingCertificatePrincipals ?? ["deploy"];
+            ttl = _pendingCertificateTtl is >= 60 and <= 3600 ? _pendingCertificateTtl : 300;
+        }
+        return CaAuditEventFactory.RequestReceived(
+            context, eventIdSourceRequest, principals, ttl, DateTimeOffset.UtcNow);
+    }
+
+    private void RecordRoutingDenial(CaApprovalDecisionRequest request, string reason)
+    {
+        var e = PendingAuditBase(ApprovalRequestId) with
+        {
+            EventId = Guid.NewGuid().ToString("D"),
+            EventType = CaAuditEventTypes.ApprovalRoutingDenied,
+            RequestOrigin = "WINDOWS_APPROVAL",
+            ApproverUuid = CaTestData.SubjectUuid,
+            ApproverAccount = request.Approver.Account,
+            ApproverDeviceUuid = request.Approver.DeviceUuid,
+            ApprovalMethod = request.Approver.AuthMethod,
+            AttemptedAt = DateTimeOffset.UtcNow,
+            RoutingDenialReason = reason,
+        };
+        RecordCaAuditEvent(e);
+    }
+
+    private void RecordHumanDecisionAudit(
+        CaApprovalDecisionRequest request,
+        string status,
+        DateTimeOffset decidedAt)
+    {
+        var e = PendingAuditBase(ApprovalRequestId) with
+        {
+            EventId = Guid.NewGuid().ToString("D"),
+            EventType = status == "DENIED"
+                ? CaAuditEventTypes.ApprovalDenied
+                : CaAuditEventTypes.ApprovalGranted,
+            RequestOrigin = "WINDOWS_APPROVAL",
+            ApproverUuid = CaTestData.SubjectUuid,
+            ApproverAccount = request.Approver.Account,
+            ApproverDeviceUuid = request.Approver.DeviceUuid,
+            ApprovalMethod = request.Approver.AuthMethod,
+            ApprovedAt = decidedAt,
+            ApprovalAssertionVerified = true,
+            ApprovalAuthenticatedAt = request.Approver.AuthenticatedAt,
+            DecisionReason = request.Decision == "DENY" ? request.Reason : null,
+        };
+        RecordCaAuditEvent(e);
     }
 
     private bool ValidateClientCertificate(X509Certificate2 certificate)
@@ -775,7 +1106,7 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             {
                 ["device_uuid"] = uuid,
                 ["client_type"] = request["client_type"]?.GetValue<string>() ?? "WINDOWS_GUI",
-                ["approval_capable"] = true,
+                ["approval_capable"] = EnrollApprovalCapable,
                 ["mtls_certificate_pem"] = deviceCertificate.ExportCertificatePem(),
                 ["mtls_ca_chain_pem"] = new JsonArray(_root.ExportCertificatePem()),
                 ["device_token"] = deviceToken,
@@ -808,32 +1139,216 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
             return Problem(400, "VALIDATION_FAILED", "invalid certificate request");
         }
 
+        CaCertificateRequestBody? typedRequest = null;
+        try
+        {
+            typedRequest = JsonSerializer.Deserialize<CaCertificateRequestBody>(body, CaJson.Options);
+        }
+        catch (JsonException)
+        {
+        }
+        var requiresApproval = RequireApprovalForCertificates;
+        var requestId = requiresApproval ? ApprovalRequestId : Guid.NewGuid().ToString("D");
+
+        if (typedRequest?.LocalGrant is { } grant)
+        {
+            var verification = VerifyLocalGrant(typedRequest, grant);
+            if (!verification.Verified)
+            {
+                var reason = NormalizeGrantReason(verification.Reason ?? "GRANT_INVALID");
+                if (CaAuditEventRules.IsUuid(grant.GrantId))
+                {
+                    var rejectedEvent = CaAuditEventFactory.RequestReceived(
+                        typedRequest.Audit, requestId, typedRequest.Principals, ttl, DateTimeOffset.UtcNow) with
+                    {
+                        EventId = Guid.NewGuid().ToString("D"),
+                        EventType = CaAuditEventTypes.IssuanceFailed,
+                        GrantId = grant.GrantId,
+                        GrantType = "LOCAL_GRANT",
+                        LocalGrantStatus = "REJECTED:" + reason,
+                        DecisionReason = "local_grant rejected: " + reason,
+                    };
+                    RecordCaAuditEvent(rejectedEvent);
+                }
+                return Problem(422, "LOCAL_GRANT_REJECTED", "local_grant rejected: " + reason);
+            }
+            if (typedRequest is not null)
+            {
+                var verifiedEvent = CaAuditEventFactory.RequestReceived(
+                    typedRequest.Audit, requestId, typedRequest.Principals, ttl, DateTimeOffset.UtcNow) with
+                {
+                    EventId = Guid.NewGuid().ToString("D"),
+                    EventType = CaAuditEventTypes.ApprovalGranted,
+                    RequestOrigin = "WINDOWS_APPROVAL",
+                    ApproverDeviceUuid = typedRequest.Audit.InitiatorUuid,
+                    ApproverUuid = typedRequest.Audit.SubjectUuid,
+                    ApproverAccount = typedRequest.Audit.SubjectAccount,
+                    ApprovalMethod = "LOCAL_GRANT",
+                    ApprovedAt = DateTimeOffset.UtcNow,
+                    GrantId = grant.GrantId,
+                    GrantType = "LOCAL_GRANT",
+                    LocalGrantStatus = "VERIFIED",
+                    AutoSign = true,
+                };
+                RecordCaAuditEvent(verifiedEvent);
+            }
+            requiresApproval = false;
+        }
+
         var (line, _) = _sshCa.Sign(
-            publicKey, principals, "sshca:" + _requestId, $"-1m:+{ttl}s");
+            publicKey, principals, "sshca:" + requestId, $"-1m:+{ttl}s");
         lock (_gate)
         {
+            _requestId = requestId;
             _issuedCertificate = line;
             _certificateRequestPublicKey = publicKey;
+            _pendingCertificateAudit = typedRequest?.Audit;
+            _pendingCertificatePrincipals = typedRequest?.Principals ?? principals;
+            _pendingCertificateTtl = ttl;
+            if (!requiresApproval)
+            {
+                _approvalDecided = true;
+                _approvalDecidedStatus = "APPROVED";
+            }
         }
         return Json(202, new JsonObject
         {
-            ["request_id"] = _requestId,
+            ["request_id"] = requestId,
             ["status"] = "PENDING",
             ["revision"] = 0,
             ["created_at"] = DateTimeOffset.UtcNow,
             ["expires_at"] = DateTimeOffset.UtcNow.AddMinutes(2),
             ["poll_after_seconds"] = 0,
-            ["poll_url"] = "/v1/certificates/" + _requestId,
+            ["poll_url"] = "/v1/certificates/" + requestId,
         });
+    }
+
+    private (bool Verified, string? Reason) VerifyLocalGrant(
+        CaCertificateRequestBody request,
+        CaLocalGrant grant)
+    {
+        var forceReject = false;
+        string rejectionReason = "GRANT_REJECTED_BY_POLICY";
+        lock (_gate)
+        {
+            if (_rejectLocalGrantOnce)
+            {
+                _rejectLocalGrantOnce = false;
+                forceReject = true;
+                rejectionReason = LocalGrantRejectionReason;
+            }
+        }
+        if (forceReject)
+        {
+            return (false, NormalizeGrantReason(rejectionReason));
+        }
+        try
+        {
+            CaLocalGrantRules.ValidateForRequest(grant, request);
+            if (!string.Equals(grant.DeviceUuid, _deviceUuid, StringComparison.Ordinal))
+            {
+                return (false, "GRANT_DEVICE_MISMATCH");
+            }
+            var now = DateTimeOffset.UtcNow;
+            if (grant.ExpiresAt <= now)
+            {
+                return (false, "GRANT_EXPIRED");
+            }
+            if (grant.IssuedAt > now.AddMinutes(5))
+            {
+                return (false, "GRANT_NOT_YET_VALID");
+            }
+            using var key = _devicePublicKey is { } parameters ? ECDsa.Create(parameters) : null;
+            if (key == null || !CaLocalGrantSigner.Verify(grant, key))
+            {
+                return (false, "GRANT_SIGNATURE_INVALID");
+            }
+            return (true, null);
+        }
+        catch (CaException)
+        {
+            return (false, "GRANT_SHAPE_INVALID");
+        }
+    }
+
+    private static string NormalizeGrantReason(string reason)
+    {
+        var chars = reason.Trim().ToUpperInvariant()
+            .Select(c => char.IsAsciiLetterOrDigit(c) ? c : '_')
+            .ToArray();
+        var normalized = new string(chars).Trim('_');
+        return normalized.Length == 0 ? "GRANT_INVALID" : normalized;
     }
 
     private MockResponse PollCertificate(string path)
     {
-        if (!path.EndsWith(_requestId, StringComparison.OrdinalIgnoreCase))
+        string requestId;
+        string? line;
+        bool requireApproval;
+        bool decided;
+        bool expired;
+        string decidedStatus;
+        string? decisionReason;
+        lock (_gate)
+        {
+            requestId = _requestId;
+            line = _issuedCertificate;
+            requireApproval = RequireApprovalForCertificates;
+            decided = _approvalDecided;
+            expired = _approvalExpired;
+            decidedStatus = _approvalDecidedStatus;
+            decisionReason = _approvalDecisionReason;
+        }
+        if (!path.EndsWith(requestId, StringComparison.OrdinalIgnoreCase))
         {
             return Problem(404, "NOT_FOUND", "unknown request");
         }
-        var line = _issuedCertificate;
+        if (expired)
+        {
+            return Json(200, new JsonObject
+            {
+                ["request_id"] = requestId,
+                ["status"] = "EXPIRED",
+                ["revision"] = 2,
+                ["created_at"] = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ["updated_at"] = DateTimeOffset.UtcNow,
+                ["expires_at"] = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ["poll_after_seconds"] = 60,
+            });
+        }
+        if (requireApproval && !decided)
+        {
+            return Json(200, new JsonObject
+            {
+                ["request_id"] = requestId,
+                ["status"] = "PENDING",
+                ["revision"] = 0,
+                ["created_at"] = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ["updated_at"] = DateTimeOffset.UtcNow,
+                ["expires_at"] = DateTimeOffset.UtcNow.AddMinutes(2),
+                ["poll_after_seconds"] = 0,
+            });
+        }
+        if (requireApproval && decidedStatus == "DENIED")
+        {
+            return Json(200, new JsonObject
+            {
+                ["request_id"] = requestId,
+                ["status"] = "DENIED",
+                ["revision"] = 2,
+                ["created_at"] = DateTimeOffset.UtcNow.AddMinutes(-1),
+                ["updated_at"] = DateTimeOffset.UtcNow,
+                ["expires_at"] = DateTimeOffset.UtcNow.AddMinutes(2),
+                ["poll_after_seconds"] = 60,
+                ["decision"] = new JsonObject
+                {
+                    ["decision"] = "DENY",
+                    ["decided_at"] = DateTimeOffset.UtcNow,
+                    ["approver_account"] = "CORP\\alice",
+                    ["reason"] = decisionReason is null ? "denied" : JsonValue.Create(decisionReason),
+                },
+            });
+        }
         if (line == null)
         {
             return Problem(404, "NOT_FOUND", "no certificate");
@@ -841,7 +1356,7 @@ internal sealed class MockCaTlsServer : IAsyncDisposable
         var parsed = OpenSshCertificate.Parse(line);
         var response = Json(200, new JsonObject
         {
-            ["request_id"] = _requestId,
+            ["request_id"] = requestId,
             ["status"] = "ISSUED",
             ["revision"] = 1,
             ["created_at"] = DateTimeOffset.UtcNow,

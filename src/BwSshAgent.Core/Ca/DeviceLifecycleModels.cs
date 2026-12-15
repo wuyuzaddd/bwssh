@@ -56,8 +56,10 @@ public sealed record CaDeviceStatus
     [JsonPropertyName("heartbeat_idle_revoke_after_seconds")]
     public required long HeartbeatIdleRevokeAfterSeconds { get; init; }
 
+    [JsonIgnore]
     public TimeSpan ApprovalIdleThreshold => TimeSpan.FromSeconds(ApprovalIdleRevokeAfterSeconds);
 
+    [JsonIgnore]
     public TimeSpan ActivityIdleThreshold => TimeSpan.FromSeconds(HeartbeatIdleRevokeAfterSeconds);
 }
 
