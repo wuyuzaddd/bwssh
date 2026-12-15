@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeviceEnrollmentRequest",
+  "description": "Request body for POST /v1/devices/enroll. The caller presents a one-time enrollment token issued by MDM/CMDB; the CA validates the token and CSR before issuing an mTLS certificate and device token. The client cannot self-assert approval_capable.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "device_uuid",
+    "hostname",
+    "platform",
+    "client_type",
+    "subject_uuid",
+    "subject_account",
+    "csr_pem"
+  ],
+  "properties": {
+    "device_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "hostname": { "$ref": "./common.schema.json#/$defs/Hostname" },
+    "platform": { "$ref": "./common.schema.json#/$defs/Platform" },
+    "client_type": { "$ref": "./common.schema.json#/$defs/ClientType" },
+    "subject_uuid": {
+      "description": "The human or service identity bound to this device. Must match the enrollment token's subject claim.",
+      "$ref": "./common.schema.json#/$defs/Uuid"
+    },
+    "subject_account": { "type": "string", "maxLength": 256 },
+    "csr_pem": {
+      "type": "string",
+      "description": "PKCS#10 certificate signing request for the device's mTLS key. The private key never leaves the device.",
+      "minLength": 64,
+      "maxLength": 16384,
+      "pattern": "^-----BEGIN CERTIFICATE REQUEST-----[\\s\\S]+-----END CERTIFICATE REQUEST-----\\s*$"
+    },
+    "os_version": { "type": "string", "maxLength": 128 },
+    "attestation": { "$ref": "./common.schema.json#/$defs/Attestation" }
+  },
+  "$defs": {
+    "DeviceEnrollmentResponse": {
+      "type": "object",
+      "title": "DeviceEnrollmentResponse",
+      "additionalProperties": false,
+      "required": [
+        "device_uuid",
+        "client_type",
+        "approval_capable",
+        "mtls_certificate_pem",
+        "mtls_ca_chain_pem",
+        "device_token",
+        "token_expires_at",
+        "registered_at"
+      ],
+      "properties": {
+        "device_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+        "client_type": { "$ref": "./common.schema.json#/$defs/ClientType" },
+        "approval_capable": {
+          "type": "boolean",
+          "description": "Server-decided capability. Only GUI client types may be true; this is never copied from the request."
+        },
+        "mtls_certificate_pem": {
+          "type": "string",
+          "description": "Issued device certificate in PEM format.",
+          "minLength": 64,
+          "maxLength": 16384
+        },
+        "mtls_ca_chain_pem": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 16384 },
+          "minItems": 1,
+          "maxItems": 4
+        },
+        "device_token": {
+          "type": "string",
+          "description": "Short-lived bearer token bound to the device UUID and mTLS certificate. When transmitted as `Authorization: Bearer`, the token is restricted to printable ASCII `0x21`–`0x7E` and 32–8192 Unicode code points; non-conforming tokens cannot be represented in the HTTP header.",
+          "minLength": 32,
+          "maxLength": 8192
+        },
+        "token_expires_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "registered_at": { "$ref": "./common.schema.json#/$defs/Timestamp" }
+      }
+    },
+    "DeviceRevocationRequest": {
+      "type": "object",
+      "title": "DeviceRevocationRequest",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "revoke_certificates": {
+          "type": "boolean",
+          "default": true,
+          "description": "Add all outstanding certificate serials for this device to the next KRL."
+        },
+        "revoke_approval_capability": { "type": "boolean", "default": true },
+        "clear_break_glass_cache": { "type": "boolean", "default": true }
+      }
+    },
+    "DeviceRevocationResponse": {
+      "type": "object",
+      "title": "DeviceRevocationResponse",
+      "additionalProperties": false,
+      "required": ["device_uuid", "revoked_at", "approval_capable", "certificates_revoked", "krl_version_pending"],
+      "properties": {
+        "device_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+        "revoked_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "approval_capable": { "const": false },
+        "certificates_revoked": { "type": "integer", "minimum": 0 },
+        "krl_version_pending": { "type": "boolean" }
+      }
+    }
+  }
+}

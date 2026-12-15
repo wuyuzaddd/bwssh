@@ -177,10 +177,13 @@ bwssh 也可以作为企业 CA 的 SSH 证书客户端：MDM 下发 manifest、�
 
 - 临时 Ed25519 私钥只在内存中；mTLS 设备私钥与 device token 仅以 DPAPI 密文落盘。
 - 证书的 Principal、Key ID、Comment 都不含设备 UUID。
-- 签发/拒绝/超时等事件写入本地审计发件箱，签名后批量上传 CA。
+- **审批收件箱与路由**：`approval_capable=true` 的 Windows GUI 设备可拉取待审批、查看 Subject/Target/风险与公钥指纹，经 Windows Hello 本机确认后提交 APPROVE/DENY；显示 `approver_device_uuid` 与 15 秒 Approval Fallback 倒计时。Single-Device/双人规则与 403/409 由 CA 强制；非 GUI 设备不能审批。**永久批准 ≠ 永久证书**，记住授权不会延长证书有效期。
+- **LocalGrant / 自动签发**：作用域固定为设备 + 进程实例 + 目标 + Principal + 公钥指纹，1–1440 分钟（默认 15，最大 24h）；锁屏、退出、重启或撤销会清除授权，解锁/恢复需要 Windows Hello 再认证。它不改变证书 TTL，不允许离线签发。
+- **设备生命周期**：设备页显示 `approval_capable`、最近审批/认证活动与服务端下发的 60 天/30 天闲置阈值；接近或超过阈值、被撤销时提示重新指定审批设备，并可查看只读事件历史。
+- 签发/拒绝/超时等客户端事件写入 CA 审计发件箱（7 天 / 5000 条 / 4 MiB），签名后批量上传 CA；审批/grant 审计只来自 CA。本地桌面审计日志仍保留 30 天，两者用途不同。
 - 默认的 Bitwarden 模式完全不变；CA 模式仅在 Windows 版提供。
 
-配置 manifest、`targets.json`、证书生命周期、审计上传和故障排查，见 [CA 模式配置与运维](docs/ca-mode.md)。完整的文档索引见 [docs](docs/README.md)。
+配置 manifest、`targets.json`、证书生命周期、审批/LocalGrant、设备生命周期、审计保留、故障排查和验收，见 [CA 模式配置与运维](docs/ca-mode.md)。完整的文档索引见 [docs](docs/README.md)。
 
 ## 注意事项
 

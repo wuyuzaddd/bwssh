@@ -10,28 +10,33 @@ In CA mode bwssh stops reading long-lived private keys from Bitwarden. Instead i
 4. hands the certificate to `ssh` and signs authentication with the ephemeral key;
 5. writes issuance/denial/timeout events to a local audit outbox, signs batches and uploads them to the CA.
 
-Contract version: CA API / audit events **v1.3.0** (`ssh-ca-center`). CA mode ships in the Windows desktop app; the macOS app still uses Bitwarden.
+Contract version: CA API / audit events **v1.4.0** (`ssh-ca-center`). CA mode ships in the Windows desktop app; the macOS app still uses Bitwarden.
 
-> Scope: the S9 automated end-to-end test stops at **agent sign** (CI does not start a real `sshd`). A real SSH login is covered by the [manual acceptance](#manual-ssh-acceptance) steps below.
+> Scope: the S9/S10 automated end-to-end tests stop at **agent sign** (CI does not start a real `sshd`). A real SSH login is covered by the [manual acceptance](#manual-ssh-acceptance) steps below.
 
 ## 1. Configuration at a glance
 
 | Location | Contents |
 | --- | --- |
-| `%LOCALAPPDATA%\BwSshAgent\settings.json` | `Mode` = `CA`, `CaManifestPath` = path to the manifest |
-| manifest (provisioned by MDM) | CA URL, pinned TLS CA bundle + SHA-256, targets.json, enrollment token source, Subject profile |
+| `%LOCALAPPDATA%\BwSshAgent\settings.json` | `Mode` = `CA`, `CaManifestPath` = path to the manifest, `LocalGrantMinutes` = LocalGrant lifetime (1-1440 minutes, default 15) |
+| manifest (provisioned by MDM) | CA URL, pinned TLS CA bundle + SHA-256, targets.json, enrollment token source, optional approver token source, Subject profile |
 | `targets.json` (provisioned by MDM) | SSH destination → `Target_UUID` / IP / Principal / transport hop |
 | `%LOCALAPPDATA%\BwSshAgent\ca\ca-identity.dat` | DPAPI (CurrentUser) protected identity blob: mTLS PFX, device token, device UUID |
-| `%LOCALAPPDATA%\BwSshAgent\ca\audit-outbox\` | Audit outbox (DPAPI-protected JSONL/JSON on Windows) |
+| `%LOCALAPPDATA%\BwSshAgent\ca\local-grants.dat` | DPAPI (CurrentUser) protected LocalGrant ciphertext (never survives a process restart; cleared immediately on lock/exit/revocation) |
+| `%LOCALAPPDATA%\BwSshAgent\ca\audit-outbox\` | CA audit outbox (DPAPI-protected JSONL/JSON on Windows) |
+| `%LOCALAPPDATA%\BwSshAgent\audit\` | Local desktop approval/signing audit JSONL (30-day retention by default; separate from the CA outbox, never uploaded) |
 
 `settings.json` example:
 
 ```json
 {
   "Mode": "CA",
-  "CaManifestPath": "C:\\ProgramData\\bwssh\\manifest.json"
+  "CaManifestPath": "C:\\ProgramData\\bwssh\\manifest.json",
+  "LocalGrantMinutes": 15
 }
 ```
+
+S10 approval inbox/routing, LocalGrant auto-sign and device lifecycle all work under the same CA configuration; there is no extra server URL or token-issuance endpoint. `approver_token_file`/`approver_token_env` only supplies short-lived approver JWTs maintained externally by enterprise IdP/MDM. The client reads them fresh for each approval and never caches, writes or logs them. S10 automated tests use a mock IdP to issue test JWTs; production IdP integration is out of scope for S10.
 
 You can also choose CA under Settings → credential source, enter the manifest path and press “Enroll / re-enroll device”. A misspelled mode never falls back to Bitwarden: signing is disabled and the configuration error page is shown.
 
@@ -76,6 +81,8 @@ Path fields resolve relative to the manifest directory.
 | `targets_sha256` | no (recommended) | SHA-256 over the **raw targets.json bytes**; when present a mismatch fails closed so the target map cannot be swapped |
 | `enrollment_token_file` | one of | One-time token file; deleted after it is read |
 | `enrollment_token_env` | one of | Read the one-time token from an environment variable; mutually exclusive with the file |
+| `approver_token_file` | no | Short-lived approver JWT maintained by the enterprise IdP/MDM (owner-only); read fresh for each approval, never cached or written by bwssh |
+| `approver_token_env` | no | Read the short-lived approver JWT from an environment variable; at most one of file/env may be set |
 | `device_uuid` | no | MDM-assigned device UUID; generated and persisted on first enrollment when omitted |
 | `hostname` | no | Hostname used for enrollment; defaults to `Environment.MachineName` |
 | `profile` | yes | Audit Subject configuration, see below |
@@ -144,7 +151,7 @@ Two forms are accepted:
    - Both forms are single-use: the file is deleted or the environment variable cleared immediately after reading, and the value is never logged or written to settings.
    - The client does not support token refresh, revocation or reuse; after a 401/403 or expiry, MDM must provision a new token.
 
-> **Client token charset restriction (known divergence from the contract)**: both the enrollment token and the CA-issued device token are sent verbatim in the HTTP `Authorization: Bearer` header, so the client accepts only **printable ASCII visible characters (`0x21`–`0x7E`, 32–8192 code points)**. If the CA returns a `device_token` containing non-ASCII characters, whitespace or control characters, enrollment is rejected before anything is persisted (`device_token is malformed`); a malformed token already stored in `ca-identity.dat` is treated as an unsupported record and re-enrollment is required. Contract v1.3.0 does **not** normatively describe the `device_token` charset; this restriction is a client implementation rule, recorded in the description-only follow-up wuyuzaddd/ssh-ca-center#107 (no contract version change).
+> **Client token charset constraint (documented in contract v1.4.0)**: both the enrollment token and the CA-issued device token are sent verbatim in the HTTP `Authorization: Bearer` header, so the client accepts only **printable ASCII visible characters (`0x21`–`0x7E`, 32–8192 code points)**. If the CA returns a `device_token` containing non-ASCII characters, whitespace or control characters, enrollment is rejected before anything is persisted (`device_token is malformed`); a malformed token already stored in `ca-identity.dat` is treated as an unsupported record and re-enrollment is required. The contract now documents this restriction via the description-only follow-up wuyuzaddd/ssh-ca-center#107 (no semantic version change).
 
 ### Enrollment token lifecycle
 
@@ -210,11 +217,11 @@ Matching rules:
 
 Requested TTLs are clamped to the contract window (60–3600 s); the CA may return a stricter validity. bwssh verifies the returned key id, fingerprint, validity and principals against the response and discards mismatches.
 
-## 5. Audit outbox and upload
+## 5. Audit outbox, upload and retention
 
 - Location: `%LOCALAPPDATA%\BwSshAgent\ca\audit-outbox\` (`pending.jsonl`, `rejected.jsonl`, `inflight.json`). On Windows records are DPAPI-protected; tokens, private keys and certificate blobs are never written.
-- Event types: `REQUEST_RECEIVED`, `CERTIFICATE_ISSUED`, `ISSUANCE_FAILED`, `REQUEST_EXPIRED`, `REQUEST_CANCELLED` (fields follow `audit-event.schema.json`, SchemaVersion `1.0`).
-- Limits: 5000 events / 4 MiB / 7 days. The oldest events are dropped first; corrupt records go to `rejected.jsonl` (max 1000).
+- The client records only its own state transitions: `REQUEST_RECEIVED`, `CERTIFICATE_ISSUED`, `ISSUANCE_FAILED`, `REQUEST_EXPIRED`, `REQUEST_CANCELLED` (fields follow `audit-event.schema.json`, SchemaVersion `1.0`). Approval/authorization/revocation audit is authoritative only on the CA; the client never sends or forges `APPROVAL_*`, `LOCAL_GRANT` or `AUTO_SIGN` events and never adds `Grant_*`/`Auto_Sign` fields to its own events.
+- Outbox limits: **5000 events / 4 MiB / 7 days**. The oldest events are dropped first; corrupt records go to `rejected.jsonl` (max 1000 events / 1 MiB).
 - Each batch:
   - `batch_id` doubles as the `Idempotency-Key`;
   - the registered device ECDSA P-256 key signs the RFC 8785 canonical `{batch_id, device_uuid, sent_at, events}`;
@@ -223,7 +230,58 @@ Requested TTLs are clamped to the contract window (60–3600 s); the CA may retu
 - Upload points: before the first issuance of a connection, after each recorded event, on lock, on exit and during the minute timer. Transport failures use exponential backoff (max 3 attempts); a 413 splits the batch and retries.
 - The CA deduplicates by `batch_id` / `event_id`; successfully uploaded events are removed locally.
 
-## 6. Troubleshooting
+### 5.1 Retention: the 30-day local audit log and the 7-day CA outbox are distinct stores
+
+The architecture's “local audit log 30 days” and “CA audit outbox 7 days / 5000 events / 4 MiB” describe two separate local stores and must not be conflated:
+
+| Store | Purpose/content | Retention and limits | Uploaded? |
+| --- | --- | --- | --- |
+| `%LOCALAPPDATA%\BwSshAgent\audit\audit-YYYYMMDD.jsonl` | Local desktop approval/signing history (including non-CA Bitwarden mode) shown in the in-app Audit page | **30 days** (`AuditLog.RetentionDays`), daily files, cleaned locally | No |
+| `%LOCALAPPDATA%\BwSshAgent\ca\audit-outbox\` | CA-mode pending upload queue, only `REQUEST_RECEIVED`/`CERTIFICATE_ISSUED`/terminal events | **7 days / 5000 events / 4 MiB** (oldest dropped); `rejected.jsonl` 1000 events / 1 MiB | Yes, signed batch upload to the CA |
+
+CA-side retention for approval, LocalGrant/auto-sign and device lifecycle belongs to the CA/WORM (architecture hot 1 year, WORM 7 years); the client outbox is only a 7-day offline buffer and deletes events after upload. Neither local store contains tokens, private keys or plaintext certificates. Check which directory you are inspecting when troubleshooting audit retention.
+
+## 6. Approval inbox, routing and device lifecycle (Windows)
+
+> **Permanent approval ≠ permanent certificate**: remembering an authorization only affects local prompting; it never extends or changes the CA-issued certificate TTL and is not a server-side long-lived grant.
+
+In CA mode, a device with `approval_capable=true` shows an Approvals page in the navigation (configure `approver_token_file` or `approver_token_env` in the manifest). The enrollment response's `client_type` and `approval_capable` are decided only by the CA; local configuration cannot turn a non-GUI or revoked device into an approval device.
+
+### 6.1 Inbox and decisions
+
+- List: `GET /v1/approvals/pending`, following `next_cursor` through every page and refreshing automatically after the server's `poll_after_seconds` (1–60 s); detail `GET /v1/approvals/{request_id}` refreshes the latest `revision`.
+- Detail shows Subject, Initiator, Target, TransportHop, App_Context/Source, principals, the public-key algorithm and SHA-256 fingerprint (never the full public key or private key), risk, revision, expiry, policy and `remembered_authorization` matched/scope, and displays “Permanent approval ≠ permanent certificate”.
+- Decision: `POST /v1/approvals/{request_id}/decision` is gated by a Windows Hello local prompt first. The body always carries `approver.auth_method=WINDOWS_HELLO`, a base64 signature assertion made with the enrolled device key over UTF-8 `request_id + "\n" + decimal(expected_revision) + "\n" + decision`, and `Idempotency-Key`. DENY requires a reason. The client never sends `LOCAL_GRANT`.
+- The short-lived JWT from `approver_token_file`/`approver_token_env` must carry `sub`, `device_uuid`, `amr=WINDOWS_HELLO`, `auth_time`, `aud` and `exp`, TTL ≤ 5 minutes and may bind to the device mTLS certificate fingerprint; it is read fresh for each approval. bwssh never persists or logs it and adds no CA token endpoint. S10 tests use a mock IdP/provider to issue test JWTs; production IdP integration is out of scope for S10.
+- 401 (invalid/expired approver token), 403, 409, 422, timeout and CA-unreachable all produce distinct safe errors that never contain tokens or key material.
+
+### 6.2 Routing, Approval Fallback and Single-Device / two-person rules
+
+- Routing display: shows `approver_device_uuid` and `approval_fallback_at`. When no Approver Device is designated, the UI shows the self-approve default / pending-routing state; otherwise it shows the designated UUID and whether it is this device, without broadcast wording.
+- **15-second fallback window**: by default the CA opens Approval Fallback to other GUI Clients of the same Subject after the designated Approver Device has not responded for 15 seconds (countdown against `approval_fallback_at` aligned via `server_time`). Decisions inside the window are rejected by the CA with 403 and show an explicit routing/fallback error; after the window the UI shows Approval Fallback open and other GUI Clients of the same Subject may approve. Whether fallback is allowed and its actual window are CA policy; the client never allows it locally.
+- **Single-Device Mode and two-person approval**: enforced entirely CA-side; the client neither sends nor parses `required_approvals`/`single_device_mode` (absent from v1.4.0) and only renders server status and errors. 403 (routing, fallback not open/disabled, cross-Subject, no permission, Single-Device/two-person rejection) and 409 (revision conflict/already decided/duplicate approval/Single-Device or two-person conflict) all show clear messages; 409 refreshes the list/detail so the user acts on the latest revision.
+- **Non-GUI / not approval-capable**: a device whose `client_type` is not a GUI Client or whose `approval_capable=false` is refused before any network request with a clear reason; only the CA enrollment result grants approval capability.
+
+### 6.3 Device lifecycle, 60/30-day prompts and event stream (contract v1.4.0)
+
+- The Device page reads `GET /v1/devices/{device_uuid}` and `GET /v1/devices/{device_uuid}/events` with the device token + mTLS; a device token may query only its own device (other devices return 404).
+- Status shows `approval_capable`, `last_seen_at`, `last_approval_at`, `approval_revoked_at`, `revoked_at`/reason, `revision`, and the server-provided no-approval idle threshold (default **60 days** / 5184000 seconds) and no-authentication-activity idle threshold (default **30 days** / 2592000 seconds). v1 has no heartbeat write endpoint; the client cannot forge heartbeats or events.
+- Fallback and prompts: null `last_seen_at`/`last_approval_at` fall back to `created_at` and are marked unknown; exactly reaching a threshold counts as expired; approaching a threshold (within 7 days), revocation or `approval_capable=false` prompts to re-designate an approval device while disabling the approval entry and explaining why. The Approvals page refreshes device status on every poll and after decisions so device revocation or approval-capability revocation disables approval entry immediately.
+- Event history: `DEVICE_ENROLLED` / `DEVICE_REVOKED` / `APPROVAL_CAPABILITY_REVOKED`, a separate stream from certificate `AuditEvent`; read-only, `next_cursor` pagination (`limit` 1–200, default 50, newest first), explicit empty state, and only safe fields are displayed (never tokens/private keys or other sensitive material).
+- Approval/grant audit events are produced only by the CA; the client never fabricates `APPROVAL_*`, device lifecycle events or LocalGrant audit, and Bitwarden mode is unchanged.
+
+## 7. LocalGrant and auto-sign (Windows)
+
+Settings → CA shows the LocalGrant section (the lifetime `LocalGrantMinutes` is adjustable in Settings and saved in `settings.json`). LocalGrant is a client-local remembered authorization; it is not a server-side long-lived grant and never changes certificate TTL or permits offline issuance. **Permanent approval ≠ permanent certificate.**
+
+- Scope is exact and fixed: device UUID + process instance (image path + PID + creation time) + Target UUID + single Principal + requested public-key SHA-256 fingerprint. A hit requires all five components to match exactly; a new process, target, principal or ephemeral key fingerprint is a miss and needs a new grant/approval.
+- TTL is 1–1440 minutes (default 15, maximum 24h); expired grants are rejected locally and prune from the store.
+- The store is one DPAPI (CurrentUser) protected blob (`ca\local-grants.dat`) with no private key or bearer token. A fresh process discards any prior blob, so grants never cross a restart.
+- Lock, screen lock, suspend, logout, reboot, manual revoke and device revocation clear grants immediately. Unlock and resume require a fresh Windows Hello re-authentication; enabling auto-sign additionally requires an explicit secondary confirmation checkbox and Windows Hello re-authentication. Re-authentication is not required for every issuance. After a clear or a failed re-authentication auto-sign stays paused; it never falls back to “permanent approval”.
+- When auto-sign is enabled and re-authenticated, bwssh signs a `local_grant` with the enrolled ECDSA P-256 device key (ASN.1 DER over SHA-256) over the contract canonical payload `grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at` with UTC RFC3339Nano timestamps, and attaches it to `POST /v1/certificates`. There is no artificial `auto_sign` response field: the observable result is `ISSUED` or a Problem/issuance failure.
+- CA audit fields (written only by the CA and observable in CA audit): a verified grant records `APPROVAL_GRANTED` with `Approval_Method=LOCAL_GRANT`, `Approver_Device_UUID`/request Subject, `ApprovedAt`, `Auto_Sign=true`, `Grant_ID`, `Grant_Type=LOCAL_GRANT` and `Local_Grant_Status=VERIFIED`, omitting human-only `Approval_Assertion_Verified`/`Approval_Authenticated_At`; a rejected grant records `ISSUANCE_FAILED` with `Grant_ID`, `Grant_Type=LOCAL_GRANT` and `Local_Grant_Status=REJECTED:<REASON>`, with `Auto_Sign` not true. The CA is the sole approval/grant audit source. bwssh never emits or uploads `LOCAL_GRANT` / `AUTO_SIGN` approval audit events or offline issuance.
+
+## 8. Troubleshooting
 
 | Symptom | Likely cause | Action |
 | --- | --- | --- |
@@ -235,6 +293,13 @@ Requested TTLs are clamped to the contract window (60–3600 s); the CA may retu
 | `does not match the MDM transport hop` | `-J` differs from `transport_hop.match` | fix targets.json or use the provisioned jump alias |
 | `No SSH user and no MDM principal` | no user in the command and no target principal | use `user@host` or add `principals` / `principal_map` |
 | Audit backlog (`pending.jsonl` keeps growing) | CA unreachable, 401/403, sustained 5xx | restore connectivity/re-enroll first; 413 batches split automatically; do not delete `ca-identity.dat` or the signing identity is lost |
+| CA pending events absent from the in-app Audit page, or apparent 30-day vs 7-day retention conflict | Two stores with different purposes: local audit log 30 days; CA outbox 7 days / 5000 events / 4 MiB | inspect `audit\audit-YYYYMMDD.jsonl` and `ca\audit-outbox\pending.jsonl` separately; see §5.1 |
+| Approvals page missing or disabled | `approval_capable=false`, non-GUI Client, no `approver_token_file`/`approver_token_env`, or revoked device | have the CA re-designate an approval device and re-enroll/refresh; never bypass server capability checks locally |
+| Approval returns 401 / token error | approver JWT expired, missing `sub`/`device_uuid`/`amr=WINDOWS_HELLO`/`auth_time`/`aud`/`exp`, TTL >5 minutes, or certificate-fingerprint mismatch | have IdP/MDM provision a fresh short-lived JWT; configure only one of file/env; the client never caches or logs tokens |
+| Approval returns 403 (routing/fallback/Single-Device) or 409 | designated device did not respond and fallback is not open, cross-Subject, Single-Device/two-person rule, stale revision or already decided | follow the `approval_fallback_at` countdown or refresh the latest revision; rules are CA-enforced and the client never overrides them |
+| LocalGrant auto-sign paused/misses | lock/suspend/exit/revocation without re-auth, missing secondary confirmation, any scope field changed (process/target/principal/new public-key fingerprint), or expired | unlock and re-authenticate with Windows Hello in Settings; confirm the exact scope; lock/restart clears the grant file |
+| Device page shows revoked/approaching idle threshold | server 60-day no-approval or 30-day no-authentication-activity threshold, admin revoked `approval_capable`, or device revoked | re-designate an approval device and refresh status; the event stream is read-only and clients cannot write heartbeats |
+| LocalGrant rejected by the CA (`REJECTED:<REASON>`) | CA signature/scope/lifetime/policy rejection; the client fails closed and installs nothing | inspect the CA audit `ISSUANCE_FAILED` `Local_Grant_Status` and reason; fix clock/grant or let the CA administrator act |
 | Certificate denied/expired | approval missing, policy denial, request deadline passed | check the app status and CA audit; `DENIED` / `EXPIRED` install nothing and a retry starts a new request |
 | Signing fails after screen lock | locking destroys ephemeral keys | unlock and reconnect; CA mode never caches private keys |
 
@@ -245,29 +310,35 @@ Diagnostics:
 - On the client, `ssh-add -L` shows the current certificate; `ssh-keygen -L -f <cert.pub>` shows principals, validity and Key ID.
 - To start over: stop bwssh, delete `%LOCALAPPDATA%\BwSshAgent\ca` (old token and outbox included), then have MDM provision a new token. Unuploaded audit events are lost unless they were flushed first.
 
-## 7. Security notes
+## 9. Security notes
 
 - **No TOFU**: TLS trusts only the MDM bundle, pinned by SHA-256; a hostname mismatch fails immediately.
 - **Ephemeral private keys never touch disk**: Ed25519 keys live in process memory only and are zeroed/destroyed on lock, expiry and exit. They never appear in logs, audit records, certificates or caches.
-- **Device private key is DPAPI-protected**: the mTLS PFX, device token and device UUID are stored together in `ca-identity.dat`, decryptable only by the current Windows user. The file itself is ciphertext with no PEM/JSON plaintext.
+- **Device private key is DPAPI-protected**: the mTLS PFX, device token and device UUID are stored together in `ca-identity.dat`, decryptable only by the current Windows user. The file itself is ciphertext with no PEM/JSON plaintext. Approver JWTs, ephemeral private keys and LocalGrant tokens/private keys never land on disk in plaintext or in logs.
+- **LocalGrant storage is DPAPI-protected and process-bound**: `ca\local-grants.dat` is ciphertext, cleared on lock/logout/revocation, and discarded on every restart; grants are bound to the exact device/process/target/principal/public-key fingerprint. Permanent approval ≠ permanent certificate.
+- **Approval/authorization audit comes only from the CA**: the client produces no duplicate or forged `APPROVAL_*` / LocalGrant / auto-sign events; it uploads only its own request/issuance/terminal events and buffers them for 7 days / 5000 events / 4 MiB (separate from the 30-day local desktop audit log).
 - **Least-privilege certificates**: short-lived (default 5 minutes) and scoped to the target principal; they never contain the device UUID and cannot be reused for another target (CA policy + TTL).
 - **Tamper-evident audit**: batches are signed by the registered device key; `key_id` binds them to the device UUID; the local buffer is not a user-queryable audit store.
-- **Fail closed**: pin mismatch, unknown targets, expired tokens, 401/403 and certificate-response mismatches all prevent signing.
+- **Fail closed**: pin mismatch, unknown targets, expired tokens, 401/403, approval 403/409, non-GUI devices and LocalGrant/certificate-response mismatches all prevent signing.
 - **Network**: HTTPS only; redirects, cookies, compression and embedded credentials are rejected; 401/403 are never retried.
 
-## 8. Automated test scope and manual SSH acceptance
+## 10. Automated test scope and manual SSH acceptance
 
 ### Automated (CI)
 
-`tests/BwSshAgent.Core.Tests/CaMockEndToEndTests.cs` is built and run on native Windows x64/arm64 CI runners:
+`tests/BwSshAgent.Core.Tests/CaMockEndToEndTests.cs` (S9) and `CaS10EndToEndTests.cs` (S10) are built and run on native Windows x64/arm64 CI runners, and CI also runs Debug/Release publish; macOS CI is deferred behind manual dispatch.
 
-- starts a loopback `SslStream` HTTPS mock CA with a self-signed root pinned by the client;
-- enroll (without a client certificate) → certificate request/poll (mTLS + Bearer) → install → `AgentService` sign → audit upload;
-- the mock CA independently verifies the audit signature with the **enrollment public key** over RFC 8785 canonical bytes and validates the JSON Schema;
+- starts a loopback `SslStream` HTTPS mock CA with a self-signed root pinned by the client; enroll (without a client certificate) → certificate request/poll (mTLS + Bearer) → install → `AgentService` sign → audit upload;
+- S10 E2E uses a mock IdP/provider to issue short-lived approver JWTs and covers inbox → APPROVE → CA issuance → certificate install → agent sign, plus DENY, timeout and 409 revision/duplicate decisions;
+- routing/15-second Approval Fallback, Single-Device 403/409 errors, and non-GUI / `approval_capable=false` denial;
+- LocalGrant hit/miss (scope/new public-key fingerprint), lock clear, re-authentication after unlock, and CA audit fields `Grant_*`/`Auto_Sign`/`Local_Grant_Status` (including `REJECTED:<REASON>`) generated and validated independently by the mock CA; client-uploaded audit has no approval/grant events, duplicate event IDs or forged fields;
+- device status/event pagination, 60/30-day thresholds and approaching/expired/revoked prompts;
+- audit retention: asserts the local desktop audit log is 30 days and separately asserts the CA outbox defaults 7 days / 5000 events / 4 MiB and oldest-drop behavior;
+- the mock CA independently verifies the audit signature with the **enrollment public key** over RFC 8785 canonical bytes and validates the full contract v1.4.0 schema copy;
 - real `ssh-keygen -s` signs the certificate and `ssh-keygen -L` checks type/principals/validity/Key ID;
 - asserts certificate and agent identity principal/Key ID/Comment contain no device UUID;
-- scans client data directories and logs for ephemeral keys, certificate blobs and plaintext device tokens; the identity file is DPAPI/opaque ciphertext;
-- a bundle with the wrong digest fails before any enrollment request is sent.
+- scans client data directories, LocalGrant storage and logs for ephemeral keys, certificate blobs, plaintext device tokens/tokens and private material; identity/grant files are DPAPI/opaque ciphertext;
+- a bundle with the wrong digest fails before any enrollment request is sent; non-CA (Bitwarden) regression is covered by the full suite.
 
 CI does not start a real `sshd`, so “the server accepts the certificate and the login succeeds” is manual acceptance.
 
@@ -298,6 +369,6 @@ On a test server (performed by a CA administrator):
 
 Revocation, approval and policy live on the CA. bwssh does not cache long-lived certificates or implement a local revocation list.
 
-## 9. Non-CA mode
+## 11. Non-CA mode
 
-Bitwarden remains the default. Key management, approvals, audit and all existing behaviour are unchanged; CA code is only constructed when `Mode=CA`. Switching modes does not migrate vault data. Non-CA regressions are covered by the full suite (`CredentialBackendTests` plus the existing Vault/Agent tests).
+Bitwarden remains the default. Key management, approvals, audit and all existing behaviour are unchanged; the local desktop audit log remains 30 days and does not use the CA outbox. CA code is only constructed when `Mode=CA`. Switching modes does not migrate vault data. Non-CA regressions are covered by the full suite (`CredentialBackendTests`, `BitwardenCredentialProviderTests`, `CredentialProviderTests` plus the existing Vault/Agent tests).

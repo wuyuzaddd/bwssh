@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ApprovalDecisionRequest",
+  "description": "Request body for POST /v1/approvals/{request_id}/decision. Records a human decision plus a Windows Hello/TPM assertion. Remembered authorization is local to bwssh and never alters certificate TTL or CA policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "expected_revision", "approver"],
+  "properties": {
+    "decision": { "$ref": "./common.schema.json#/$defs/ApprovalDecision" },
+    "expected_revision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Revision observed in the pending list/detail. Mismatch returns 409 Conflict."
+    },
+    "reason": { "type": "string", "maxLength": 1024 },
+    "approver": {
+      "type": "object",
+      "title": "ApproverIdentity",
+      "additionalProperties": false,
+      "required": ["account", "device_uuid", "hostname", "ip", "auth_method", "authenticated_at"],
+      "properties": {
+        "account": { "type": "string", "maxLength": 256, "examples": ["CORP\\alice"] },
+        "device_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+        "hostname": { "$ref": "./common.schema.json#/$defs/Hostname" },
+        "ip": { "$ref": "./common.schema.json#/$defs/IpAddress" },
+        "auth_method": {
+          "allOf": [{ "$ref": "./common.schema.json#/$defs/AuthMethod" }],
+          "not": { "const": "LOCAL_GRANT" }
+        },
+        "authenticated_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "assertion": {
+          "type": "string",
+          "description": "Optional base64 WebAuthn / Windows Hello assertion bound to request_id + expected_revision + decision.",
+          "contentEncoding": "base64",
+          "minLength": 16,
+          "maxLength": 32768
+        }
+      }
+    },
+    "remembered_authorization": {
+      "type": "object",
+      "description": "Audit-only record of bwssh's local 'remember this approval' choice. The CA MUST NOT use it to bypass approval or extend certificate validity.",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "scope": {
+          "type": "string",
+          "enum": ["APP_ONLY", "APP_AND_TARGET", "TARGET_ONLY"],
+          "default": "APP_AND_TARGET"
+        },
+        "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 86400, "default": 3600 }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["decision"],
+        "properties": { "decision": { "const": "DENY" } }
+      },
+      "then": { "required": ["reason"], "properties": { "reason": { "minLength": 1 } } }
+    }
+  ],
+  "$defs": {
+    "ApprovalDecisionResponse": {
+      "type": "object",
+      "title": "ApprovalDecisionResponse",
+      "additionalProperties": false,
+      "required": ["request_id", "status", "revision", "decided_at", "certificate_ready"],
+      "properties": {
+        "request_id": { "$ref": "./common.schema.json#/$defs/Uuid" },
+        "status": { "type": "string", "enum": ["APPROVED", "DENIED", "ISSUED"] },
+        "revision": { "type": "integer", "minimum": 0 },
+        "decided_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "decided_by": { "type": "string", "maxLength": 256 },
+        "certificate_ready": {
+          "type": "boolean",
+          "description": "True when signing completed synchronously. False means the CLI must poll."
+        },
+        "poll_after_seconds": { "type": "integer", "minimum": 0, "maximum": 300 }
+      }
+    }
+  }
+}

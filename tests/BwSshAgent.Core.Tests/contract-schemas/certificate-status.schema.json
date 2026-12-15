@@ -1,0 +1,198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CertificateStatusResponse",
+  "description": "Response for GET /v1/certificates/{request_id}. A certificate is returned only when status=ISSUED. Polling after expires_at is not meaningful.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["request_id", "status", "revision", "created_at", "updated_at", "expires_at"],
+  "properties": {
+    "request_id": { "$ref": "./common.schema.json#/$defs/Uuid" },
+    "status": { "$ref": "./common.schema.json#/$defs/RequestStatus" },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic state revision; also exposed as ETag."
+    },
+    "created_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "updated_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "expires_at": {
+      "description": "Approval deadline. After this instant an undecided request becomes EXPIRED.",
+      "$ref": "./common.schema.json#/$defs/Timestamp"
+    },
+    "poll_after_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 300,
+      "description": "Server-suggested delay before the next poll."
+    },
+    "decision": {
+      "anyOf": [
+        { "$ref": "#/$defs/DecisionSummary" },
+        { "type": "null" }
+      ]
+    },
+    "certificate": {
+      "anyOf": [
+        { "$ref": "#/$defs/IssuedCertificate" },
+        { "type": "null" }
+      ]
+    },
+    "failure": {
+      "anyOf": [
+        { "$ref": "#/$defs/IssuanceFailure" },
+        { "type": "null" }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["status"],
+        "properties": { "status": { "const": "ISSUED" } }
+      },
+      "then": {
+        "required": ["certificate"],
+        "properties": {
+          "certificate": { "$ref": "#/$defs/IssuedCertificate" }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["status"],
+        "properties": { "status": { "enum": ["PENDING", "APPROVED"] } }
+      },
+      "then": {
+        "required": ["poll_after_seconds"],
+        "properties": {
+          "certificate": { "type": "null" }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["status"],
+        "properties": { "status": { "const": "FAILED" } }
+      },
+      "then": { "required": ["failure"] }
+    }
+  ],
+  "$defs": {
+    "RequestReceipt": {
+      "type": "object",
+      "title": "RequestReceipt",
+      "description": "202 response returned by POST /v1/certificates.",
+      "additionalProperties": false,
+      "required": ["request_id", "status", "revision", "created_at", "expires_at", "poll_after_seconds", "poll_url"],
+      "properties": {
+        "request_id": { "$ref": "./common.schema.json#/$defs/Uuid" },
+        "status": { "const": "PENDING" },
+        "revision": { "type": "integer", "minimum": 0 },
+        "created_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "expires_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "poll_after_seconds": { "type": "integer", "minimum": 0, "maximum": 300 },
+        "poll_url": {
+          "type": "string",
+          "pattern": "^/v1/certificates/[0-9a-fA-F-]{36}$"
+        }
+      }
+    },
+    "DecisionSummary": {
+      "type": "object",
+      "title": "DecisionSummary",
+      "additionalProperties": false,
+      "required": ["decision", "decided_at"],
+      "properties": {
+        "decision": { "$ref": "./common.schema.json#/$defs/ApprovalDecision" },
+        "decided_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "approver_account": { "type": "string", "maxLength": 256 },
+        "reason": { "type": "string", "maxLength": 1024 }
+      }
+    },
+    "IssuanceFailure": {
+      "type": "object",
+      "title": "IssuanceFailure",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": ["KMS_UNAVAILABLE", "KMS_POLICY_DENIED", "SIGNING_TIMEOUT", "INVALID_PUBLIC_KEY", "INTERNAL_ERROR"]
+        },
+        "message": { "type": "string", "maxLength": 512 },
+        "retryable": { "type": "boolean" }
+      }
+    },
+    "IssuedCertificate": {
+      "type": "object",
+      "title": "IssuedCertificate",
+      "description": "Short-lived OpenSSH user certificate. The KeyID is namespaced by RequestID and never contains a device UUID as a principal.",
+      "additionalProperties": false,
+      "required": [
+        "certificate",
+        "ca_key_id",
+        "serial",
+        "key_id",
+        "principals",
+        "valid_after",
+        "valid_before",
+        "fingerprint_sha256",
+        "certificate_type",
+        "issued_at"
+      ],
+      "properties": {
+        "certificate": {
+          "type": "string",
+          "description": "Single-line OpenSSH certificate (ssh-*-cert-v01@openssh.com ...).",
+          "minLength": 64,
+          "maxLength": 32768,
+          "pattern": "^(ssh-ed25519|ecdsa-sha2-nistp256|sk-ssh-ed25519|sk-ecdsa-sha2-nistp256)-cert-v01@openssh\\.com [A-Za-z0-9+/=]+( [^\\r\\n]{0,255})?$"
+        },
+        "ca_key_id": { "type": "string", "maxLength": 128 },
+        "serial": {
+          "type": "string",
+          "description": "Certificate serial as a decimal string (may exceed 2^53).",
+          "pattern": "^[0-9]{1,40}$"
+        },
+        "key_id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^sshca:[0-9a-fA-F-]{36}$",
+          "examples": ["sshca:6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123"]
+        },
+        "principals": {
+          "type": "array",
+          "items": { "$ref": "./common.schema.json#/$defs/Principal" },
+          "minItems": 1,
+          "maxItems": 16
+        },
+        "valid_after": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "valid_before": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "fingerprint_sha256": { "$ref": "./common.schema.json#/$defs/Sha256Fingerprint" },
+        "certificate_type": { "const": "user" },
+        "certificate_purpose": {
+          "type": "string",
+          "enum": ["STANDARD", "BREAK_GLASS_CACHE"]
+        },
+        "issued_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "extensions": {
+          "type": "object",
+          "description": "Effective OpenSSH extensions/critical options after policy enforcement.",
+          "additionalProperties": false,
+          "properties": {
+            "permit_pty": { "type": "boolean" },
+            "permit_port_forwarding": { "type": "boolean" },
+            "permit_agent_forwarding": { "type": "boolean" },
+            "permit_x11_forwarding": { "type": "boolean" },
+            "force_command": { "type": "string", "maxLength": 1024 },
+            "source_address": {
+              "type": "array",
+              "items": { "type": "string", "maxLength": 64 },
+              "maxItems": 16
+            }
+          }
+        }
+      }
+    }
+  }
+}

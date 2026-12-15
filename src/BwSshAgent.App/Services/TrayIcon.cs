@@ -19,7 +19,10 @@ public sealed class TrayIcon : IDisposable
     private const int WM_RBUTTONUP = 0x0205;
     private const int WM_CONTEXTMENU = 0x007B;
     private const int PBT_APMSUSPEND = 0x0004;
+    private const int PBT_APMRESUMESUSPEND = 0x0007;
+    private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
     private const int WTS_SESSION_LOCK = 0x7;
+    private const int WTS_SESSION_UNLOCK = 0x8;
 
     private const int CmdOpen = 1;
     private const int CmdLock = 2;
@@ -44,7 +47,9 @@ public sealed class TrayIcon : IDisposable
     }
 
     public event Action? SessionLocked;
+    public event Action? SessionUnlocked;
     public event Action? Suspending;
+    public event Action? Resuming;
 
     public void Create()
     {
@@ -164,9 +169,18 @@ public sealed class TrayIcon : IDisposable
             {
                 SessionLocked?.Invoke();
             }
+            else if (msg == WM_WTSSESSION_CHANGE && wParam.ToInt32() == WTS_SESSION_UNLOCK)
+            {
+                SessionUnlocked?.Invoke();
+            }
             else if (msg == WM_POWERBROADCAST && wParam.ToInt32() == PBT_APMSUSPEND)
             {
                 Suspending?.Invoke();
+            }
+            else if (msg == WM_POWERBROADCAST &&
+                     wParam.ToInt32() is PBT_APMRESUMEAUTOMATIC or PBT_APMRESUMESUSPEND)
+            {
+                Resuming?.Invoke();
             }
         }
         catch (Exception ex)

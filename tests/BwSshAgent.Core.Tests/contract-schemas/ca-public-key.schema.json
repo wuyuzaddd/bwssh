@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CAPublicKeyBundle",
+  "description": "Response for GET /v1/ca/public-keys. Clients diff by fingerprint, must keep at least one ACTIVE key, and must remove REVOKED keys immediately.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "bundle_version", "generated_at", "refresh_after_seconds", "keys"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "bundle_version": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonic bundle version; also exposed as ETag."
+    },
+    "generated_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+    "refresh_after_seconds": {
+      "type": "integer",
+      "minimum": 30,
+      "maximum": 3600,
+      "description": "Clients should add random jitter (e.g. +/-20%) before the next refresh."
+    },
+    "keys": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": { "$ref": "#/$defs/CAPublicKey" },
+      "contains": {
+        "type": "object",
+        "required": ["status"],
+        "properties": { "status": { "const": "ACTIVE" } }
+      },
+      "minContains": 1,
+      "description": "A bundle must always contain at least one ACTIVE key so sshd never ends up with an empty trust set."
+    },
+    "revocation": {
+      "anyOf": [
+        { "$ref": "#/$defs/RevocationInfo" },
+        { "type": "null" }
+      ]
+    }
+  },
+  "$defs": {
+    "CAPublicKey": {
+      "type": "object",
+      "title": "CAPublicKey",
+      "additionalProperties": false,
+      "required": ["key_id", "algorithm", "public_key", "fingerprint_sha256", "status", "not_before"],
+      "properties": {
+        "key_id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$",
+          "examples": ["ca-2026-01"]
+        },
+        "algorithm": {
+          "type": "string",
+          "enum": ["ssh-ed25519", "ecdsa-sha2-nistp256", "sk-ssh-ed25519@openssh.com"]
+        },
+        "public_key": { "$ref": "./common.schema.json#/$defs/PublicKey" },
+        "fingerprint_sha256": { "$ref": "./common.schema.json#/$defs/Sha256Fingerprint" },
+        "status": { "$ref": "./common.schema.json#/$defs/CAKeyStatus" },
+        "not_before": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "not_after": {
+          "anyOf": [
+            { "$ref": "./common.schema.json#/$defs/Timestamp" },
+            { "type": "null" }
+          ]
+        },
+        "grace_period_ends_at": {
+          "anyOf": [
+            { "$ref": "./common.schema.json#/$defs/Timestamp" },
+            { "type": "null" }
+          ],
+          "description": "For DEPRECATED keys: stop trusting at this instant. Must be >= deprecation time + max certificate TTL + clock skew."
+        },
+        "deprecated_at": {
+          "anyOf": [
+            { "$ref": "./common.schema.json#/$defs/Timestamp" },
+            { "type": "null" }
+          ]
+        },
+        "revoked_at": {
+          "anyOf": [
+            { "$ref": "./common.schema.json#/$defs/Timestamp" },
+            { "type": "null" }
+          ]
+        },
+        "revocation_reason": {
+          "anyOf": [
+            { "type": "string", "maxLength": 512 },
+            { "type": "null" }
+          ]
+        },
+        "replaced_by_key_id": {
+          "anyOf": [
+            { "type": "string", "maxLength": 128 },
+            { "type": "null" }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["status"],
+            "properties": { "status": { "const": "DEPRECATED" } }
+          },
+          "then": {
+            "required": ["deprecated_at", "grace_period_ends_at", "replaced_by_key_id"]
+          }
+        },
+        {
+          "if": {
+            "required": ["status"],
+            "properties": { "status": { "const": "REVOKED" } }
+          },
+          "then": {
+            "required": ["revoked_at", "revocation_reason"]
+          }
+        }
+      ]
+    },
+    "RevocationInfo": {
+      "type": "object",
+      "title": "RevocationInfo",
+      "additionalProperties": false,
+      "required": ["krl_available", "krl_url", "krl_version", "krl_generated_at", "krl_refresh_after_seconds"],
+      "properties": {
+        "krl_available": { "type": "boolean" },
+        "krl_url": {
+          "type": "string",
+          "pattern": "^/v1/revocations/krl$"
+        },
+        "krl_version": { "type": "integer", "minimum": 0 },
+        "krl_generated_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "krl_refresh_after_seconds": { "type": "integer", "minimum": 30, "maximum": 3600 }
+      }
+    }
+  }
+}

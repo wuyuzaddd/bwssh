@@ -177,10 +177,13 @@ bwssh can also act as an SSH certificate client for an enterprise CA: MDM provis
 
 - The ephemeral Ed25519 private key stays in memory; the mTLS device key and device token are stored only as DPAPI ciphertext.
 - Certificate principals, Key ID and Comment never contain the device UUID.
-- Issuance/denial/timeout events go to a local audit outbox that is signed and uploaded in batches.
+- **Approval inbox and routing**: a Windows GUI device with `approval_capable=true` can fetch pending approvals, inspect Subject/Target/risk/public-key fingerprint, and submit APPROVE/DENY after local Windows Hello verification; it shows `approver_device_uuid` and the 15-second Approval Fallback countdown. Single-Device/two-person rules and 403/409 are CA-enforced; non-GUI devices cannot approve. **Permanent approval ≠ permanent certificate**: remembering an authorization never extends certificate lifetime.
+- **LocalGrant / auto-sign**: exact scope of device + process instance + target + principal + public-key fingerprint, 1–1440 minutes (default 15, max 24h); lock, exit, restart or revocation clears grants, and unlock/resume requires Windows Hello re-authentication. It never changes certificate TTL or permits offline issuance.
+- **Device lifecycle**: the Device page shows `approval_capable`, recent approval/authentication activity and server-provided 60-day/30-day idle thresholds; approaching/exceeding thresholds or revocation prompts to re-designate an approval device, with a read-only event history.
+- Client issuance/denial/timeout events go to the CA audit outbox (7 days / 5000 events / 4 MiB) and are signed and uploaded in batches; approval/grant audit comes only from the CA. The local desktop audit log remains 30 days and is a separate store.
 - The default Bitwarden mode is unchanged; CA mode is available in the Windows app.
 
-See [CA mode configuration and operations](docs/ca-mode.en.md) for the manifest, `targets.json`, certificate lifecycle, audit upload and troubleshooting. The full documentation index is in [docs](docs/README.md).
+See [CA mode configuration and operations](docs/ca-mode.en.md) for the manifest, `targets.json`, certificate lifecycle, approval/LocalGrant, device lifecycle, audit retention, troubleshooting and acceptance. The full documentation index is in [docs](docs/README.md).
 
 ## Notes
 

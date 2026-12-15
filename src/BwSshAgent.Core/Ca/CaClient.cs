@@ -214,6 +214,255 @@ public sealed class CaClient : IDisposable
         return new CaPollResult(status, reply.ETag);
     }
 
+    /// <summary>GET /v1/approvals/pending with approver token + mTLS; cursor/limit are validated locally.</summary>
+    public Task<CaPendingApprovalList> ListPendingApprovalsAsync(
+        string approverToken,
+        CancellationToken ct) =>
+        ListPendingApprovalsAsync(approverToken, null, 50, ct);
+
+    public async Task<CaPendingApprovalList> ListPendingApprovalsAsync(
+        string approverToken,
+        string? cursor,
+        int limit,
+        CancellationToken ct,
+        string? targetUuid = null,
+        string? appContext = null,
+        string? connectionMode = null,
+        string? riskLevel = null)
+    {
+        var token = Authorization(approverToken);
+        if (limit is < 1 or > 100)
+        {
+            throw new CaValidationException("limit must be between 1 and 100.");
+        }
+        if (cursor is { Length: > 512 })
+        {
+            throw new CaValidationException("cursor must be at most 512 characters.");
+        }
+        var query = new List<string> { "limit=" + limit };
+        void Add(string name, string? value)
+        {
+            if (!string.IsNullOrEmpty(value)) query.Add(name + "=" + Uri.EscapeDataString(value));
+        }
+        Add("cursor", cursor);
+        Add("target_uuid", targetUuid);
+        Add("app_context", appContext);
+        Add("connection_mode", connectionMode);
+        Add("risk_level", riskLevel);
+        var path = "v1/approvals/pending?" + string.Join('&', query);
+        try
+        {
+            var reply = await SendAsync(
+                () => GetRequest(path, token),
+                "pending approvals",
+                ct);
+            var list = DeserializeApproval<CaPendingApprovalList>(reply, "pending approval list");
+            CaApprovalValidation.ValidateList(list);
+            return list;
+        }
+        catch (CaAuthenticationException ex)
+        {
+            throw ApprovalAuthorization(ex);
+        }
+        catch (CaProblemException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
+        {
+            throw new CaApprovalConflictException(ex.Problem,
+                "The approval request changed (409 Conflict). Refresh the inbox.");
+        }
+        catch (CaProblemException ex)
+        {
+            throw ApprovalProblem(ex);
+        }
+        catch (CaTransientException ex)
+        {
+            throw ApprovalTransient(ex);
+        }
+    }
+
+    /// <summary>GET /v1/approvals/{request_id} with approver token + mTLS.</summary>
+    public async Task<CaPendingApproval> GetPendingApprovalAsync(
+        string requestId,
+        string approverToken,
+        CancellationToken ct)
+    {
+        RequireUuid(requestId, "request_id");
+        var token = Authorization(approverToken);
+        try
+        {
+            var reply = await SendAsync(
+                () => GetRequest($"v1/approvals/{requestId}", token),
+                "pending approval detail",
+                ct);
+            var detail = DeserializeApproval<CaPendingApproval>(reply, "pending approval detail");
+            CaApprovalValidation.ValidatePending(detail);
+            if (!string.Equals(detail.RequestId, requestId, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new CaProtocolException("Approval detail request_id does not match the requested id.");
+            }
+            return detail;
+        }
+        catch (CaAuthenticationException ex)
+        {
+            throw ApprovalAuthorization(ex);
+        }
+        catch (CaProblemException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
+        {
+            throw new CaApprovalConflictException(ex.Problem,
+                "The approval request is no longer pending (409 Conflict). Refreshing the inbox.");
+        }
+        catch (CaProblemException ex)
+        {
+            throw ApprovalProblem(ex);
+        }
+        catch (CaTransientException ex)
+        {
+            throw ApprovalTransient(ex);
+        }
+    }
+
+    /// <summary>POST /v1/approvals/{request_id}/decision with approver token + mTLS and Idempotency-Key.</summary>
+    public async Task<CaApprovalDecisionResponse> DecideApprovalAsync(
+        string requestId,
+        CaApprovalDecisionRequest request,
+        string approverToken,
+        string idempotencyKey,
+        CancellationToken ct)
+    {
+        RequireUuid(requestId, "request_id");
+        var token = Authorization(approverToken);
+        var key = Idempotency(idempotencyKey);
+        CaApprovalValidation.ValidateDecisionRequest(request);
+        var bytes = Serialize(request, "approval decision");
+        try
+        {
+            var reply = await SendAsync(
+                () => JsonRequest(
+                    HttpMethod.Post,
+                    $"v1/approvals/{requestId}/decision",
+                    bytes,
+                    token,
+                    key),
+                "approval decision",
+                ct);
+            var response = DeserializeApproval<CaApprovalDecisionResponse>(reply, "approval decision response");
+            CaApprovalValidation.ValidateDecisionResponse(response, requestId);
+            return response;
+        }
+        catch (CaAuthenticationException ex)
+        {
+            throw ApprovalAuthorization(ex);
+        }
+        catch (CaProblemException ex) when (ex.StatusCode == HttpStatusCode.Conflict)
+        {
+            throw new CaApprovalConflictException(ex.Problem,
+                "The approval request changed (409 Conflict). Refresh and review the current revision.");
+        }
+        catch (CaProblemException ex)
+        {
+            throw ApprovalProblem(ex);
+        }
+        catch (CaTransientException ex)
+        {
+            throw ApprovalTransient(ex);
+        }
+    }
+
+    /// <summary>GET /v1/devices/{device_uuid} with device token + mTLS (client must be bound to the device cert).</summary>
+    public async Task<CaDeviceStatus> GetDeviceStatusAsync(
+        string deviceUuid,
+        string deviceToken,
+        CancellationToken ct)
+    {
+        RequireUuid(deviceUuid, "device_uuid");
+        var token = Authorization(deviceToken);
+        var reply = await SendAsync(
+            () => GetRequest($"v1/devices/{deviceUuid}", token),
+            "device status",
+            ct);
+        var status = DeserializeLifecycle<CaDeviceStatus>(reply, "device status");
+        CaDeviceLifecycleValidation.ValidateStatus(status);
+        if (!string.Equals(status.DeviceUuid, deviceUuid, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new CaProtocolException("Device status device_uuid does not match the requested device.");
+        }
+        return status;
+    }
+
+    /// <summary>GET /v1/devices/{device_uuid}/events with device token + mTLS and cursor pagination.</summary>
+    public async Task<CaDeviceLifecycleEventPage> ListDeviceEventsAsync(
+        string deviceUuid,
+        string deviceToken,
+        string? cursor,
+        int limit,
+        CancellationToken ct)
+    {
+        RequireUuid(deviceUuid, "device_uuid");
+        var token = Authorization(deviceToken);
+        if (limit is < CaDeviceLifecycleValidation.MinLimit or > CaDeviceLifecycleValidation.MaxLimit)
+        {
+            throw new CaValidationException("limit must be between 1 and 200.");
+        }
+        if (cursor is { Length: > 512 })
+        {
+            throw new CaValidationException("cursor must be at most 512 characters.");
+        }
+        var query = new List<string> { "limit=" + limit };
+        if (!string.IsNullOrEmpty(cursor))
+        {
+            query.Add("cursor=" + Uri.EscapeDataString(cursor));
+        }
+        var path = $"v1/devices/{deviceUuid}/events?" + string.Join('&', query);
+        var reply = await SendAsync(
+            () => GetRequest(path, token),
+            "device lifecycle events",
+            ct);
+        var page = DeserializeLifecycle<CaDeviceLifecycleEventPage>(reply, "device lifecycle event list");
+        CaDeviceLifecycleValidation.ValidateEventPage(page, deviceUuid);
+        return page;
+    }
+
+    private static HttpRequestMessage GetRequest(string path, string approverToken)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", approverToken);
+        request.Headers.TryAddWithoutValidation("X-Request-ID", Guid.NewGuid().ToString("N"));
+        return request;
+    }
+
+    private static CaApprovalAuthorizationException ApprovalAuthorization(CaAuthenticationException ex)
+    {
+        var problem = ex.Problem;
+        var message = ex.StatusCode == HttpStatusCode.Unauthorized
+            ? "The approver token was rejected or expired (401 Unauthorized). Obtain a fresh short-lived token."
+            : "Approval is not permitted (403 Forbidden): " + (problem?.Describe() ?? "no permission.");
+        return new CaApprovalAuthorizationException(ex.StatusCode, problem, message);
+    }
+
+    private static CaApprovalException ApprovalProblem(CaProblemException ex)
+    {
+        var prefix = ex.StatusCode switch
+        {
+            HttpStatusCode.Forbidden => "Approval is not permitted (403 Forbidden): ",
+            HttpStatusCode.NotFound => "The approval request was not found (404): ",
+            HttpStatusCode.Gone => "The approval request expired (410 Gone): ",
+            HttpStatusCode.UnprocessableEntity => "The approval decision was rejected (422): ",
+            HttpStatusCode.BadRequest => "The approval request was malformed (400): ",
+            _ => $"The CA rejected the approval request ({(int)ex.StatusCode}): ",
+        };
+        return new CaApprovalException(prefix + ex.Problem.Describe(), ex.Problem, ex.StatusCode, ex);
+    }
+
+    private static CaException ApprovalTransient(CaTransientException ex)
+    {
+        if (ex.InnerException is OperationCanceledException or TimeoutException ||
+            ex.Message.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+        {
+            return new CaApprovalTimeoutException(
+                "The approval request timed out or the CA was unreachable. Refresh and try again.", ex);
+        }
+        return ex;
+    }
+
     private async Task<CaReply> SendAsync(
         Func<HttpRequestMessage> requestFactory,
         string operation,
@@ -366,6 +615,32 @@ public sealed class CaClient : IDisposable
         }
     }
 
+    private static T DeserializeApproval<T>(CaReply reply, string what)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(reply.Body, CaApprovalJson.Options)
+                   ?? throw new CaProtocolException($"CA returned an empty {what}.");
+        }
+        catch (JsonException ex)
+        {
+            throw new CaProtocolException($"CA returned a malformed {what}.", ex);
+        }
+    }
+
+    private static T DeserializeLifecycle<T>(CaReply reply, string what)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(reply.Body, CaDeviceLifecycleJson.Options)
+                   ?? throw new CaProtocolException($"CA returned an empty {what}.");
+        }
+        catch (JsonException ex)
+        {
+            throw new CaProtocolException($"CA returned a malformed {what}.", ex);
+        }
+    }
+
     private static bool IsKnownStatus(string status) => status is
         CaRequestStatus.Pending or CaRequestStatus.Approved or CaRequestStatus.Issued or
         CaRequestStatus.Denied or CaRequestStatus.Expired or CaRequestStatus.Cancelled or
@@ -463,6 +738,10 @@ public sealed class CaClient : IDisposable
              audit.TransportHopSessionId != null))
         {
             throw new CaValidationException("DIRECT must not carry transport hop fields.");
+        }
+        if (request.LocalGrant != null)
+        {
+            CaLocalGrantRules.ValidateForRequest(request.LocalGrant, request);
         }
     }
 

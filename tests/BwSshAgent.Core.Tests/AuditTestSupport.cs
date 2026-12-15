@@ -56,7 +56,10 @@ internal static class AuditTestSupport
 
 
     /// <summary>Builds a self-contained enrolled identity without the fake CA or ssh-keygen.</summary>
-    public static CaDeviceIdentity Identity(string? deviceUuid = null)
+    public static CaDeviceIdentity Identity(
+        string? deviceUuid = null,
+        string clientType = "WINDOWS_GUI",
+        bool approvalCapable = true)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=bwssh-device", key, HashAlgorithmName.SHA256);
@@ -68,10 +71,10 @@ internal static class AuditTestSupport
             DeviceUuid = uuid,
             Hostname = "win-alice-01",
             Platform = "WINDOWS",
-            ClientType = "WINDOWS_GUI",
+            ClientType = clientType,
             SubjectUuid = CaTestData.SubjectUuid,
             SubjectAccount = "alice@corp.example.com",
-            ApprovalCapable = true,
+            ApprovalCapable = approvalCapable,
             DeviceToken = "device-" + Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"),
             TokenExpiresAt = DateTimeOffset.UtcNow.AddHours(8),
             RegisteredAt = DateTimeOffset.UtcNow,
@@ -129,6 +132,10 @@ internal static class AuditSchema
     private static readonly JsonSchema EventSchema = Schemas["audit-event.schema.json"];
     private static readonly JsonSchema BatchSchema = Schemas["audit-batch.schema.json"];
     private static readonly JsonSchema ContextSchema = Schemas["audit-context.schema.json"];
+    private static readonly JsonSchema CertificateRequestSchema = Schemas["certificate-request.schema.json"];
+    private static readonly JsonSchema LocalGrantSchema = Schemas["local-grant.schema.json"];
+    private static readonly JsonSchema DeviceStatusSchema = Schemas["device-status.schema.json"];
+    private static readonly JsonSchema DeviceLifecycleEventSchema = Schemas["device-lifecycle-event.schema.json"];
 
     private static Dictionary<string, JsonSchema> LoadAll()
     {
@@ -159,6 +166,20 @@ internal static class AuditSchema
 
     public static void ValidateContext(CaAuditContext context) =>
         Validate(ContextSchema, JsonNode.Parse(Serialize(context))!, "AuditContext");
+
+    public static void ValidateCertificateRequest(CaCertificateRequestBody request, System.Text.Json.JsonSerializerOptions options) =>
+        Validate(CertificateRequestSchema, JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(request, options))!,
+            "CertificateRequest");
+
+    public static void ValidateLocalGrant(CaLocalGrant grant, System.Text.Json.JsonSerializerOptions options) =>
+        Validate(LocalGrantSchema, JsonNode.Parse(System.Text.Json.JsonSerializer.Serialize(grant, options))!,
+            "LocalGrant");
+
+    public static void ValidateDeviceStatus(CaDeviceStatus status) =>
+        Validate(DeviceStatusSchema, JsonNode.Parse(Serialize(status))!, "DeviceStatus");
+
+    public static void ValidateDeviceLifecycleEvent(CaDeviceLifecycleEvent evt) =>
+        Validate(DeviceLifecycleEventSchema, JsonNode.Parse(Serialize(evt))!, "DeviceLifecycleEvent");
 
     public static string Serialize<T>(T value) =>
         System.Text.Json.JsonSerializer.Serialize(value, CaAuditJson.Options);

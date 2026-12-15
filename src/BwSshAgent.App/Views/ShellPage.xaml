@@ -8,6 +8,16 @@
                     OpenPaneLength="200" SelectionChanged="OnSelectionChanged">
         <NavigationView.MenuItems>
             <NavigationViewItem Content="{l:T Zh='SSH 密钥', En='SSH keys'}" Tag="keys" Icon="Permissions" />
+            <NavigationViewItem x:Name="ApprovalsNav" Content="{l:T Zh='审批', En='Approvals'}" Tag="approvals" Visibility="Collapsed">
+                <NavigationViewItem.Icon>
+                    <FontIcon Glyph="&#xE73E;" />
+                </NavigationViewItem.Icon>
+            </NavigationViewItem>
+            <NavigationViewItem x:Name="DeviceNav" Content="{l:T Zh='设备状态', En='Device'}" Tag="device" Visibility="Collapsed">
+                <NavigationViewItem.Icon>
+                    <FontIcon Glyph="&#xE7F8;" />
+                </NavigationViewItem.Icon>
+            </NavigationViewItem>
             <NavigationViewItem Content="{l:T Zh='审计日志', En='Audit log'}" Tag="audit">
                 <NavigationViewItem.Icon>
                     <FontIcon Glyph="&#xE81C;" />

@@ -48,6 +48,39 @@ internal sealed class MutableTimeProvider : TimeProvider
     public void Advance(TimeSpan delta) => _now += delta;
 }
 
+/// <summary>
+/// Injectable LocalGrant store delete callback that fails while armed, so fail-closed clear paths
+/// can be tested deterministically without depending on file permissions (which root bypasses).
+/// </summary>
+internal sealed class CaDeleteBlock
+{
+    private int _failing;
+
+    public void Delete(string path)
+    {
+        if (Volatile.Read(ref _failing) != 0)
+        {
+            throw new IOException("Simulated LocalGrant store delete failure.");
+        }
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>Arms the callback to fail until the returned scope is disposed.</summary>
+    public IDisposable Block()
+    {
+        Volatile.Write(ref _failing, 1);
+        return new Scope(this);
+    }
+
+    private sealed class Scope(CaDeleteBlock owner) : IDisposable
+    {
+        public void Dispose() => Volatile.Write(ref owner._failing, 0);
+    }
+}
+
 /// <summary>AES-GCM protector so store logic can be tested without the DPAPI service.</summary>
 internal sealed class TestSecretProtector : ISecretProtector
 {

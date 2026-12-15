@@ -82,6 +82,9 @@ public sealed class AppSettings
     public PromptMode PromptMode { get; set; } = PromptMode.Always;
     public ApprovalUi ApprovalUi { get; set; } = ApprovalUi.Toast;
     public int GrantMinutes { get; set; } = 15;
+
+    /// <summary>LocalGrant/auto-sign TTL in minutes: 1-1440, default 15, maximum 24h.</summary>
+    public int LocalGrantMinutes { get; set; } = 15;
     public int ApprovalTimeoutSeconds { get; set; } = 60;
     public int LockAfterIdleMinutes { get; set; }
     public bool LockOnSystemLock { get; set; }
@@ -158,6 +161,7 @@ public sealed class AppSettings
     private void Clamp()
     {
         GrantMinutes = Math.Clamp(GrantMinutes, 1, 24 * 60);
+        LocalGrantMinutes = Math.Clamp(LocalGrantMinutes, 1, 24 * 60);
         ApprovalTimeoutSeconds = Math.Clamp(ApprovalTimeoutSeconds, 15, 300);
         LockAfterIdleMinutes = Math.Clamp(LockAfterIdleMinutes, 0, 24 * 60);
         SyncIntervalMinutes = Math.Clamp(SyncIntervalMinutes, 0, 24 * 60);
