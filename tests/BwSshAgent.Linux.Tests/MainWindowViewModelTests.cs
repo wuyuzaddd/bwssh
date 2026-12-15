@@ -328,6 +328,64 @@ public sealed class MainWindowViewModelTests
         Assert.Contains("approval_capable=false", vm.ApprovalDisabledReasonText);
     }
 
+    [Theory]
+    [InlineData(false, null, false)]
+    [InlineData(false, "policy disabled", false)]
+    [InlineData(true, "stale reason", true)]
+    [InlineData(null, null, true)]
+    [InlineData(null, "disabled by server", false)]
+    public async Task RefreshAsync_honors_nullable_approval_enabled_three_state_semantics(
+        bool? approvalEnabled,
+        string? reason,
+        bool expectedEnabled)
+    {
+        var status = TestJson.DeviceStatusJson(
+            approvalCapable: true,
+            approvalEnabled: approvalEnabled,
+            approvalDisabledReason: reason);
+        await using var daemon = HealthyDaemon((method, _) =>
+            method == "device.status" ? FakeReply.Result(status) : null);
+        var vm = CreateViewModel(daemon);
+
+        await vm.RefreshAsync(TestContext.Current.CancellationToken);
+
+        Assert.Equal(expectedEnabled, vm.Approval.ApprovalEntryEnabled);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_allows_missing_approval_enabled_field_without_reason()
+    {
+        var status = TestJson.DeviceStatusJson(
+            approvalCapable: true,
+            approvalDisabledReason: null,
+            omitApprovalEnabled: true);
+        await using var daemon = HealthyDaemon((method, _) =>
+            method == "device.status" ? FakeReply.Result(status) : null);
+        var vm = CreateViewModel(daemon);
+
+        await vm.RefreshAsync(TestContext.Current.CancellationToken);
+
+        Assert.True(vm.Approval.ApprovalEntryEnabled);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_disables_approval_when_explicit_false_has_no_reason_and_sends_no_approval_rpc()
+    {
+        var status = TestJson.DeviceStatusJson(
+            approvalCapable: true,
+            approvalEnabled: false,
+            approvalDisabledReason: null);
+        await using var daemon = HealthyDaemon((method, _) =>
+            method == "device.status" ? FakeReply.Result(status) : null);
+        var vm = CreateViewModel(daemon);
+
+        await vm.RefreshAsync(TestContext.Current.CancellationToken);
+
+        Assert.False(vm.Approval.ApprovalEntryEnabled);
+        Assert.Contains("approval_enabled=false", vm.Approval.ApprovalEntryExplanation);
+        Assert.DoesNotContain(daemon.Requests, r => r.Method == "approval.pending");
+    }
+
     [Fact]
     public async Task Source_does_not_reference_device_secret_or_token_storage()
     {

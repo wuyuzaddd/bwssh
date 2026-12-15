@@ -1,6 +1,4 @@
-using System.ComponentModel;
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using BwSshAgent.Linux.Models;
 using BwSshAgent.Linux.Rpc;
 using BwSshAgent.Linux.Services;
@@ -13,7 +11,7 @@ namespace BwSshAgent.Linux.ViewModels;
 /// files, mTLS keys or bearer tokens. Approval decisions and LocalGrant
 /// management go through the daemon RPC and PAM re-authentication.
 /// </summary>
-public sealed class MainWindowViewModel : INotifyPropertyChanged
+public sealed class MainWindowViewModel : ViewModelBase
 {
     private const string EmptyValue = "—";
 
@@ -53,19 +51,20 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         string? osUserName = null,
         Func<DateTimeOffset>? utcNow = null,
         IPasswordPrompt? passwordPrompt = null,
-        INotificationSink? notifications = null)
+        INotificationSink? notifications = null,
+        IUiDispatcher? uiDispatcher = null)
+        : base(uiDispatcher)
     {
         _client = client;
         _osUserName = string.IsNullOrWhiteSpace(osUserName) ? "unknown" : osUserName;
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         _notifications = notifications;
         _osUserText = $"{_osUserName} (uid unknown)";
-        Approval = new ApprovalViewModel(client, passwordPrompt ?? new CancellingPasswordPrompt(), notifications);
-        LocalGrants = new LocalGrantViewModel(client, passwordPrompt ?? new CancellingPasswordPrompt(), notifications, _utcNow);
-        DeviceEvents = new DeviceEventsViewModel(client);
+        var prompt = passwordPrompt ?? new CancellingPasswordPrompt();
+        Approval = new ApprovalViewModel(client, prompt, notifications, Ui);
+        LocalGrants = new LocalGrantViewModel(client, prompt, notifications, _utcNow, Ui);
+        DeviceEvents = new DeviceEventsViewModel(client, Ui);
     }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
 
     public ApprovalViewModel Approval { get; }
     public LocalGrantViewModel LocalGrants { get; }
@@ -219,10 +218,10 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
 
     public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
-        IsLoading = true;
+        await Ui.InvokeAsync(() => IsLoading = true).ConfigureAwait(false);
         try
         {
-            ResetForRefresh();
+            await Ui.InvokeAsync(ResetForRefresh).ConfigureAwait(false);
 
             DaemonStatus daemon;
             try
@@ -232,22 +231,31 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
             }
             catch (DaemonRpcException ex)
             {
-                ShowDaemonUnavailable(ex);
-                LastRefreshedText = FormatTimestamp(_utcNow());
+                var refreshedAt = FormatTimestamp(_utcNow());
+                await Ui.InvokeAsync(() =>
+                {
+                    ShowDaemonUnavailable(ex);
+                    LastRefreshedText = refreshedAt;
+                }).ConfigureAwait(false);
                 return;
             }
 
-            OsUserText = $"{_osUserName} (uid {daemon.Uid})";
-            DaemonStateText = "Running";
-            DaemonDetailText =
-                $"{daemon.Version} · contract {daemon.ContractVersion} · pid {daemon.Pid} · socket {daemon.Socket}" +
-                $"\nconfig: {daemon.ConfigPath}" +
-                $"\nstate: {daemon.StateDir}";
-            ContractWarningText = CheckContractCompatibility(daemon.ContractVersion);
+            var contractWarning = CheckContractCompatibility(daemon.ContractVersion);
+            await Ui.InvokeAsync(() =>
+            {
+                OsUserText = $"{_osUserName} (uid {daemon.Uid})";
+                DaemonStateText = "Running";
+                DaemonDetailText =
+                    $"{daemon.Version} · contract {daemon.ContractVersion} · pid {daemon.Pid} · socket {daemon.Socket}" +
+                    $"\nconfig: {daemon.ConfigPath}" +
+                    $"\nstate: {daemon.StateDir}";
+                ContractWarningText = contractWarning;
+            }).ConfigureAwait(false);
 
             await LoadDeviceAsync(cancellationToken).ConfigureAwait(false);
 
-            var deviceRegistered = DeviceStateText == "Registered";
+            var deviceRegistered = false;
+            await Ui.InvokeAsync(() => deviceRegistered = DeviceStateText == "Registered").ConfigureAwait(false);
             var approvalTask = Approval.ApprovalEntryEnabled
                 ? Approval.RefreshPendingAsync(cancellationToken)
                 : Task.FromResult(false);
@@ -260,12 +268,37 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
                 approvalTask,
                 LocalGrants.RefreshAsync(cancellationToken)).ConfigureAwait(false);
 
-            LastRefreshedText = FormatTimestamp(_utcNow());
+            await Ui.InvokeAsync(() => LastRefreshedText = FormatTimestamp(_utcNow())).ConfigureAwait(false);
         }
         finally
         {
-            IsLoading = false;
+            await Ui.InvokeAsync(() => IsLoading = false).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// One auto-refresh tick: device.status + (when registered) localgrant.status.
+    /// Returns false on daemon/RPC failure so the poller can apply backoff.
+    /// </summary>
+    public async Task<bool> PollLiveStateAsync(CancellationToken cancellationToken = default)
+    {
+        var deviceOk = await LoadDeviceAsync(cancellationToken).ConfigureAwait(false);
+        if (!deviceOk)
+        {
+            return false;
+        }
+        var registered = false;
+        await Ui.InvokeAsync(() => registered = DeviceStateText == "Registered").ConfigureAwait(false);
+        if (!registered)
+        {
+            return true;
+        }
+        var grantsOk = await LocalGrants.PollStatusAsync(cancellationToken).ConfigureAwait(false);
+        if (grantsOk)
+        {
+            await Ui.InvokeAsync(() => LastRefreshedText = FormatTimestamp(_utcNow())).ConfigureAwait(false);
+        }
+        return grantsOk;
     }
 
     /// <summary>One background poll tick for the approval inbox.</summary>
@@ -298,20 +331,9 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
 
     private void ShowDaemonUnavailable(DaemonRpcException ex)
     {
-        var transportDown = ex.Kind is DaemonErrorKind.ConnectionFailed or DaemonErrorKind.Timeout or DaemonErrorKind.Disconnected;
+        var transportDown = RpcErrorMapper.IsTransportFailure(ex);
         DaemonStateText = transportDown ? "Unavailable" : "Error";
-        DaemonDetailText = ex.Kind switch
-        {
-            DaemonErrorKind.ConnectionFailed =>
-                $"Daemon unavailable: {ex.Message}. Start it with: systemctl --user start ssh-ca-daemon.service",
-            DaemonErrorKind.Timeout =>
-                $"Daemon timed out: {ex.Message}. Check: systemctl --user status ssh-ca-daemon.service",
-            DaemonErrorKind.Disconnected =>
-                $"Daemon disconnected: {ex.Message}. Check: systemctl --user status ssh-ca-daemon.service",
-            DaemonErrorKind.Configuration =>
-                $"Configuration error: {ex.Message}",
-            _ => DescribeRpcFailure("Daemon", ex),
-        };
+        DaemonDetailText = RpcErrorMapper.DescribeDaemonUnavailable(ex);
         DeviceStateText = transportDown ? "Unavailable" : "Error";
         ResetDeviceFields();
         TrustStateText = transportDown ? "Unavailable" : "Error";
@@ -330,55 +352,68 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         }
     }
 
-    private async Task LoadDeviceAsync(CancellationToken cancellationToken)
+    private async Task<bool> LoadDeviceAsync(CancellationToken cancellationToken)
     {
         try
         {
             var status = await _client.CallAsync<DeviceStatus>("device.status", null, cancellationToken)
                 .ConfigureAwait(false);
-            DeviceStateText = "Registered";
-            DeviceErrorText = "";
-            DeviceHintText = "";
-            SubjectText = string.IsNullOrWhiteSpace(status.SubjectAccount)
-                ? status.SubjectUuid
-                : $"{status.SubjectAccount} ({status.SubjectUuid})";
-            DeviceUuidText = ValueOrEmpty(status.DeviceUuid);
-            ApprovalCapableText = status.ApprovalCapable ? "Yes" : "No";
-            HostnameText = ValueOrEmpty(status.Hostname);
-            LastSeenText = FormatTimestamp(status.LastSeenAt);
-            LastApprovalText = FormatTimestamp(status.LastApprovalAt);
-            ApprovalIdleStatusText = FormatAssessment(status.ApprovalIdle);
-            ActivityIdleStatusText = FormatAssessment(status.ActivityIdle);
-            ApprovalDisabledReasonText = status.ApprovalDisabledReason ?? "";
+            await Ui.InvokeAsync(() =>
+            {
+                DeviceStateText = "Registered";
+                DeviceErrorText = "";
+                DeviceHintText = "";
+                SubjectText = string.IsNullOrWhiteSpace(status.SubjectAccount)
+                    ? status.SubjectUuid
+                    : $"{status.SubjectAccount} ({status.SubjectUuid})";
+                DeviceUuidText = ValueOrEmpty(status.DeviceUuid);
+                ApprovalCapableText = status.ApprovalCapable ? "Yes" : "No";
+                HostnameText = ValueOrEmpty(status.Hostname);
+                LastSeenText = FormatTimestamp(status.LastSeenAt);
+                LastApprovalText = FormatTimestamp(status.LastApprovalAt);
+                ApprovalIdleStatusText = FormatAssessment(status.ApprovalIdle);
+                ActivityIdleStatusText = FormatAssessment(status.ActivityIdle);
+                ApprovalDisabledReasonText = status.ApprovalDisabledReason ?? "";
 
-            var approvalEnabled = status.ApprovalCapable && !status.Revoked && !status.ApprovalRevoked &&
-                (status.ApprovalEnabled || string.IsNullOrWhiteSpace(status.ApprovalDisabledReason));
-            var explanation = BuildApprovalDisabledExplanation(status);
-            Approval.SetDeviceGate(approvalEnabled, explanation);
-            LocalGrants.SetDeviceRevocationHint(status.Revoked, status.ApprovalRevoked, status.RevocationReason);
-            DeviceLifecycleAlertText = BuildLifecycleAlert(status);
-            PublishLifecycleNotification(status, DeviceLifecycleAlertText);
+                var approvalEnabled = status.ApprovalCapable && !status.Revoked && !status.ApprovalRevoked &&
+                    IsApprovalEnabledByServer(status);
+                var explanation = BuildApprovalDisabledExplanation(status);
+                Approval.SetDeviceGate(approvalEnabled, explanation);
+                LocalGrants.SetDeviceRevocationHint(status.Revoked, status.ApprovalRevoked, status.RevocationReason);
+                DeviceLifecycleAlertText = BuildLifecycleAlert(status);
+                PublishLifecycleNotification(status, DeviceLifecycleAlertText);
+            }).ConfigureAwait(false);
+            return true;
         }
         catch (DaemonRpcException ex) when (IsUnregistered(ex))
         {
-            DeviceStateText = "Not registered";
-            ResetDeviceFields();
-            DeviceErrorText = "";
-            DeviceHintText = "This OS user is not enrolled. Run: ssh-ca enroll --token-file <token-file>";
-            Approval.SetDeviceGate(
-                false,
-                "Approval entry disabled: this OS user is not enrolled. Run: ssh-ca enroll --token-file <token-file>");
-            LocalGrants.SetDeviceRevocationHint(false, false, null);
-            DeviceEvents.SetUnavailable("Unavailable", "Device is not registered.");
+            await Ui.InvokeAsync(() =>
+            {
+                DeviceStateText = "Not registered";
+                ResetDeviceFields();
+                DeviceErrorText = "";
+                DeviceHintText = "This OS user is not enrolled. Run: ssh-ca enroll --token-file <token-file>";
+                Approval.SetDeviceGate(
+                    false,
+                    "Approval entry disabled: this OS user is not enrolled. Run: ssh-ca enroll --token-file <token-file>");
+                LocalGrants.SetDeviceRevocationHint(false, false, null);
+                DeviceEvents.SetUnavailable("Unavailable", "Device is not registered.");
+            }).ConfigureAwait(false);
+            return true;
         }
         catch (DaemonRpcException ex)
         {
-            DeviceStateText = "Error";
-            ResetDeviceFields();
-            DeviceHintText = "";
-            DeviceErrorText = DescribeRpcFailure("Device status", ex);
-            Approval.SetDeviceGate(false, "Approval entry disabled: device status failed.");
-            DeviceEvents.SetUnavailable("Error", DeviceErrorText);
+            var error = DescribeRpcFailure("Device status", ex);
+            await Ui.InvokeAsync(() =>
+            {
+                DeviceStateText = "Error";
+                ResetDeviceFields();
+                DeviceHintText = "";
+                DeviceErrorText = error;
+                Approval.SetDeviceGate(false, "Approval entry disabled: device status failed.");
+                DeviceEvents.SetUnavailable("Error", DeviceErrorText);
+            }).ConfigureAwait(false);
+            return false;
         }
     }
 
@@ -400,14 +435,30 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
                 ? "Approval entry disabled: this device is not approval-capable (approval_capable=false)."
                 : $"Approval entry disabled: approval_capable=false ({status.ApprovalDisabledReason}).";
         }
-        if (!status.ApprovalEnabled)
+        if (status.ApprovalEnabled == false)
         {
             return string.IsNullOrWhiteSpace(status.ApprovalDisabledReason)
                 ? "Approval entry disabled: server reports approval_enabled=false."
                 : $"Approval entry disabled: {status.ApprovalDisabledReason}.";
         }
+        if (status.ApprovalEnabled is null && !string.IsNullOrWhiteSpace(status.ApprovalDisabledReason))
+        {
+            return $"Approval entry disabled: {status.ApprovalDisabledReason}.";
+        }
         return "";
     }
+
+    /// <summary>
+    /// approval_enabled is nullable for backward compatibility: explicit false
+    /// always disables; explicit true allows (subject to capable/revocation
+    /// gates); an absent field allows unless a disabled reason is present.
+    /// </summary>
+    private static bool IsApprovalEnabledByServer(DeviceStatus status) => status.ApprovalEnabled switch
+    {
+        false => false,
+        true => true,
+        null => string.IsNullOrWhiteSpace(status.ApprovalDisabledReason),
+    };
 
     private static string BuildLifecycleAlert(DeviceStatus status)
     {
@@ -484,41 +535,48 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         {
             var result = await _client.CallAsync<TrustStatusResult>("trust.status", null, cancellationToken)
                 .ConfigureAwait(false);
-            if (!result.Available)
+            await Ui.InvokeAsync(() =>
             {
-                TrustStateText = "Unavailable";
-                TrustResultText = string.IsNullOrWhiteSpace(result.Reason)
-                    ? "Trust status has not been written yet."
-                    : result.Reason;
-                ResetTrustFields();
-                return;
-            }
-            if (result.Status is null)
-            {
-                TrustStateText = "Error";
-                TrustResultText = "Protocol error: trust.status reported available without status.";
-                ResetTrustFields();
-                return;
-            }
+                if (!result.Available)
+                {
+                    TrustStateText = "Unavailable";
+                    TrustResultText = string.IsNullOrWhiteSpace(result.Reason)
+                        ? "Trust status has not been written yet."
+                        : result.Reason;
+                    ResetTrustFields();
+                    return;
+                }
+                if (result.Status is null)
+                {
+                    TrustStateText = "Error";
+                    TrustResultText = "Protocol error: trust.status reported available without status.";
+                    ResetTrustFields();
+                    return;
+                }
 
-            var status = result.Status;
-            TrustStateText = "Available";
-            TrustResultText = string.IsNullOrWhiteSpace(status.Error)
-                ? $"{status.Result} · synced {FormatTimestamp(status.SyncedAt)}"
-                : $"{status.Result} · synced {FormatTimestamp(status.SyncedAt)} · {status.Error}";
-            BundleText = $"version {status.BundleVersion} · etag {FormatEtag(status.BundleEtag)}";
-            KrlText = $"version {status.KrlVersion} · etag {FormatEtag(status.KrlEtag)}";
-            CaKeyFingerprintsText = status.KeyFingerprints.Count == 0
-                ? "None"
-                : string.Join(
-                    "\n",
-                    status.KeyFingerprints.Select(key => $"{key.KeyId} {key.FingerprintSha256}"));
+                var status = result.Status;
+                TrustStateText = "Available";
+                TrustResultText = string.IsNullOrWhiteSpace(status.Error)
+                    ? $"{status.Result} · synced {FormatTimestamp(status.SyncedAt)}"
+                    : $"{status.Result} · synced {FormatTimestamp(status.SyncedAt)} · {status.Error}";
+                BundleText = $"version {status.BundleVersion} · etag {FormatEtag(status.BundleEtag)}";
+                KrlText = $"version {status.KrlVersion} · etag {FormatEtag(status.KrlEtag)}";
+                CaKeyFingerprintsText = status.KeyFingerprints.Count == 0
+                    ? "None"
+                    : string.Join(
+                        "\n",
+                        status.KeyFingerprints.Select(key => $"{key.KeyId} {key.FingerprintSha256}"));
+            }).ConfigureAwait(false);
         }
         catch (DaemonRpcException ex)
         {
-            TrustStateText = "Error";
-            TrustResultText = DescribeRpcFailure("Trust status", ex);
-            ResetTrustFields();
+            var message = DescribeRpcFailure("Trust status", ex);
+            await Ui.InvokeAsync(() =>
+            {
+                TrustStateText = "Error";
+                TrustResultText = message;
+                ResetTrustFields();
+            }).ConfigureAwait(false);
         }
     }
 
@@ -548,31 +606,8 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
         (ex.RpcCode == -32000 || ex.RpcCode == -32004) &&
         ex.Message.Contains("not enrolled", StringComparison.OrdinalIgnoreCase);
 
-    private static string DescribeRpcFailure(string operation, DaemonRpcException ex)
-    {
-        if (ex.Kind != DaemonErrorKind.Rpc)
-        {
-            return ex.Kind switch
-            {
-                DaemonErrorKind.ConnectionFailed => $"{operation}: daemon unavailable: {ex.Message}",
-                DaemonErrorKind.Timeout => $"{operation}: daemon timed out: {ex.Message}",
-                DaemonErrorKind.Disconnected => $"{operation}: daemon disconnected: {ex.Message}",
-                DaemonErrorKind.Protocol => $"{operation}: protocol error: {ex.Message}",
-                DaemonErrorKind.Configuration => $"{operation}: configuration error: {ex.Message}",
-                _ => $"{operation}: {ex.Message}",
-            };
-        }
-        return ex.RpcErrorKind switch
-        {
-            DaemonRpcErrorKind.Unauthorized => $"Authorization error (401): {ex.Message}",
-            DaemonRpcErrorKind.Forbidden => $"Access denied (403): {ex.Message}",
-            DaemonRpcErrorKind.NotFound => $"Device not found (404): {ex.Message}",
-            DaemonRpcErrorKind.InvalidParams => $"Invalid request (invalid parameters): {ex.Message}",
-            DaemonRpcErrorKind.MethodNotFound => $"Unsupported daemon method: {ex.Message}",
-            DaemonRpcErrorKind.Unavailable => $"Daemon error: {ex.Message}",
-            _ => $"Daemon RPC error ({ex.RpcCode}): {ex.Message}",
-        };
-    }
+    private static string DescribeRpcFailure(string operation, DaemonRpcException ex) =>
+        RpcErrorMapper.Describe(operation, ex);
 
     private static string CheckContractCompatibility(string contractVersion)
     {
@@ -667,14 +702,4 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged
 
     private static string ValueOrEmpty(string? value) =>
         string.IsNullOrWhiteSpace(value) ? EmptyValue : value;
-
-    private void SetProperty<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
-    {
-        if (EqualityComparer<T>.Default.Equals(field, value))
-        {
-            return;
-        }
-        field = value;
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
-    }
 }

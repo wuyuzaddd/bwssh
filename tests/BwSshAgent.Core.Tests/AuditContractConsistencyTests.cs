@@ -60,17 +60,32 @@ public class AuditContractConsistencyTests
     }
 
     [Fact]
-    public void ClientGoldenFieldFixtureMatchesWindowsFactoryEvents()
+    public void ClientGoldenFieldFixtureMatchesWindowsFactoryEventsForAllFiveLists()
     {
         var request = AuditTestSupport.Event(1);
         var issued = AuditTestSupport.IssuedEvent(2);
-        AuditSchema.ValidateEvent(request);
-        AuditSchema.ValidateEvent(issued);
-        AuditGolden.AssertClientEventFields(request);
-        AuditGolden.AssertClientEventFields(issued);
+        var failed = AuditTestSupport.FailedEvent(3);
+        var cancelled = AuditTestSupport.CancelledEvent(4);
+        var expired = AuditTestSupport.ExpiredEvent(5);
+        var events = new[] { request, issued, failed, cancelled, expired };
+        Assert.Equal(
+            [
+                CaAuditEventTypes.RequestReceived,
+                CaAuditEventTypes.CertificateIssued,
+                CaAuditEventTypes.IssuanceFailed,
+                CaAuditEventTypes.RequestCancelled,
+                CaAuditEventTypes.RequestExpired,
+            ],
+            events.Select(e => e.EventType).ToArray());
+
+        foreach (var e in events)
+        {
+            AuditSchema.ValidateEvent(e);
+            AuditGolden.AssertClientEventFields(e);
+        }
 
         Assert.Equal("STANDARD", issued.CertificatePurpose);
-        foreach (var e in new[] { request, issued })
+        foreach (var e in events)
         {
             var wire = AuditSchema.Serialize(e);
             Assert.DoesNotContain("APPROVAL_", wire, StringComparison.Ordinal);
