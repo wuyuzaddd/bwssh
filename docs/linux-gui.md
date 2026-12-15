@@ -29,9 +29,11 @@ dotnet build BwSshAgent.Linux.sln -c Release --no-restore
 dotnet test --project tests/BwSshAgent.Linux.Tests/BwSshAgent.Linux.Tests.csproj -c Release
 ```
 
-The tests are headless and require no display. They start a fake daemon on a
-real Unix domain socket and exercise the production JSON-RPC client, PAM flow,
-notification sink and view models: status/trust/device errors, approval
+The tests are headless and require no display. Windows Core tests also include
+the contract-v1.4.0 audit consistency/golden-fixture suite; Linux tests start a
+fake daemon on a real Unix domain socket and exercise the production JSON-RPC
+client, PAM flow, notification sink and view models: status/trust/device
+errors, approval
 list/detail display fields, `poll_after_seconds`/`next_cursor` polling, 409
 refreshes, APPROVE/DENY PAM challenge/cancel/failure/timeout, remembered
 authorization, routing/fallback and single-device/two-person 403/409
@@ -234,6 +236,29 @@ An in-window toast/banner (with window title prefix) is shown for:
 
 Notifications are informational only, contain no secrets/tokens/private keys,
 and never trigger or repeat approval/grant audit writes.
+
+## S11 acceptance, headless operation and platform scope
+
+- The Linux GUI is optional. When it is closed or absent, the per-OS-user
+  `ssh-ca-daemon`, `ssh-ca` headless CLI, system `ssh` through the daemon
+  agent, approval/PAM re-auth, LocalGrant auto-sign, audit upload and read-only
+  trust status all continue to work. GUI processes never own or unlock daemon
+  state.
+- Windows and Linux audit field consistency is checked in
+  `tests/BwSshAgent.Core.Tests/AuditContractConsistencyTests.cs`: actual
+  client-emitted `AuditEvent`s validate against the copied contract-v1.4.0
+  schemas and golden examples, and against the shared
+  `golden/client-audit-fields.json` field fixture. Clients emit only
+  request/issuance/terminal events with no `APPROVAL_*` event types and no
+  `Grant_ID`/`Grant_Type`/`Local_Grant_Status`/`Auto_Sign` fields; the CA is
+  the sole approval/grant audit source.
+- Linux systemd user/root-helper unit installation, upgrade/rollback and
+  troubleshooting live in the sibling `wuyuzaddd/ssh-ca-linux` repository
+  (`docs/systemd.md`); the GUI only connects to
+  `$XDG_RUNTIME_DIR/ssh-ca/daemon.sock` as the same OS user (uid).
+- **macOS remains deferred**: S11 does not change or claim the macOS app or
+  macOS CI. The macOS CI job stays manual (`run_macos=true`) and is not
+  required for S11 acceptance; S12 BreakGlass/Emergency CA remains separate.
 
 ## Troubleshooting
 

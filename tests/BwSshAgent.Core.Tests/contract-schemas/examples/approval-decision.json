@@ -1,0 +1,19 @@
+{
+  "decision": "APPROVE",
+  "expected_revision": 1,
+  "reason": "变更单 CHG-20261209-001",
+  "approver": {
+    "account": "CORP\\alice",
+    "device_uuid": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+    "hostname": "win-alice-01.corp.example.com",
+    "ip": "10.10.20.15",
+    "auth_method": "WINDOWS_HELLO",
+    "authenticated_at": "2026-12-09T08:00:09Z",
+    "assertion": "YWJjZGVmZ2hpamtsbW5vcA=="
+  },
+  "remembered_authorization": {
+    "enabled": true,
+    "scope": "APP_AND_TARGET",
+    "ttl_seconds": 3600
+  }
+}

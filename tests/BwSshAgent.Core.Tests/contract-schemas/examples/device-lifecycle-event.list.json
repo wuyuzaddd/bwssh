@@ -1,0 +1,24 @@
+{
+  "items": [
+    {
+      "SchemaVersion": "1.0",
+      "EventID": "e5f6a7b8-c9d0-4e1f-9a2b-3c4d5e6f7081",
+      "DeviceUUID": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+      "SubjectUUID": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+      "EventType": "DEVICE_ENROLLED",
+      "Actor": "mdm:cmdb-sync",
+      "Reason": "Initial device enrollment via MDM one-time token",
+      "EventTime": "2026-12-15T08:00:00Z",
+      "RecordedAt": "2026-12-15T08:00:00Z",
+      "Details": {
+        "client_type": "WINDOWS_GUI",
+        "platform": "WINDOWS",
+        "hostname": "win-alice-01.corp.example.com",
+        "approval_capable": true,
+        "approver_token_ttl_seconds": 3600
+      }
+    }
+  ],
+  "next_cursor": null,
+  "server_time": "2026-12-15T08:00:05Z"
+}

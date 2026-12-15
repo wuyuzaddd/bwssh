@@ -334,7 +334,7 @@ CA 模式下，仅 `approval_capable=true` 的 GUI 设备在导航栏显示“�
 - LocalGrant 命中/不命中（scope/新公钥指纹）、锁屏清除、解锁后再认证、CA 审计字段 `Grant_*`/`Auto_Sign`/`Local_Grant_Status`（含 `REJECTED:<REASON>`）由 mock CA 独立产生并校验；客户端上传的审计无审批/grant 事件、无重复事件 ID、无伪造字段；
 - 设备状态/事件分页、60/30 天阈值与接近/到期/撤销提示；
 - 审计保留：断言本地桌面审计日志 30 天，同时断言 CA outbox 默认 7 天 / 5000 事件 / 4 MiB 上限和丢弃最旧行为；
-- mock CA 用**注册时的公钥**独立验证审计签名与 RFC 8785 规范字节，并校验 JSON Schema（契约 v1.4.0 全套 schema 副本）；
+- mock CA 用**注册时的公钥**独立验证审计签名与 RFC 8785 规范字节，并校验 JSON Schema（契约 v1.4.0 全套 schema 副本）；实际客户端发出的 `AuditEvent` 还须通过共享的 Windows/Linux `golden/client-audit-fields.json` 字段夹具与 golden 审计样例校验，且不得含 `APPROVAL_*` 或 `Grant_*`/`Auto_Sign` 审批/grant 审计字段（CA 为唯一事实源）；
 - 用真实 `ssh-keygen -s` 签发证书、`ssh-keygen -L` 检查类型/Principal/有效期/Key ID；
 - 断言证书与 agent identity 的 Principal/Key ID/Comment 不含设备 UUID；
 - 扫描客户端数据目录、LocalGrant 存储与日志：无临时私钥、无证书 blob、无 device token/token 明文、无私有材料，身份/授权文件为 DPAPI/不透明密文；

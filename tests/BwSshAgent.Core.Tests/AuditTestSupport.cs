@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using BwSshAgent.Core.Ca;
 using Json.Schema;
@@ -181,8 +182,66 @@ internal static class AuditSchema
     public static void ValidateDeviceLifecycleEvent(CaDeviceLifecycleEvent evt) =>
         Validate(DeviceLifecycleEventSchema, JsonNode.Parse(Serialize(evt))!, "DeviceLifecycleEvent");
 
+    public static void ValidateNamed(string schemaFile, string rawJson)
+    {
+        if (!Schemas.TryGetValue(schemaFile, out var schema))
+        {
+            throw new InvalidOperationException($"Unknown contract schema {schemaFile}");
+        }
+        Validate(schema, JsonNode.Parse(rawJson)!, schemaFile);
+    }
+
     public static string Serialize<T>(T value) =>
         System.Text.Json.JsonSerializer.Serialize(value, CaAuditJson.Options);
+}
+
+/// <summary>
+/// Shared Windows/Linux client AuditEvent field-name golden fixture. Both clients must emit exactly
+/// the contract-visible client fields for REQUEST_RECEIVED and CERTIFICATE_ISSUED, never approval
+/// or grant fields.
+/// </summary>
+internal static class AuditGolden
+{
+    private static readonly IReadOnlyList<string> RequestFields;
+    private static readonly IReadOnlyList<string> IssuedFields;
+
+    static AuditGolden()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "golden", "client-audit-fields.json");
+        using var doc = JsonDocument.Parse(File.ReadAllText(path));
+        RequestFields = Sorted(doc.RootElement.GetProperty("request_received_fields").EnumerateArray()
+            .Select(e => e.GetString()!).ToList());
+        IssuedFields = Sorted(doc.RootElement.GetProperty("certificate_issued_fields").EnumerateArray()
+            .Select(e => e.GetString()!).ToList());
+    }
+
+    private static IReadOnlyList<string> Sorted(IEnumerable<string> values) =>
+        values.OrderBy(v => v, StringComparer.Ordinal).ToList();
+
+    public static IReadOnlyList<string> FieldsFor(string eventType) => eventType switch
+    {
+        CaAuditEventTypes.RequestReceived => RequestFields,
+        CaAuditEventTypes.CertificateIssued => IssuedFields,
+        _ => throw new InvalidOperationException($"No golden field list for client event {eventType}"),
+    };
+
+    public static void AssertClientEventFields(CaAuditEvent e)
+    {
+        var node = JsonNode.Parse(AuditSchema.Serialize(e))!.AsObject();
+        var actual = Sorted(node.Select(p => p.Key));
+        var expected = FieldsFor(e.EventType);
+        Assert.Equal(expected, actual);
+        foreach (var forbidden in new[]
+                 {
+                     "Grant_ID", "Grant_Type", "Local_Grant_Status", "Auto_Sign", "Approver_UUID",
+                     "Approval_Method", "ApprovedAt", "Approval_Assertion_Verified", "Approval_Authenticated_At",
+                 })
+        {
+            Assert.False(node.ContainsKey(forbidden), $"client event must not contain {forbidden}");
+        }
+        Assert.False(e.EventType.StartsWith("APPROVAL_", StringComparison.Ordinal));
+        Assert.DoesNotContain("LOCAL_GRANT", node.ToJsonString(), StringComparison.Ordinal);
+    }
 }
 
 internal sealed class AuditHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
