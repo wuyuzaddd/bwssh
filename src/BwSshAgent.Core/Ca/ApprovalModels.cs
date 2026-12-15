@@ -17,7 +17,30 @@ public static class CaApprovalDecisions
 }
 
 /// <summary>Errors the approval UI can show without exposing tokens, keys or raw protocol bodies.</summary>
-public sealed class CaApprovalException(string message, Exception? inner = null) : CaException(message, inner);
+public class CaApprovalException : CaException
+{
+    public CaApprovalException(string message, Exception? inner = null) : base(message, inner)
+    {
+    }
+
+    public CaApprovalException(string message, CaProblem? problem, HttpStatusCode? statusCode, Exception? inner = null)
+        : base(message, inner)
+    {
+        Problem = problem;
+        StatusCode = statusCode;
+    }
+
+    public CaProblem? Problem { get; }
+    public HttpStatusCode? StatusCode { get; }
+    public string? Code => Problem?.Code;
+}
+
+/// <summary>The local device cannot use the approval inbox: non-GUI Client or approval_capable=false.</summary>
+public sealed class CaApprovalCapabilityException(string message, bool nonGui)
+    : CaException(message)
+{
+    public bool NonGui { get; } = nonGui;
+}
 
 public sealed class CaApprovalGateException(string message, Exception? inner = null) : CaException(message, inner);
 

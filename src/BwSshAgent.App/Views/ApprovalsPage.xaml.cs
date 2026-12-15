@@ -22,9 +22,12 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     private CaApprovalService? _service;
     private CaDeviceLifecycleService? _lifecycle;
     private DispatcherQueueTimer? _pollTimer;
+    private DispatcherQueueTimer? _countdownTimer;
     private CancellationTokenSource? _cts;
     private string? _selectedRequestId;
     private CaPendingApproval? _detail;
+    private string? _localDeviceUuid;
+    private CaApprovalFallbackPhase _lastFallbackPhase;
     private string? _approvalDisabledReason;
     private bool _approvalEnabled = true;
     private bool _refreshing;
@@ -44,11 +47,17 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     {
         _window = (MainWindow)e.Parameter;
         _service = Host.Approvals;
+        _localDeviceUuid = Host.Ca?.DeviceUuid;
         _lifecycle = Host.DeviceLifecycle;
         _cts = new CancellationTokenSource();
         _pollTimer = DispatcherQueue.CreateTimer();
         _pollTimer.IsRepeating = true;
         _pollTimer.Tick += OnPollTick;
+        _countdownTimer = DispatcherQueue.CreateTimer();
+        _countdownTimer.Interval = TimeSpan.FromSeconds(1);
+        _countdownTimer.IsRepeating = true;
+        _countdownTimer.Tick += OnCountdownTick;
+        _countdownTimer.Start();
         if (_service == null)
         {
             ShowMessage(InfoBarSeverity.Warning, L.T("审批不可用", "Approvals unavailable"),
@@ -65,6 +74,11 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         {
             _pollTimer.Tick -= OnPollTick;
         }
+        _countdownTimer?.Stop();
+        if (_countdownTimer != null)
+        {
+            _countdownTimer.Tick -= OnCountdownTick;
+        }
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
@@ -79,6 +93,29 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
     }
 
     private void OnPollTick(DispatcherQueueTimer sender, object args) => _ = RefreshAsync(showBusy: false);
+
+    private void OnCountdownTick(DispatcherQueueTimer sender, object args)
+    {
+        if (_detail == null || _service == null)
+        {
+            return;
+        }
+        var previous = _lastFallbackPhase;
+        var routing = UpdateRoutingDisplay(_detail);
+        if (routing.FallbackPhase == CaApprovalFallbackPhase.Open &&
+            previous != CaApprovalFallbackPhase.Open)
+        {
+            _lastFallbackPhase = CaApprovalFallbackPhase.Open;
+            ShowMessage(InfoBarSeverity.Informational, L.T("Approval Fallback 已开放", "Approval Fallback is open"),
+                L.T("指定 Approver Device 未在窗口内响应；同一 Subject 的其他 GUI Client 现在可以审批。",
+                    "The designated Approver Device did not respond within the window; other GUI Clients of the same Subject may now approve."));
+            _ = RefreshAsync(showBusy: false);
+        }
+        else
+        {
+            _lastFallbackPhase = routing.FallbackPhase;
+        }
+    }
 
     private async void OnRefresh(object sender, RoutedEventArgs e) => await RefreshAsync(showBusy: true);
 
@@ -299,6 +336,7 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         RevisionText.Text = L.T(
             $"Revision {p.Revision} · 状态 {p.Status} · 创建 {p.CreatedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}",
             $"Revision {p.Revision} · status {p.Status} · created {p.CreatedAt.LocalDateTime:yyyy-MM-dd HH:mm:ss}");
+        _lastFallbackPhase = UpdateRoutingDisplay(p).FallbackPhase;
         var effective = p.EffectiveTtlSeconds is { } ttl ? ttl.ToString() : p.RequestedTtlSeconds.ToString();
         TimingText.Text = L.T(
             $"到期 {p.ExpiresAt.LocalDateTime:yyyy-MM-dd HH:mm:ss} · TTL 请求 {p.RequestedTtlSeconds}s / 生效 {effective}s · 用途 {p.CertificatePurpose} · 证明已验证 {p.AttestationVerified}",
@@ -311,6 +349,15 @@ public sealed partial class ApprovalsPage : Page, IRefreshable
         RememberedText.Text = remembered == null || !remembered.Matched
             ? CaUiCopy.ApprovalRememberedNotMatched + (remembered?.Scope is { } scope ? $" · scope {scope}" : "")
             : CaUiCopy.ApprovalRememberedMatched + (remembered.Scope is { } matchedScope ? $" · scope {matchedScope}" : "");
+    }
+
+    private CaApprovalRoutingView UpdateRoutingDisplay(CaPendingApproval p)
+    {
+        var routing = CaApprovalRouting.Describe(
+            p, _localDeviceUuid, _service?.ServerAlignedNow ?? DateTimeOffset.UtcNow);
+        RoutingText.Text = routing.ApproverDeviceText;
+        FallbackText.Text = routing.FallbackText;
+        return routing;
     }
 
     private void ClearDetail()

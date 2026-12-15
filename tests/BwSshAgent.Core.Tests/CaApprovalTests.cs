@@ -103,11 +103,14 @@ public class CaApprovalTests
     private const string RequestId = "6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123";
     private static readonly DateTimeOffset Now = new(2026, 12, 9, 8, 0, 9, TimeSpan.Zero);
 
-    private static Fixture CreateFixture(string? jwt = null, Exception? gateFailure = null)
+    private static Fixture CreateFixture(
+        string? jwt = null,
+        Exception? gateFailure = null,
+        CaDeviceIdentity? identityOverride = null)
     {
         var dir = new CaTempDirectory();
         var trust = AuditTestSupport.Trust();
-        var identity = AuditTestSupport.Identity();
+        var identity = identityOverride ?? AuditTestSupport.Identity();
         var handler = new ApprovalHandler();
         var time = new MutableTimeProvider();
         // MutableTimeProvider starts at real UtcNow; align the test clock to the fixture timestamp.
@@ -195,6 +198,8 @@ public class CaApprovalTests
         Assert.Equal("MEDIUM", p.Risk.Level);
         Assert.Contains("FIRST_SEEN_TARGET", p.Risk.Flags);
         Assert.Equal(Now.AddMinutes(2), p.ExpiresAt);
+        Assert.Equal(CaTestData.DeviceUuid, p.ApproverDeviceUuid);
+        Assert.Equal(Now.AddSeconds(15), p.ApprovalFallbackAt);
         Assert.True(p.RememberedAuthorization!.Matched);
         Assert.Equal("APP_AND_TARGET", p.RememberedAuthorization.Scope);
     }
@@ -557,6 +562,288 @@ public class CaApprovalTests
     }
 
     [Fact]
+    public void RoutingDisplayShowsDesignatedDeviceAndFallbackTimestampWithoutBroadcastWording()
+    {
+        var pending = PendingFromNode(PendingNode(RequestId, 1, "DIRECT"));
+        var view = CaApprovalRouting.Describe(pending, CaTestData.DeviceUuid, Now);
+
+        Assert.True(view.HasDesignatedApproverDevice);
+        Assert.True(view.DesignatedDeviceIsLocal);
+        Assert.Contains(CaTestData.DeviceUuid, view.ApproverDeviceText, StringComparison.Ordinal);
+        Assert.Contains("Approver Device", view.ApproverDeviceText, StringComparison.Ordinal);
+        Assert.Contains("本机", view.ApproverDeviceText, StringComparison.Ordinal);
+        Assert.Equal(CaApprovalFallbackPhase.Waiting, view.FallbackPhase);
+        Assert.Equal(15, view.FallbackRemainingSeconds);
+        Assert.Equal(Now.AddSeconds(15), view.ApprovalFallbackAt);
+        Assert.Contains("Approval Fallback", view.FallbackText, StringComparison.Ordinal);
+        Assert.Contains("2026-12-09 08:00:24 UTC", view.FallbackText, StringComparison.Ordinal);
+        Assert.Contains("15", view.FallbackText, StringComparison.Ordinal);
+        Assert.Contains("Subject", view.FallbackText, StringComparison.Ordinal);
+        Assert.Contains("GUI Client", view.FallbackText, StringComparison.Ordinal);
+        Assert.DoesNotContain("广播", view.FallbackText, StringComparison.Ordinal);
+        Assert.DoesNotContain("broadcast", view.FallbackText, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RoutingDisplayShowsSelfApprovePendingRoutingWhenNoDesignatedApprover()
+    {
+        var node = PendingNode(RequestId, 1, "DIRECT");
+        node["approver_device_uuid"] = null;
+        node["approval_fallback_at"] = null;
+        var pending = PendingFromNode(node);
+
+        var view = CaApprovalRouting.Describe(pending, CaTestData.DeviceUuid, Now);
+
+        Assert.False(view.HasDesignatedApproverDevice);
+        Assert.False(view.DesignatedDeviceIsLocal);
+        Assert.Null(view.ApproverDeviceUuid);
+        Assert.Null(view.ApprovalFallbackAt);
+        Assert.Equal(CaApprovalFallbackPhase.NotScheduled, view.FallbackPhase);
+        Assert.Contains("自己批自己", view.ApproverDeviceText, StringComparison.Ordinal);
+        Assert.Contains("待路由", view.ApproverDeviceText, StringComparison.Ordinal);
+        Assert.Contains("Approver Device", view.ApproverDeviceText, StringComparison.Ordinal);
+        Assert.Contains("Approval Fallback", view.FallbackText, StringComparison.Ordinal);
+        foreach (var text in new[] { view.ApproverDeviceText, view.FallbackText })
+        {
+            Assert.DoesNotContain("广播", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("broadcast", text, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task FallbackCountdownFollowsServerTimeAndOpensAtApprovalFallbackAt()
+    {
+        using var fixture = CreateFixture();
+        fixture.Handler.Respond = request =>
+        {
+            if (request.PathAndQuery.StartsWith("/v1/approvals/pending", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, new JsonObject
+                {
+                    ["items"] = new JsonArray(PendingNode(RequestId, 1, "DIRECT")),
+                    ["next_cursor"] = null,
+                    ["server_time"] = Now,
+                    ["poll_after_seconds"] = 5,
+                });
+            }
+            return Json(HttpStatusCode.NotFound, new JsonObject());
+        };
+
+        var snapshot = await fixture.Service.RefreshAsync(TestContext.Current.CancellationToken);
+        var pending = Assert.Single(snapshot.Items);
+        Assert.Equal(Now, fixture.Service.ServerAlignedNow);
+        var waiting = CaApprovalRouting.Describe(pending, CaTestData.DeviceUuid, fixture.Service.ServerAlignedNow);
+        Assert.Equal(CaApprovalFallbackPhase.Waiting, waiting.FallbackPhase);
+        Assert.Equal(15, waiting.FallbackRemainingSeconds);
+
+        fixture.Time.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(Now.AddSeconds(5), fixture.Service.ServerAlignedNow);
+        var later = CaApprovalRouting.Describe(pending, CaTestData.DeviceUuid, fixture.Service.ServerAlignedNow);
+        Assert.Equal(CaApprovalFallbackPhase.Waiting, later.FallbackPhase);
+        Assert.Equal(10, later.FallbackRemainingSeconds);
+        Assert.Contains("10", later.FallbackText, StringComparison.Ordinal);
+
+        fixture.Time.Advance(TimeSpan.FromSeconds(10));
+        var open = CaApprovalRouting.Describe(pending, CaTestData.DeviceUuid, fixture.Service.ServerAlignedNow);
+        Assert.Equal(CaApprovalFallbackPhase.Open, open.FallbackPhase);
+        Assert.Equal(0, open.FallbackRemainingSeconds);
+        Assert.True(open.IsFallbackOpen);
+        Assert.Contains("已开放", open.FallbackText, StringComparison.Ordinal);
+        Assert.Contains("同一 Subject", open.FallbackText, StringComparison.Ordinal);
+        Assert.Contains("其他 GUI Client", open.FallbackText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SameSubjectGuiCanSeeAndApproveOnlyAfterFallbackWindow()
+    {
+        using var fixture = CreateFixture();
+        var otherDevice = Guid.NewGuid().ToString("D");
+        var fallbackOpen = false;
+        fixture.Handler.Respond = request =>
+        {
+            if (request.PathAndQuery.StartsWith("/v1/approvals/pending", StringComparison.Ordinal))
+            {
+                var node = PendingNode(RequestId, 1, "DIRECT");
+                node["approver_device_uuid"] = otherDevice;
+                node["approval_fallback_at"] = Now.AddSeconds(15);
+                var items = new JsonArray();
+                if (fallbackOpen)
+                {
+                    items.Add(node);
+                }
+                return Json(HttpStatusCode.OK, new JsonObject
+                {
+                    ["items"] = items,
+                    ["next_cursor"] = null,
+                    ["server_time"] = fixture.Time.GetUtcNow(),
+                    ["poll_after_seconds"] = 5,
+                });
+            }
+            if (request.PathAndQuery == $"/v1/approvals/{RequestId}/decision")
+            {
+                if (!fallbackOpen)
+                {
+                    return Problem(HttpStatusCode.Forbidden, "FORBIDDEN",
+                        "the routed approver still has an exclusive approval window");
+                }
+                return Json(HttpStatusCode.OK, new JsonObject
+                {
+                    ["request_id"] = RequestId,
+                    ["status"] = "APPROVED",
+                    ["revision"] = 2,
+                    ["decided_at"] = fixture.Time.GetUtcNow(),
+                    ["decided_by"] = "CORP\\alice",
+                    ["certificate_ready"] = false,
+                    ["poll_after_seconds"] = 0,
+                });
+            }
+            return Json(HttpStatusCode.NotFound, new JsonObject());
+        };
+
+        var before = await fixture.Service.RefreshAsync(TestContext.Current.CancellationToken);
+        Assert.Empty(before.Items);
+        var early = await Assert.ThrowsAsync<CaApprovalAuthorizationException>(() =>
+            fixture.Service.DecideAsync(RequestId, 1, CaApprovalDecisions.Approve, null,
+                TestContext.Current.CancellationToken));
+        Assert.Contains("路由", CaApprovalErrors.Describe(early), StringComparison.Ordinal);
+
+        fallbackOpen = true;
+        fixture.Time.Advance(TimeSpan.FromSeconds(15));
+        var after = await fixture.Service.RefreshAsync(TestContext.Current.CancellationToken);
+        var pending = Assert.Single(after.Items);
+        Assert.Equal(otherDevice, pending.ApproverDeviceUuid);
+        var routing = CaApprovalRouting.Describe(pending, fixture.Identity.DeviceUuid, fixture.Service.ServerAlignedNow);
+        Assert.False(routing.DesignatedDeviceIsLocal);
+        Assert.True(routing.IsFallbackOpen);
+
+        var response = await fixture.Service.DecideAsync(
+            pending.RequestId, pending.Revision, CaApprovalDecisions.Approve, null,
+            TestContext.Current.CancellationToken);
+        Assert.Equal("APPROVED", response.Status);
+        // The early routing attempt also went through Hello before the CA returned 403;
+        // the post-fallback decision reuses the same gate + device-signature + idempotency path.
+        Assert.Equal(2, fixture.Gate.Calls);
+        var decision = fixture.Handler.Requests.Last(r =>
+            r.PathAndQuery == $"/v1/approvals/{RequestId}/decision" && r.Body.Contains("\"APPROVE\"", StringComparison.Ordinal));
+        Assert.True(decision.Headers.TryGetValue("Idempotency-Key", out _));
+        var body = JsonNode.Parse(decision.Body)!;
+        Assert.Equal("WINDOWS_HELLO", body["approver"]!["auth_method"]!.GetValue<string>());
+        Assert.False(string.IsNullOrEmpty(body["approver"]!["assertion"]!.GetValue<string>()));
+        Assert.DoesNotContain(fixture.Handler.Requests, r =>
+            r.PathAndQuery.Contains("/v1/audit/events", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ForbiddenRoutingAndConflictErrorsShowClearMessages()
+    {
+        foreach (var detail in new[]
+                 {
+                     "approval is routed to another device",
+                     "the routed approver still has an exclusive approval window",
+                     "approval fallback is disabled by policy",
+                     "cross-Subject approval routing is disabled by policy",
+                 })
+        {
+            using var fixture = CreateFixture();
+            fixture.Handler.Respond = _ => Problem(HttpStatusCode.Forbidden, "FORBIDDEN", detail);
+            var ex = await Assert.ThrowsAsync<CaApprovalAuthorizationException>(() =>
+                fixture.Service.DecideAsync(RequestId, 1, CaApprovalDecisions.Approve, null,
+                    TestContext.Current.CancellationToken));
+            var copy = CaApprovalErrors.Describe(ex);
+            Assert.Contains("403", copy, StringComparison.Ordinal);
+            Assert.Contains("路由", copy, StringComparison.Ordinal);
+            Assert.Contains(detail, copy, StringComparison.Ordinal);
+        }
+
+        using var conflictFixture = CreateFixture();
+        conflictFixture.Handler.Respond = _ =>
+            Problem(HttpStatusCode.Conflict, "APPROVAL_ALREADY_DECIDED", "request is no longer pending");
+        var conflict = await Assert.ThrowsAsync<CaApprovalConflictException>(() =>
+            conflictFixture.Service.DecideAsync(RequestId, 1, CaApprovalDecisions.Approve, null,
+                TestContext.Current.CancellationToken));
+        var conflictCopy = CaApprovalErrors.Describe(conflict);
+        Assert.Contains("409", conflictCopy, StringComparison.Ordinal);
+        Assert.Contains("已", conflictCopy, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SingleDeviceAndTwoPersonServerErrorsShowClearMessagesAndNoInventedFields()
+    {
+        foreach (var (status, code, detail, expected) in new[]
+                 {
+                     (HttpStatusCode.UnprocessableEntity, "VALIDATION_FAILED", "single-device mode requires exactly one approver", "Single-Device Mode"),
+                     (HttpStatusCode.UnprocessableEntity, "VALIDATION_FAILED", "second approver must be a different subject", "双人"),
+                     (HttpStatusCode.UnprocessableEntity, "VALIDATION_FAILED", "two-person approval requires at least one non-initiator", "双人"),
+                     (HttpStatusCode.Forbidden, "FORBIDDEN", "single-device mode requires exactly one approver", "Single-Device Mode"),
+                     (HttpStatusCode.Forbidden, "FORBIDDEN", "second approver must be a different subject", "双人"),
+                 })
+        {
+            using var fixture = CreateFixture();
+            fixture.Handler.Respond = _ => Problem(status, code, detail);
+            Exception thrown = status == HttpStatusCode.Forbidden
+                ? await Assert.ThrowsAsync<CaApprovalAuthorizationException>(() =>
+                    fixture.Service.DecideAsync(RequestId, 1, CaApprovalDecisions.Approve, null,
+                        TestContext.Current.CancellationToken))
+                : await Assert.ThrowsAsync<CaApprovalException>(() =>
+                    fixture.Service.DecideAsync(RequestId, 1, CaApprovalDecisions.Approve, null,
+                        TestContext.Current.CancellationToken));
+            var ex = thrown;
+            var copy = CaApprovalErrors.Describe(ex);
+            Assert.Contains(expected, copy, StringComparison.Ordinal);
+            Assert.Contains(detail, copy, StringComparison.Ordinal);
+            var decision = Assert.Single(fixture.Handler.Requests,
+                r => r.PathAndQuery == $"/v1/approvals/{RequestId}/decision");
+            Assert.DoesNotContain("required_approvals", decision.Body, StringComparison.Ordinal);
+            Assert.DoesNotContain("single_device_mode", decision.Body, StringComparison.Ordinal);
+            Assert.DoesNotContain("LOCAL_GRANT", decision.Body, StringComparison.Ordinal);
+        }
+
+        // The CA can also surface second-approver / duplicate rules as 409; keep that copy explicit.
+        using var conflictFixture = CreateFixture();
+        conflictFixture.Handler.Respond = _ =>
+            Problem(HttpStatusCode.Conflict, "APPROVAL_ALREADY_DECIDED", "second approver must be a different subject");
+        var conflict = await Assert.ThrowsAsync<CaApprovalConflictException>(() =>
+            conflictFixture.Service.DecideAsync(RequestId, 1, CaApprovalDecisions.Approve, null,
+                TestContext.Current.CancellationToken));
+        var conflictCopy = CaApprovalErrors.Describe(conflict);
+        Assert.Contains("409", conflictCopy, StringComparison.Ordinal);
+        Assert.Contains("双人", conflictCopy, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task NonGuiAndNonApprovalCapableDevicesCannotFetchOrDecide()
+    {
+        using var nonGui = CreateFixture(
+            identityOverride: AuditTestSupport.Identity(clientType: "LINUX_HEADLESS", approvalCapable: true));
+        var fetch = await Assert.ThrowsAsync<CaApprovalCapabilityException>(() =>
+            nonGui.Service.RefreshAsync(TestContext.Current.CancellationToken));
+        Assert.True(fetch.NonGui);
+        var fetchCopy = CaApprovalErrors.Describe(fetch);
+        Assert.Contains("GUI Client", fetchCopy, StringComparison.Ordinal);
+        var decide = await Assert.ThrowsAsync<CaApprovalCapabilityException>(() =>
+            nonGui.Service.DecideAsync(RequestId, 1, CaApprovalDecisions.Approve, null,
+                TestContext.Current.CancellationToken));
+        Assert.True(decide.NonGui);
+        Assert.Empty(nonGui.Handler.Requests);
+        Assert.Equal(0, nonGui.Gate.Calls);
+        Assert.Equal(0, nonGui.Tokens.Calls);
+
+        using var notCapable = CreateFixture(
+            identityOverride: AuditTestSupport.Identity(approvalCapable: false));
+        var notCapableError = await Assert.ThrowsAsync<CaApprovalCapabilityException>(() =>
+            notCapable.Service.RefreshAsync(TestContext.Current.CancellationToken));
+        Assert.False(notCapableError.NonGui);
+        var notCapableCopy = CaApprovalErrors.Describe(notCapableError);
+        Assert.Contains("approval_capable", notCapableCopy, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<CaApprovalCapabilityException>(() =>
+            notCapable.Service.DecideAsync(RequestId, 1, CaApprovalDecisions.Approve, null,
+                TestContext.Current.CancellationToken));
+        Assert.Empty(notCapable.Handler.Requests);
+        Assert.Equal(0, notCapable.Gate.Calls);
+        Assert.Equal(0, notCapable.Tokens.Calls);
+    }
+
+    [Fact]
     public void UiCopyExplicitlySaysPermanentApprovalIsNotAPermanentCertificate()
     {
         var note = CaUiCopy.ApprovalPermanentNote;
@@ -713,6 +1000,7 @@ public class CaApprovalTests
                 ["owner_subject_uuid"] = null,
             },
             ["approver_device_uuid"] = CaTestData.DeviceUuid,
+            ["approval_fallback_at"] = Now.AddSeconds(15),
             ["initiator"] = new JsonObject
             {
                 ["device_uuid"] = CaTestData.DeviceUuid,
@@ -763,6 +1051,10 @@ public class CaApprovalTests
         };
         return node;
     }
+
+    private static CaPendingApproval PendingFromNode(JsonNode node) =>
+        JsonSerializer.Deserialize<CaPendingApproval>(node.ToJsonString(), CaApprovalJson.Options)
+        ?? throw new InvalidOperationException("Pending approval fixture could not be parsed.");
 
     private static HttpResponseMessage Json(HttpStatusCode status, JsonNode body) =>
         new(status)
