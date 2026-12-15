@@ -914,12 +914,21 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                 // Auto-sign is only a presetting of LocalGrant: when enabled and re-authenticated,
                 // mint/reuse a grant bound to this exact device, process instance, target, principal
                 // and ephemeral public-key fingerprint. Otherwise no local_grant is sent.
-                localGrant = _localGrants.TryGetOrCreateAutoSignGrant(new LocalGrantScope(
-                    identity.DeviceUuid,
-                    processIdentity,
-                    target.Uuid,
-                    principals[0],
-                    key.Fingerprint));
+                try
+                {
+                    localGrant = _localGrants.TryGetOrCreateAutoSignGrant(new LocalGrantScope(
+                        identity.DeviceUuid,
+                        processIdentity,
+                        target.Uuid,
+                        principals[0],
+                        key.Fingerprint));
+                }
+                catch (CaException ex)
+                {
+                    // A malformed process identity must not block the ordinary CA approval path.
+                    _diagnostics?.Invoke("LocalGrant was not attached: " + ex.Message);
+                    localGrant = null;
+                }
             }
             var request = new CaCertificateRequestBody
             {
