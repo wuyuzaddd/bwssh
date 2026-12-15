@@ -175,8 +175,8 @@
                 <TextBox x:Name="RememberTtlBox" Width="100" Text="3600" TextChanged="OnRememberTtlChanged" />
               </StackPanel>
               <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button Content="APPROVE" Click="OnApproveClick" IsEnabled="{Binding Approval.HasSelectedApproval}" />
-                <Button Content="DENY" Click="OnDenyClick" IsEnabled="{Binding Approval.HasSelectedApproval}" />
+                <Button Content="APPROVE" Click="OnApproveClick" IsEnabled="{Binding Approval.CanDecide}" />
+                <Button Content="DENY" Click="OnDenyClick" IsEnabled="{Binding Approval.CanDecide}" />
               </StackPanel>
               <TextBlock Text="PAM re-authentication is required for every APPROVE/DENY; the password dialog is no-echo and never stored or logged. The client writes no approval/grant audit events."
                          Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
@@ -235,11 +235,11 @@
               </ComboBox>
             </StackPanel>
             <StackPanel Orientation="Horizontal" Spacing="8">
-              <Button Content="Enable auto-sign" Click="OnEnableAutoSignClick" />
-              <Button Content="Re-enable auto-sign" Click="OnReenableAutoSignClick" />
-              <Button Content="Re-authenticate" Click="OnLocalGrantReauthClick" />
-              <Button Content="Clear LocalGrants" Click="OnClearLocalGrantsClick" />
-              <Button Content="Clear + disable auto-sign" Click="OnDisableAutoSignClick" />
+              <Button Content="Enable auto-sign" Click="OnEnableAutoSignClick" IsEnabled="{Binding LocalGrants.ActionButtonsEnabled}" />
+              <Button Content="Re-enable auto-sign" Click="OnReenableAutoSignClick" IsEnabled="{Binding LocalGrants.ActionButtonsEnabled}" />
+              <Button Content="Re-authenticate" Click="OnLocalGrantReauthClick" IsEnabled="{Binding LocalGrants.ActionButtonsEnabled}" />
+              <Button Content="Clear LocalGrants" Click="OnClearLocalGrantsClick" IsEnabled="{Binding LocalGrants.ActionButtonsEnabled}" />
+              <Button Content="Clear + disable auto-sign" Click="OnDisableAutoSignClick" IsEnabled="{Binding LocalGrants.ActionButtonsEnabled}" />
             </StackPanel>
             <TextBlock Text="Enabling/re-enabling auto-sign requires explicit secondary confirmation plus PAM re-authentication. Grant scope is exact (device/process/Target/Principal/key fingerprint)."
                        Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />

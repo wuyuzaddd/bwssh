@@ -39,8 +39,11 @@ refreshes, APPROVE/DENY PAM challenge/cancel/failure/timeout, remembered
 authorization, routing/fallback and single-device/two-person 403/409
 classification, LocalGrant list/get/status/enable/reenable/reauth/clear and
 confirmation/TTL validation, device lifecycle history/empty state/server
-thresholds, `approval_capable=false` gating, notifications, and no-secret /
-no-client-audit checks.
+thresholds, nullable `approval_enabled` gating, notifications, UI dispatcher
+marshaling/recording-dispatcher guards, action-gate concurrency/reentrancy,
+poller lifecycle/auto-refresh/backoff (lock/clear/expiry/revocation without
+manual Refresh), shared canonical XDG vectors, PAM dialog close/clear behavior,
+and no-secret / no-client-audit checks.
 
 ### Linux runtime dependencies
 
@@ -81,8 +84,17 @@ resolves the socket the same way as the daemon:
 2. if `XDG_RUNTIME_DIR` is unset, `$XDG_STATE_HOME/ssh-ca/run/daemon.sock`;
 3. if both are unset, `~/.local/state/ssh-ca/run/daemon.sock`.
 
-A relative or unsafe (`/tmp`) `XDG_RUNTIME_DIR` is rejected with a
-configuration error. For testing/custom setups, pass an explicit socket path:
+The resolver uses the same canonical XDG rules as `ssh-ca-linux` (shared
+`testdata/xdg-vectors.json`): environment values are trimmed, non-empty
+`HOME`/`XDG_STATE_HOME`/`XDG_RUNTIME_DIR` must be absolute non-root paths,
+existing components of `XDG_RUNTIME_DIR` must not be symlinks, an existing
+runtime base must be owned by the current OS user (uid), and the nearest
+existing ancestor must not be world-writable (`0002`). A private `0700`
+directory beneath `/tmp` is allowed; an uncreated path under a world-writable
+ancestor such as `/tmp` is rejected. Without `XDG_RUNTIME_DIR` the fallback is
+`$XDG_STATE_HOME/ssh-ca/run/daemon.sock` or
+`$HOME/.local/state/ssh-ca/run/daemon.sock`. For testing/custom setups, pass an
+explicit absolute socket path:
 
 ```sh
 ./artifacts/linux-x64/BwSshAgent.Linux --socket /run/user/1000/ssh-ca/daemon.sock
@@ -147,6 +159,10 @@ Mode, two-person rules and certificate signing.
 - **`approval_capable=false`**: the approval entry is disabled with an
   explanation (server reason if present) and no `approval.pending` RPC is
   attempted.
+- **`approval_enabled=false`**: explicit false always disables approval even
+  without an `approval_disabled_reason`; the server reason is shown when
+  present. A missing field remains backward-compatible (allowed unless a
+  disabled reason is present).
 - **Device event history**: `device.events` is shown newest-first with
   pagination via `next_cursor`; an empty stream shows
   `No device lifecycle events.` as a valid empty state.
@@ -172,6 +188,25 @@ next poll uses the returned cursor and refreshes from the first page after the
 cursor reaches `none`. A detail or decision 409 conflict refreshes the pending
 list (and detail) and asks the user to review the latest revision before
 retrying; stale revision decisions are never silently overwritten.
+
+The main window owns a single polling loop started on `Opened` and cancelled on
+`Closed` (the CTS is created before the first await and disposed by the loop; a
+closed flag prevents late starts or RPCs after close). While open it polls
+`device.status` and `localgrant.status` every 5 s (configurable) and approvals
+per `poll_after_seconds`; failures back off from 5 s up to 30 s. Lock/clear,
+expiry and device revocation therefore update the UI without manual Refresh,
+and successful approval/LocalGrant actions trigger an immediate refresh.
+Background loading/polling is reported separately from the action gate
+(`Approval.IsLoading`/`IsActionBusy`, `LocalGrant` buttons bound to
+`ActionButtonsEnabled`), so a poll never disables APPROVE/DENY or drops a
+decision; concurrent mutations are rejected early while the action semaphore is
+held. All UI-bound ViewModel/collection/property updates are marshaled through
+the injectable `IUiDispatcher` seam (Avalonia `Dispatcher.UIThread` in
+production, recording dispatcher in tests); transport calls may keep
+`ConfigureAwait(false)`. `approval_enabled` is nullable: explicit `false`
+always disables the approval entry, explicit `true` allows it (subject to
+`approval_capable`/revocation gates), and a missing field keeps compatibility
+(allow unless `approval_disabled_reason` is present).
 
 ### APPROVE / DENY and PAM re-authentication
 

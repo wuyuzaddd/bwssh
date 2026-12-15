@@ -18,6 +18,89 @@ internal sealed class FakePasswordPrompt : IPasswordPrompt
     }
 }
 
+/// <summary>
+/// Strict recording UI dispatcher for headless tests. Callbacks execute under a
+/// dispatcher scope (serialized) so CheckAccess/EnsureAccess fails if a
+/// ViewModel writes bound state directly from a ConfigureAwait(false)
+/// continuation thread instead of marshaling through the dispatcher.
+/// </summary>
+internal sealed class RecordingUiDispatcher : IUiDispatcher
+{
+    private readonly int _uiThreadId = Environment.CurrentManagedThreadId;
+    private readonly object _runGate = new();
+    private readonly ThreadLocal<int> _depth = new(() => 0);
+    private int _invocationCount;
+    private int _postCount;
+
+    public int InvocationCount => Volatile.Read(ref _invocationCount);
+    public int PostCount => Volatile.Read(ref _postCount);
+    public int TotalCount => InvocationCount + PostCount;
+
+    public bool CheckAccess() =>
+        Environment.CurrentManagedThreadId == _uiThreadId || _depth.Value > 0;
+
+    public void Invoke(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        Interlocked.Increment(ref _invocationCount);
+        Run(action);
+    }
+
+    public void Post(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        Interlocked.Increment(ref _postCount);
+        Run(action);
+    }
+
+    public Task InvokeAsync(Action action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        Interlocked.Increment(ref _invocationCount);
+        Run(action);
+        return Task.CompletedTask;
+    }
+
+    public Task<T> InvokeAsync<T>(Func<T> action)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        Interlocked.Increment(ref _invocationCount);
+        return Task.FromResult(Run(action));
+    }
+
+    private void Run(Action action)
+    {
+        lock (_runGate)
+        {
+            _depth.Value++;
+            try
+            {
+                action();
+            }
+            finally
+            {
+                _depth.Value--;
+            }
+        }
+    }
+
+    private T Run<T>(Func<T> action)
+    {
+        lock (_runGate)
+        {
+            _depth.Value++;
+            try
+            {
+                return action();
+            }
+            finally
+            {
+                _depth.Value--;
+            }
+        }
+    }
+}
+
 internal sealed class RecordingNotificationSink : INotificationSink
 {
     private readonly object _gate = new();
@@ -246,7 +329,9 @@ internal static class TestJson
         bool approvalIdleExpired = false,
         bool activityIdleApproaching = false,
         bool activityIdleExpired = false,
-        string? approvalDisabledReason = null) => Json($$"""
+        string? approvalDisabledReason = null,
+        bool? approvalEnabled = true,
+        bool omitApprovalEnabled = false) => Json($$"""
     {
       "device_uuid": "{{DeviceId}}",
       "subject_uuid": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
@@ -290,7 +375,7 @@ internal static class TestJson
         "expired": {{(activityIdleExpired ? "true" : "false")}},
         "approaching": {{(activityIdleApproaching ? "true" : "false")}}
       },
-      "approval_enabled": {{(approvalCapable && !revoked && !approvalRevoked ? "true" : "false")}},
+      {{(omitApprovalEnabled ? "" : $"\"approval_enabled\": {(approvalEnabled switch { true => "true", false => "false", null => "null" })},")}}
       "reassign_approval_device": {{(approvalCapable && !revoked && !approvalRevoked ? "false" : "true")}},
       "approval_disabled_reason": {{(approvalDisabledReason is null ? "null" : JsonSerializer.Serialize(approvalDisabledReason))}}
     }
@@ -334,7 +419,8 @@ internal static class TestJson
         int ttlMinutes = 15,
         int activeGrantCount = 1,
         string? lastClearReason = null,
-        DateTimeOffset? lastClearAt = null) => Json($$"""
+        DateTimeOffset? lastClearAt = null,
+        DateTimeOffset? now = null) => Json($$"""
     {
       "status": {
         "auto_sign_enabled": {{(autoSignEnabled ? "true" : "false")}},
@@ -351,7 +437,7 @@ internal static class TestJson
         "last_clear_at": {{(lastClearAt is null ? "null" : JsonSerializer.Serialize(lastClearAt.Value.ToString("O")))}},
         "store_path": "/run/user/1000/ssh-ca/local-grants.json"
       },
-      "now": "2026-12-15T08:00:05Z"
+      "now": "{{(now ?? DateTimeOffset.Parse("2026-12-15T08:00:05Z")).ToString("O")}}"
     }
     """);
 
@@ -384,6 +470,41 @@ internal static class TestJson
         }
         """);
     }
+
+    public static JsonElement LocalGrantStatusResultWithGrant(
+        string? lastClearReason = null,
+        DateTimeOffset? lastClearAt = null,
+        DateTimeOffset? now = null)
+    {
+        var status = LocalGrantStatusJson(lastClearReason: lastClearReason, lastClearAt: lastClearAt, now: now);
+        return Json($$"""
+        {
+          "status": {{status.GetProperty("status").GetRawText()}},
+          "grant": {{LocalGrantViewJson().GetRawText()}},
+          "now": {{status.GetProperty("now").GetRawText()}}
+        }
+        """);
+    }
+
+    public static JsonElement LocalGrantClearJson() => Json("""
+    {
+      "status": {
+        "auto_sign_enabled": false,
+        "requires_reauth": true,
+        "reauthenticated": false,
+        "ttl_minutes": 15,
+        "default_ttl_minutes": 15,
+        "min_ttl_minutes": 1,
+        "max_ttl_minutes": 1440,
+        "active_grant_count": 0,
+        "last_clear_reason": "manual_revoke",
+        "last_clear_at": "2026-12-15T08:00:05Z",
+        "store_path": "/run/user/1000/ssh-ca/local-grants.json"
+      },
+      "cleared_grants": 1,
+      "now": "2026-12-15T08:00:05Z"
+    }
+    """);
 
     public static JsonElement DeviceEventsJson(JsonElement[]? items = null, string? nextCursor = null)
     {

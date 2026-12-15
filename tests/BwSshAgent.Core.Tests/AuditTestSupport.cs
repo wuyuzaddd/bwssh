@@ -40,6 +40,27 @@ internal static class AuditTestSupport
             Context(), RequestId, Certificate(), 300, now);
     }
 
+    public static CaAuditEvent FailedEvent(int minute = 0)
+    {
+        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        return CaAuditEventFactory.IssuanceFailed(
+            Context(), RequestId, ["deploy"], 300, now, "issuance timed out");
+    }
+
+    public static CaAuditEvent CancelledEvent(int minute = 0)
+    {
+        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        return CaAuditEventFactory.RequestCancelled(
+            Context(), RequestId, ["deploy"], 300, now, "cancelled by subject");
+    }
+
+    public static CaAuditEvent ExpiredEvent(int minute = 0)
+    {
+        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        return CaAuditEventFactory.RequestExpired(
+            Context(), RequestId, ["deploy"], 300, now);
+    }
+
     public static CaIssuedCertificate Certificate() => new()
     {
         Certificate = "ssh-ed25519-cert-v01@openssh.com AAAA",

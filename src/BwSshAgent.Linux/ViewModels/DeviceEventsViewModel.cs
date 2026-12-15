@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using BwSshAgent.Linux.Models;
 using BwSshAgent.Linux.Rpc;
+using BwSshAgent.Linux.Services;
 
 namespace BwSshAgent.Linux.ViewModels;
 
@@ -67,10 +68,11 @@ public sealed class DeviceEventsViewModel : ViewModelBase
     private string? _nextCursor;
     private DateTimeOffset? _serverTime;
 
-    public DeviceEventsViewModel(IDaemonRpcClient client)
+    public DeviceEventsViewModel(IDaemonRpcClient client, IUiDispatcher? uiDispatcher = null)
+        : base(uiDispatcher)
     {
         _client = client;
-        Events = new ObservableCollection<DeviceEventItemViewModel>();
+        Events = new UiBoundObservableCollection<DeviceEventItemViewModel>(Ui);
     }
 
     public ObservableCollection<DeviceEventItemViewModel> Events { get; }
@@ -115,17 +117,17 @@ public sealed class DeviceEventsViewModel : ViewModelBase
         private set => SetProperty(ref _serverTime, value);
     }
 
-    public void SetUnavailable(string stateText, string? errorText = null)
+    public void SetUnavailable(string stateText, string? errorText = null) => Ui.Invoke(() =>
     {
         Events.Clear();
         NextCursor = null;
         StateText = stateText;
         ErrorText = errorText ?? "";
-    }
+    });
 
     public async Task<bool> RefreshAsync(CancellationToken cancellationToken = default)
     {
-        IsBusy = true;
+        await Ui.InvokeAsync(() => IsBusy = true).ConfigureAwait(false);
         try
         {
             var result = await _client.CallAsync<DeviceLifecycleEventList>(
@@ -133,28 +135,35 @@ public sealed class DeviceEventsViewModel : ViewModelBase
                     new DeviceEventsParams { Limit = 50 },
                     cancellationToken)
                 .ConfigureAwait(false);
-            Events.Clear();
-            foreach (var item in result.Items)
+            await Ui.InvokeAsync(() =>
             {
-                Events.Add(new DeviceEventItemViewModel(item));
-            }
-            NextCursor = result.NextCursor;
-            ServerTime = result.ServerTime;
-            StateText = Events.Count == 0 ? EmptyStateText : "Ready";
-            ErrorText = "";
+                Events.Clear();
+                foreach (var item in result.Items)
+                {
+                    Events.Add(new DeviceEventItemViewModel(item));
+                }
+                NextCursor = result.NextCursor;
+                ServerTime = result.ServerTime;
+                StateText = Events.Count == 0 ? EmptyStateText : "Ready";
+                ErrorText = "";
+            }).ConfigureAwait(false);
             return true;
         }
         catch (DaemonRpcException ex)
         {
-            Events.Clear();
-            NextCursor = null;
-            StateText = "Error";
-            ErrorText = DescribeError("Device events", ex);
+            var message = DescribeError("Device events", ex);
+            await Ui.InvokeAsync(() =>
+            {
+                Events.Clear();
+                NextCursor = null;
+                StateText = "Error";
+                ErrorText = message;
+            }).ConfigureAwait(false);
             return false;
         }
         finally
         {
-            IsBusy = false;
+            await Ui.InvokeAsync(() => IsBusy = false).ConfigureAwait(false);
         }
     }
 
@@ -164,64 +173,45 @@ public sealed class DeviceEventsViewModel : ViewModelBase
         {
             return false;
         }
-        IsBusy = true;
+        var cursor = NextCursor;
+        await Ui.InvokeAsync(() => IsBusy = true).ConfigureAwait(false);
         try
         {
             var result = await _client.CallAsync<DeviceLifecycleEventList>(
                     "device.events",
-                    new DeviceEventsParams { Cursor = NextCursor, Limit = 50 },
+                    new DeviceEventsParams { Cursor = cursor, Limit = 50 },
                     cancellationToken)
                 .ConfigureAwait(false);
-            var existing = Events.Select(e => e.EventId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var item in result.Items)
+            await Ui.InvokeAsync(() =>
             {
-                if (existing.Add(item.EventId))
+                var existing = Events.Select(e => e.EventId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var item in result.Items)
                 {
-                    Events.Add(new DeviceEventItemViewModel(item));
+                    if (existing.Add(item.EventId))
+                    {
+                        Events.Add(new DeviceEventItemViewModel(item));
+                    }
                 }
-            }
-            NextCursor = result.NextCursor;
-            ServerTime = result.ServerTime;
-            StateText = Events.Count == 0 ? EmptyStateText : "Ready";
-            ErrorText = "";
+                NextCursor = result.NextCursor;
+                ServerTime = result.ServerTime;
+                StateText = Events.Count == 0 ? EmptyStateText : "Ready";
+                ErrorText = "";
+            }).ConfigureAwait(false);
             return true;
         }
         catch (DaemonRpcException ex)
         {
-            ErrorText = DescribeError("Device events page", ex);
+            var message = DescribeError("Device events page", ex);
+            await Ui.InvokeAsync(() => ErrorText = message).ConfigureAwait(false);
             return false;
         }
         finally
         {
-            IsBusy = false;
+            await Ui.InvokeAsync(() => IsBusy = false).ConfigureAwait(false);
         }
     }
 
-    public static string DescribeError(string operation, DaemonRpcException ex)
-    {
-        if (ex.Kind != DaemonErrorKind.Rpc)
-        {
-            return ex.Kind switch
-            {
-                DaemonErrorKind.ConnectionFailed => $"{operation}: daemon unavailable: {ex.Message}",
-                DaemonErrorKind.Timeout => $"{operation}: daemon timed out: {ex.Message}",
-                DaemonErrorKind.Disconnected => $"{operation}: daemon disconnected: {ex.Message}",
-                DaemonErrorKind.Protocol => $"{operation}: protocol error: {ex.Message}",
-                DaemonErrorKind.Configuration => $"{operation}: configuration error: {ex.Message}",
-                _ => $"{operation}: {ex.Message}",
-            };
-        }
-        return ex.RpcCode switch
-        {
-            -32001 => $"{operation}: authentication failed (401): {ex.Message}",
-            -32003 => $"{operation}: access denied (403): {ex.Message}",
-            -32004 => $"{operation}: device not found (404): {ex.Message}",
-            _ => ex.RpcErrorKind switch
-            {
-                DaemonRpcErrorKind.InvalidParams => $"{operation}: invalid request: {ex.Message}",
-                DaemonRpcErrorKind.Unavailable => $"{operation}: daemon error: {ex.Message}",
-                _ => $"{operation}: daemon RPC error ({ex.RpcCode}): {ex.Message}",
-            },
-        };
-    }
+    public static string DescribeError(string operation, DaemonRpcException ex) =>
+        RpcErrorMapper.DescribeDeviceEvents(operation, ex);
+
 }

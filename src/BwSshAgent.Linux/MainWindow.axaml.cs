@@ -14,19 +14,24 @@ public partial class MainWindow : Window
     private readonly MainWindowViewModel _viewModel;
     private readonly NotificationCenter? _notifications;
     private readonly DispatcherTimer _toastTimer;
-    private CancellationTokenSource? _pollCts;
+    private readonly MainWindowPoller _poller;
 
     public MainWindow()
         : this(new MainWindowViewModel(
             new DaemonRpcClient(DaemonClientOptions.FromCommandLineSafe([])),
-            Environment.UserName))
+            Environment.UserName,
+            uiDispatcher: AvaloniaUiDispatcher.Instance))
     {
     }
 
-    public MainWindow(MainWindowViewModel viewModel, NotificationCenter? notifications = null)
+    public MainWindow(
+        MainWindowViewModel viewModel,
+        NotificationCenter? notifications = null,
+        MainWindowPoller? poller = null)
     {
         _viewModel = viewModel;
         _notifications = notifications;
+        _poller = poller ?? new MainWindowPoller(viewModel);
         InitializeComponent();
         DataContext = viewModel;
         _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(7) };
@@ -39,7 +44,7 @@ public partial class MainWindow : Window
         {
             _notifications.Notified += OnNotification;
         }
-        Opened += async (_, _) => await OnOpenedAsync();
+        Opened += (_, _) => _poller.Start();
         Closed += (_, _) =>
         {
             _toastTimer.Stop();
@@ -47,49 +52,23 @@ public partial class MainWindow : Window
             {
                 _notifications.Notified -= OnNotification;
             }
-            _pollCts?.Cancel();
-            _pollCts?.Dispose();
+            _poller.Close();
         };
     }
 
-    private async Task OnOpenedAsync()
+    private async void OnRefreshClick(object? sender, RoutedEventArgs e)
     {
-        await RefreshAsync();
-        _pollCts?.Cancel();
-        _pollCts?.Dispose();
-        _pollCts = new CancellationTokenSource();
-        _ = RunApprovalPollLoopAsync(_pollCts.Token);
-    }
-
-    private async Task RunApprovalPollLoopAsync(CancellationToken cancellationToken)
-    {
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            var delay = TimeSpan.FromSeconds(Math.Clamp(_viewModel.Approval.PollAfterSeconds, 1, 60));
-            try
-            {
-                await Task.Delay(delay, cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            try
-            {
-                await _viewModel.PollApprovalsOnceAsync(cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch
-            {
-                // The poll view model records sanitized errors; keep the loop alive.
-            }
+            await RefreshAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
         }
     }
-
-    private async void OnRefreshClick(object? sender, RoutedEventArgs e) => await RefreshAsync();
 
     private async Task RefreshAsync()
     {
@@ -113,34 +92,55 @@ public partial class MainWindow : Window
             catch (OperationCanceledException)
             {
             }
+            catch (Exception)
+            {
+            }
         }
     }
 
     private async void OnApproveClick(object? sender, RoutedEventArgs e)
     {
-        var selected = _viewModel.Approval.SelectedApproval;
-        if (selected is null)
+        try
         {
-            return;
+            var selected = _viewModel.Approval.SelectedApproval;
+            if (selected is null)
+            {
+                return;
+            }
+            await _viewModel.Approval.ApproveAsync(
+                selected.RequestId,
+                selected.Revision,
+                DecisionReasonBox.Text,
+                rememberedAuthorization: null);
         }
-        await _viewModel.Approval.ApproveAsync(
-            selected.RequestId,
-            selected.Revision,
-            DecisionReasonBox.Text,
-            rememberedAuthorization: null);
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
     }
 
     private async void OnDenyClick(object? sender, RoutedEventArgs e)
     {
-        var selected = _viewModel.Approval.SelectedApproval;
-        if (selected is null)
+        try
         {
-            return;
+            var selected = _viewModel.Approval.SelectedApproval;
+            if (selected is null)
+            {
+                return;
+            }
+            await _viewModel.Approval.DenyAsync(
+                selected.RequestId,
+                selected.Revision,
+                DecisionReasonBox.Text ?? "");
         }
-        await _viewModel.Approval.DenyAsync(
-            selected.RequestId,
-            selected.Revision,
-            DecisionReasonBox.Text ?? "");
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
     }
 
     private void OnRememberScopeChanged(object? sender, SelectionChangedEventArgs e)
@@ -170,14 +170,39 @@ public partial class MainWindow : Window
             catch (OperationCanceledException)
             {
             }
+            catch (Exception)
+            {
+            }
         }
     }
 
-    private async void OnEnableAutoSignClick(object? sender, RoutedEventArgs e) =>
-        await EnableAutoSignAsync(reenable: false);
+    private async void OnEnableAutoSignClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await EnableAutoSignAsync(reenable: false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
 
-    private async void OnReenableAutoSignClick(object? sender, RoutedEventArgs e) =>
-        await EnableAutoSignAsync(reenable: true);
+    private async void OnReenableAutoSignClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await EnableAutoSignAsync(reenable: true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
 
     private async Task EnableAutoSignAsync(bool reenable)
     {
@@ -197,15 +222,46 @@ public partial class MainWindow : Window
 
     private async void OnLocalGrantReauthClick(object? sender, RoutedEventArgs e)
     {
-        var purpose = (ReauthPurposeBox.SelectedItem as ComboBoxItem)?.Content as string ?? "manual";
-        await _viewModel.LocalGrants.ReauthenticateAsync(purpose);
+        try
+        {
+            var purpose = (ReauthPurposeBox.SelectedItem as ComboBoxItem)?.Content as string ?? "manual";
+            await _viewModel.LocalGrants.ReauthenticateAsync(purpose);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
     }
 
-    private async void OnClearLocalGrantsClick(object? sender, RoutedEventArgs e) =>
-        await ClearLocalGrantsAsync(disableAutoSign: false);
+    private async void OnClearLocalGrantsClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await ClearLocalGrantsAsync(disableAutoSign: false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
 
-    private async void OnDisableAutoSignClick(object? sender, RoutedEventArgs e) =>
-        await ClearLocalGrantsAsync(disableAutoSign: true);
+    private async void OnDisableAutoSignClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await ClearLocalGrantsAsync(disableAutoSign: true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
 
     private async Task ClearLocalGrantsAsync(bool disableAutoSign)
     {
@@ -222,7 +278,16 @@ public partial class MainWindow : Window
 
     private async void OnLoadMoreEventsClick(object? sender, RoutedEventArgs e)
     {
-        await _viewModel.LoadMoreDeviceEventsAsync();
+        try
+        {
+            await _viewModel.LoadMoreDeviceEventsAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
     }
 
     private void OnDismissToastClick(object? sender, RoutedEventArgs e)

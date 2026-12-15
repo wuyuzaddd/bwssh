@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace BwSshAgent.Linux.Rpc;
 
 /// <summary>Thrown when the per-OS-user daemon socket path cannot be resolved safely.</summary>
@@ -9,9 +11,13 @@ public sealed class DaemonConfigurationException : Exception
 }
 
 /// <summary>
-/// Resolves the ssh-ca daemon Unix socket path using the same XDG rules as the
-/// daemon: $XDG_RUNTIME_DIR/ssh-ca/daemon.sock, falling back to
-/// $XDG_STATE_HOME/ssh-ca/run/daemon.sock (or ~/.local/state/ssh-ca/run).
+/// Resolves the ssh-ca daemon Unix socket path using the same canonical XDG
+/// rules as the ssh-ca-linux daemon: env values are trimmed, non-empty values
+/// must be absolute non-root paths, symlinks on the runtime-base path are
+/// rejected, and the nearest existing ancestor must not be world-writable.
+/// A private 0700 directory beneath /tmp is allowed. Without XDG_RUNTIME_DIR
+/// the path falls back to $XDG_STATE_HOME/ssh-ca/run/daemon.sock (or
+/// $HOME/.local/state/ssh-ca/run/daemon.sock).
 /// </summary>
 public static class DaemonSocketPath
 {
@@ -21,53 +27,178 @@ public static class DaemonSocketPath
     {
         if (!string.IsNullOrWhiteSpace(overridePath))
         {
-            if (!Path.IsPathRooted(overridePath))
+            var trimmedOverride = overridePath.Trim();
+            if (!Path.IsPathRooted(trimmedOverride) || IsRoot(trimmedOverride))
             {
-                throw new DaemonConfigurationException("daemon socket override must be an absolute path");
+                throw new DaemonConfigurationException("daemon socket override must be an absolute non-root path");
             }
-            return overridePath;
+            return trimmedOverride;
         }
 
-        var runtimeDir = getEnvironmentVariable("XDG_RUNTIME_DIR");
-        if (!string.IsNullOrWhiteSpace(runtimeDir))
+        var runtimeDir = TrimEnv(getEnvironmentVariable("XDG_RUNTIME_DIR"));
+        if (runtimeDir.Length > 0)
         {
-            if (!Path.IsPathRooted(runtimeDir) || IsUnsafeRuntimeDir(runtimeDir))
-            {
-                throw new DaemonConfigurationException(
-                    "XDG_RUNTIME_DIR must be an absolute, non-world-writable path outside /tmp");
-            }
-            return Path.Combine(runtimeDir, "ssh-ca", SocketName);
+            ValidateAbsoluteNonRoot("XDG_RUNTIME_DIR", runtimeDir);
+            var cleanRuntime = Path.GetFullPath(runtimeDir);
+            ValidateRuntimeBase(cleanRuntime);
+            return Path.Combine(cleanRuntime, "ssh-ca", SocketName);
         }
 
-        var stateHome = getEnvironmentVariable("XDG_STATE_HOME");
-        if (!string.IsNullOrWhiteSpace(stateHome))
+        var stateHome = TrimEnv(getEnvironmentVariable("XDG_STATE_HOME"));
+        if (stateHome.Length > 0)
         {
-            if (!Path.IsPathRooted(stateHome))
-            {
-                throw new DaemonConfigurationException("XDG_STATE_HOME must be an absolute path");
-            }
-            return Path.Combine(stateHome, "ssh-ca", "run", SocketName);
+            ValidateAbsoluteNonRoot("XDG_STATE_HOME", stateHome);
+            return Path.Combine(Path.GetFullPath(stateHome), "ssh-ca", "run", SocketName);
         }
 
-        var home = getEnvironmentVariable("HOME");
-        if (string.IsNullOrWhiteSpace(home))
+        var home = TrimEnv(getEnvironmentVariable("HOME"));
+        if (home.Length == 0)
         {
-            home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            home = TrimEnv(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
         }
-        if (string.IsNullOrWhiteSpace(home) || !Path.IsPathRooted(home))
+        if (home.Length == 0 || !Path.IsPathRooted(home) || IsRoot(home))
         {
             throw new DaemonConfigurationException("cannot resolve HOME for the ssh-ca daemon socket");
         }
-        return Path.Combine(home, ".local", "state", "ssh-ca", "run", SocketName);
+        return Path.Combine(Path.GetFullPath(home), ".local", "state", "ssh-ca", "run", SocketName);
     }
 
-    private static bool IsUnsafeRuntimeDir(string path)
+    private static string TrimEnv(string? value) => value?.Trim() ?? "";
+
+    private static bool IsRoot(string path)
     {
-        var full = Path.GetFullPath(path).TrimEnd('/');
-        if (full.Length == 0)
+        var full = Path.GetFullPath(path);
+        return full == Path.GetPathRoot(full);
+    }
+
+    private static void ValidateAbsoluteNonRoot(string name, string value)
+    {
+        if (!Path.IsPathRooted(value) || IsRoot(value))
         {
+            throw new DaemonConfigurationException($"{name} must be an absolute non-root path");
+        }
+    }
+
+    private static void ValidateRuntimeBase(string cleanRuntime)
+    {
+        if (cleanRuntime == "/" || cleanRuntime.Length == 0)
+        {
+            throw new DaemonConfigurationException("XDG_RUNTIME_DIR must be an absolute non-root path");
+        }
+
+        string? nearestExisting = null;
+        var current = Path.GetPathRoot(cleanRuntime)!;
+        var remainder = cleanRuntime[current.Length..];
+        foreach (var segment in remainder.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            if (!TryLstat(current, out var isSymlink, out var isDirectory, out var mode))
+            {
+                break;
+            }
+            if (isSymlink)
+            {
+                throw new DaemonConfigurationException(
+                    $"XDG_RUNTIME_DIR must not traverse a symlink: {current}");
+            }
+            if (!isDirectory)
+            {
+                throw new DaemonConfigurationException(
+                    $"XDG_RUNTIME_DIR must be a directory path: {current}");
+            }
+            nearestExisting = current;
+        }
+
+        if (nearestExisting is null)
+        {
+            return;
+        }
+        if (nearestExisting == cleanRuntime && TryGetOwnerUid(cleanRuntime, out var ownerUid))
+        {
+            var expectedUid = GetEffectiveUid();
+            if (ownerUid != expectedUid)
+            {
+                throw new DaemonConfigurationException(
+                    $"XDG_RUNTIME_DIR {cleanRuntime} is owned by uid {ownerUid}, expected {expectedUid}");
+            }
+        }
+        if ((modeOfNearest(nearestExisting) & UnixFileMode.OtherWrite) != 0)
+        {
+            throw new DaemonConfigurationException(
+                $"XDG_RUNTIME_DIR nearest existing ancestor {nearestExisting} must not be world-writable");
+        }
+
+        UnixFileMode modeOfNearest(string path)
+        {
+            try
+            {
+                return File.GetUnixFileMode(path);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return 0;
+            }
+        }
+    }
+
+    private const int AtFdCwd = -100;
+    private const int AtSymlinkNoFollow = 0x100;
+    private const uint StatxUid = 0x8;
+    private const int StatxUidOffset = 20;
+    private const int Enosys = 38;
+
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int Statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string pathname, int flags, uint mask, IntPtr statxbuf);
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint GetEffectiveUid();
+
+    private static bool TryGetOwnerUid(string path, out uint uid)
+    {
+        uid = 0;
+        var buffer = Marshal.AllocHGlobal(256);
+        try
+        {
+            var result = Statx(AtFdCwd, path, AtSymlinkNoFollow, StatxUid, buffer);
+            if (result != 0)
+            {
+                var errno = Marshal.GetLastPInvokeError();
+                if (errno == Enosys)
+                {
+                    return false;
+                }
+                throw new DaemonConfigurationException($"cannot inspect XDG_RUNTIME_DIR owner: {path}");
+            }
+            uid = unchecked((uint)Marshal.ReadInt32(buffer, StatxUidOffset));
             return true;
         }
-        return full == "/tmp" || full.StartsWith("/tmp/", StringComparison.Ordinal);
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static bool TryLstat(string path, out bool isSymlink, out bool isDirectory, out UnixFileMode mode)
+    {
+        isSymlink = false;
+        isDirectory = false;
+        mode = 0;
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            isSymlink = (attributes & FileAttributes.ReparsePoint) != 0;
+            isDirectory = (attributes & FileAttributes.Directory) != 0;
+            mode = File.GetUnixFileMode(path);
+            return true;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // Cannot inspect the path safely; treat it as unsafe.
+            throw new DaemonConfigurationException($"cannot inspect XDG_RUNTIME_DIR component: {path}");
+        }
     }
 }

@@ -10,7 +10,9 @@ namespace BwSshAgent.Linux.ViewModels;
 /// Approval inbox/detail/decision view model. All pending/detail/decision and
 /// PAM re-authentication calls go through the daemon RPC; the client never
 /// creates approval/grant audit events, never sends LOCAL_GRANT and never logs
-/// or stores PAM secrets.
+/// or stores PAM secrets. Every bound-state update is marshaled through the
+/// injected UI dispatcher; background loading/polling is separate from the
+/// action gate that serializes mutations.
 /// </summary>
 public sealed class ApprovalViewModel : ViewModelBase
 {
@@ -23,10 +25,12 @@ public sealed class ApprovalViewModel : ViewModelBase
     private readonly PamReauthService _pam;
     private readonly HashSet<string> _seenRequestIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _pagedOrder = [];
+    private readonly SemaphoreSlim _actionGate = new(1, 1);
 
     private bool _approvalEntryEnabled;
     private string _approvalEntryExplanation = "Loading device status…";
-    private bool _isBusy;
+    private bool _isLoading;
+    private bool _isActionBusy;
     private string _stateText = "Loading";
     private string _errorText = "";
     private string _statusMessageText = "";
@@ -40,22 +44,28 @@ public sealed class ApprovalViewModel : ViewModelBase
     private ApprovalItemViewModel? _selectedApproval;
     private string? _selectedRequestId;
     private string _detailErrorText = "";
+    private int _mutationVersion;
 
     public ApprovalViewModel(
         IDaemonRpcClient client,
         IPasswordPrompt passwordPrompt,
-        INotificationSink? notifications = null)
+        INotificationSink? notifications = null,
+        IUiDispatcher? uiDispatcher = null)
+        : base(uiDispatcher)
     {
         _client = client;
         _passwordPrompt = passwordPrompt;
         _notifications = notifications;
-        _pam = new PamReauthService(client);
-        Approvals = new ObservableCollection<ApprovalItemViewModel>();
+        _pam = new PamReauthService(client, Ui);
+        Approvals = new UiBoundObservableCollection<ApprovalItemViewModel>(Ui);
     }
 
     public ObservableCollection<ApprovalItemViewModel> Approvals { get; }
 
     public string PermanentApprovalNotice => PermanentApprovalNoticeText;
+
+    /// <summary>Raised after a mutation action finishes so the poller can refresh immediately.</summary>
+    public event Action? ActionCompleted;
 
     public bool ApprovalEntryEnabled
     {
@@ -65,11 +75,13 @@ public sealed class ApprovalViewModel : ViewModelBase
             if (SetProperty(ref _approvalEntryEnabled, value))
             {
                 OnPropertyChanged(nameof(ApprovalEntryDisabled));
+                OnPropertyChanged(nameof(CanDecide));
             }
         }
     }
 
     public bool ApprovalEntryDisabled => !ApprovalEntryEnabled;
+    public bool CanDecide => ApprovalEntryEnabled && HasSelectedApproval && !IsActionBusy;
 
     public string ApprovalEntryExplanation
     {
@@ -77,11 +89,34 @@ public sealed class ApprovalViewModel : ViewModelBase
         private set => SetProperty(ref _approvalEntryExplanation, value);
     }
 
-    public bool IsBusy
+    /// <summary>Background load/poll state; never gates approval actions.</summary>
+    public bool IsLoading
     {
-        get => _isBusy;
-        private set => SetProperty(ref _isBusy, value);
+        get => _isLoading;
+        private set
+        {
+            if (SetProperty(ref _isLoading, value))
+            {
+                OnPropertyChanged(nameof(IsBusy));
+            }
+        }
     }
+
+    /// <summary>True while an APPROVE/DENY mutation holds the action gate.</summary>
+    public bool IsActionBusy
+    {
+        get => _isActionBusy;
+        private set
+        {
+            if (SetProperty(ref _isActionBusy, value))
+            {
+                OnPropertyChanged(nameof(IsBusy));
+                OnPropertyChanged(nameof(CanDecide));
+            }
+        }
+    }
+
+    public bool IsBusy => IsLoading || IsActionBusy;
 
     public string StateText
     {
@@ -165,6 +200,7 @@ public sealed class ApprovalViewModel : ViewModelBase
             if (SetProperty(ref _selectedApproval, value))
             {
                 OnPropertyChanged(nameof(HasSelectedApproval));
+                OnPropertyChanged(nameof(CanDecide));
             }
         }
     }
@@ -188,7 +224,7 @@ public sealed class ApprovalViewModel : ViewModelBase
     /// approval-capable. approval_capable=false or revocation disables the
     /// approval entry and explains why; no approval RPC is attempted.
     /// </summary>
-    public void SetDeviceGate(bool enabled, string explanation)
+    public void SetDeviceGate(bool enabled, string explanation) => Ui.Invoke(() =>
     {
         ApprovalEntryEnabled = enabled;
         ApprovalEntryExplanation = enabled ? "" : explanation;
@@ -202,9 +238,9 @@ public sealed class ApprovalViewModel : ViewModelBase
             SelectedApproval = null;
             SelectedRequestId = null;
         }
-    }
+    });
 
-    public void ResetState()
+    public void ResetState() => Ui.Invoke(() =>
     {
         ErrorText = "";
         StatusMessageText = "";
@@ -216,18 +252,20 @@ public sealed class ApprovalViewModel : ViewModelBase
         _pagedOrder.Clear();
         NextCursor = null;
         StateText = ApprovalEntryEnabled ? "Loading" : "Disabled";
-    }
+    });
 
     public async Task<bool> RefreshPendingAsync(CancellationToken cancellationToken = default)
     {
         if (!ApprovalEntryEnabled)
         {
-            StateText = "Disabled";
-            ErrorText = "";
+            await Ui.InvokeAsync(() =>
+            {
+                StateText = "Disabled";
+                ErrorText = "";
+            }).ConfigureAwait(false);
             return false;
         }
-        var ok = await LoadPageAsync(reset: true, cursor: null, cancellationToken).ConfigureAwait(false);
-        return ok;
+        return await LoadPageAsync(reset: true, cursor: null, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -248,7 +286,8 @@ public sealed class ApprovalViewModel : ViewModelBase
 
     private async Task<bool> LoadPageAsync(bool reset, string? cursor, CancellationToken cancellationToken)
     {
-        IsBusy = true;
+        var versionAtStart = Volatile.Read(ref _mutationVersion);
+        await Ui.InvokeAsync(() => IsLoading = true).ConfigureAwait(false);
         try
         {
             var result = await _client.CallAsync<ApprovalPendingResult>(
@@ -257,27 +296,40 @@ public sealed class ApprovalViewModel : ViewModelBase
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            PollAfterSeconds = result.PollAfterSeconds;
-            ServerTime = result.ServerTime;
-            NextCursor = result.NextCursor;
-            if (reset)
-            {
-                _pagedOrder.Clear();
-                Approvals.Clear();
-            }
-
+            var stale = false;
             var newItems = new List<ApprovalItemViewModel>();
-            foreach (var item in result.Items)
+            await Ui.InvokeAsync(() =>
             {
-                var vm = new ApprovalItemViewModel(item);
-                Upsert(vm);
-                if (_seenRequestIds.Add(item.RequestId))
+                if (Volatile.Read(ref _mutationVersion) != versionAtStart)
                 {
-                    newItems.Add(vm);
+                    stale = true;
+                    return;
                 }
+                PollAfterSeconds = result.PollAfterSeconds;
+                ServerTime = result.ServerTime;
+                NextCursor = result.NextCursor;
+                if (reset)
+                {
+                    _pagedOrder.Clear();
+                    Approvals.Clear();
+                }
+
+                foreach (var item in result.Items)
+                {
+                    var vm = new ApprovalItemViewModel(item);
+                    Upsert(vm);
+                    if (_seenRequestIds.Add(item.RequestId))
+                    {
+                        newItems.Add(vm);
+                    }
+                }
+                ErrorText = "";
+                StateText = Approvals.Count == 0 ? "No pending approvals" : "Ready";
+            }).ConfigureAwait(false);
+            if (stale)
+            {
+                return true;
             }
-            ErrorText = "";
-            StateText = Approvals.Count == 0 ? "No pending approvals" : "Ready";
             foreach (var item in newItems)
             {
                 Notify(
@@ -289,13 +341,20 @@ public sealed class ApprovalViewModel : ViewModelBase
         }
         catch (DaemonRpcException ex)
         {
-            ErrorText = DescribeApprovalError("Pending approvals", ex);
-            StateText = "Error";
+            await Ui.InvokeAsync(() =>
+            {
+                if (Volatile.Read(ref _mutationVersion) != versionAtStart)
+                {
+                    return;
+                }
+                ErrorText = DescribeApprovalError("Pending approvals", ex);
+                StateText = "Error";
+            }).ConfigureAwait(false);
             return false;
         }
         finally
         {
-            IsBusy = false;
+            await Ui.InvokeAsync(() => IsLoading = false).ConfigureAwait(false);
         }
     }
 
@@ -321,16 +380,20 @@ public sealed class ApprovalViewModel : ViewModelBase
     {
         if (string.IsNullOrWhiteSpace(requestId))
         {
-            DetailErrorText = "A request_id is required.";
+            await Ui.InvokeAsync(() => DetailErrorText = "A request_id is required.").ConfigureAwait(false);
             return false;
         }
         if (!ApprovalEntryEnabled)
         {
-            DetailErrorText = ApprovalEntryExplanation;
+            var explanation = ApprovalEntryExplanation;
+            await Ui.InvokeAsync(() => DetailErrorText = explanation).ConfigureAwait(false);
             return false;
         }
-        IsBusy = true;
-        DetailErrorText = "";
+        await Ui.InvokeAsync(() =>
+        {
+            IsLoading = true;
+            DetailErrorText = "";
+        }).ConfigureAwait(false);
         try
         {
             var detail = await _client.CallAsync<ApprovalDetailResult>(
@@ -338,27 +401,35 @@ public sealed class ApprovalViewModel : ViewModelBase
                     new ApprovalDetailParams { RequestId = requestId },
                     cancellationToken)
                 .ConfigureAwait(false);
-            SelectedRequestId = requestId;
-            SelectedApproval = new ApprovalItemViewModel(detail);
-            ServerTime = detail.ServerTime;
+            await Ui.InvokeAsync(() =>
+            {
+                SelectedRequestId = requestId;
+                SelectedApproval = new ApprovalItemViewModel(detail);
+                ServerTime = detail.ServerTime;
+            }).ConfigureAwait(false);
             return true;
         }
-        catch (DaemonRpcException ex) when (ex.RpcCode == -32021 || ex.RpcErrorKind == DaemonRpcErrorKind.ApprovalConflict)
+        catch (DaemonRpcException ex) when (RpcErrorMapper.IsApprovalConflict(ex))
         {
-            SelectedApproval = null;
-            DetailErrorText = "Approval changed or is no longer pending (409). Refreshing the pending list — review the latest revision.";
+            await Ui.InvokeAsync(() =>
+            {
+                SelectedApproval = null;
+                DetailErrorText = "Approval changed or is no longer pending (409). Refreshing the pending list — review the latest revision.";
+            }).ConfigureAwait(false);
             await RefreshPendingAsync(cancellationToken).ConfigureAwait(false);
-            DetailErrorText = "Approval changed or is no longer pending (409). Pending list refreshed.";
+            await Ui.InvokeAsync(() =>
+                DetailErrorText = "Approval changed or is no longer pending (409). Pending list refreshed.").ConfigureAwait(false);
             return false;
         }
         catch (DaemonRpcException ex)
         {
-            DetailErrorText = DescribeApprovalError("Approval detail", ex);
+            var message = DescribeApprovalError("Approval detail", ex);
+            await Ui.InvokeAsync(() => DetailErrorText = message).ConfigureAwait(false);
             return false;
         }
         finally
         {
-            IsBusy = false;
+            await Ui.InvokeAsync(() => IsLoading = false).ConfigureAwait(false);
         }
     }
 
@@ -382,7 +453,7 @@ public sealed class ApprovalViewModel : ViewModelBase
         return DecideAsync(requestId, "APPROVE", revision, reason, choice, cancellationToken);
     }
 
-    public Task<bool> DenyAsync(
+    public async Task<bool> DenyAsync(
         string requestId,
         int revision,
         string reason,
@@ -391,11 +462,14 @@ public sealed class ApprovalViewModel : ViewModelBase
         var trimmed = reason?.Trim() ?? "";
         if (trimmed.Length == 0)
         {
-            ErrorText = "A reason is required to deny an approval.";
-            StatusMessageText = "DENY was not sent.";
-            return Task.FromResult(false);
+            await Ui.InvokeAsync(() =>
+            {
+                ErrorText = "A reason is required to deny an approval.";
+                StatusMessageText = "DENY was not sent.";
+            }).ConfigureAwait(false);
+            return false;
         }
-        return DecideAsync(requestId, "DENY", revision, trimmed, null, cancellationToken);
+        return await DecideAsync(requestId, "DENY", revision, trimmed, null, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<bool> DecideAsync(
@@ -406,47 +480,60 @@ public sealed class ApprovalViewModel : ViewModelBase
         RememberedAuthorizationChoice? rememberedAuthorization,
         CancellationToken cancellationToken)
     {
-        ErrorText = "";
-        LastDecisionText = "";
+        await Ui.InvokeAsync(() =>
+        {
+            ErrorText = "";
+            LastDecisionText = "";
+        }).ConfigureAwait(false);
         if (!ApprovalEntryEnabled)
         {
-            ErrorText = ApprovalEntryExplanation;
+            var explanation = ApprovalEntryExplanation;
+            await Ui.InvokeAsync(() => ErrorText = explanation).ConfigureAwait(false);
             return false;
         }
         if (string.IsNullOrWhiteSpace(requestId))
         {
-            ErrorText = "A request_id is required before deciding an approval.";
+            await Ui.InvokeAsync(() => ErrorText = "A request_id is required before deciding an approval.").ConfigureAwait(false);
             return false;
         }
         if (revision < 0)
         {
-            ErrorText = "expected_revision must not be negative.";
+            await Ui.InvokeAsync(() => ErrorText = "expected_revision must not be negative.").ConfigureAwait(false);
             return false;
         }
         var trimmedReason = string.IsNullOrWhiteSpace(reason) ? null : reason.Trim();
         if (decision == "DENY" && string.IsNullOrEmpty(trimmedReason))
         {
-            ErrorText = "A reason is required to deny an approval.";
+            await Ui.InvokeAsync(() => ErrorText = "A reason is required to deny an approval.").ConfigureAwait(false);
             return false;
         }
         if (trimmedReason is not null && trimmedReason.Length > 1024)
         {
-            ErrorText = "Decision reason must be at most 1024 characters.";
+            await Ui.InvokeAsync(() => ErrorText = "Decision reason must be at most 1024 characters.").ConfigureAwait(false);
             return false;
         }
 
-        IsBusy = true;
+        if (!_actionGate.Wait(0))
+        {
+            await Ui.InvokeAsync(() => ErrorText = "Another approval action is already in progress.").ConfigureAwait(false);
+            return false;
+        }
+        Interlocked.Increment(ref _mutationVersion);
         try
         {
-            StatusMessageText = "Waiting for PAM re-authentication…";
+            await Ui.InvokeAsync(() => IsActionBusy = true).ConfigureAwait(false);
+            await Ui.InvokeAsync(() => StatusMessageText = "Waiting for PAM re-authentication…").ConfigureAwait(false);
             var reauth = await _pam.ReauthenticateAsync(_passwordPrompt, cancellationToken).ConfigureAwait(false);
             if (!reauth.IsSuccess)
             {
                 var hint = string.IsNullOrWhiteSpace(reauth.Hint) ? "" : $" {reauth.Hint}";
-                ErrorText = $"{reauth.Message}{hint}";
-                StatusMessageText = reauth.IsCancelled
-                    ? $"Approval {decision} cancelled; no decision was sent."
-                    : $"Approval {decision} failed during PAM re-authentication; no decision was sent.";
+                await Ui.InvokeAsync(() =>
+                {
+                    ErrorText = $"{reauth.Message}{hint}";
+                    StatusMessageText = reauth.IsCancelled
+                        ? $"Approval {decision} cancelled; no decision was sent."
+                        : $"Approval {decision} failed during PAM re-authentication; no decision was sent.";
+                }).ConfigureAwait(false);
                 Notify(
                     reauth.IsCancelled ? "Approval cancelled" : "PAM re-authentication failed",
                     StatusMessageText,
@@ -454,7 +541,7 @@ public sealed class ApprovalViewModel : ViewModelBase
                 return false;
             }
 
-            StatusMessageText = $"Submitting {decision} to the daemon…";
+            await Ui.InvokeAsync(() => StatusMessageText = $"Submitting {decision} to the daemon…").ConfigureAwait(false);
             ApprovalDecisionResponse result;
             try
             {
@@ -474,15 +561,17 @@ public sealed class ApprovalViewModel : ViewModelBase
             catch (DaemonRpcException ex)
             {
                 var message = DescribeDecisionError(ex);
-                var shouldRefresh = ex.RpcCode is -32021 or -32022 or -32004 ||
-                    ex.RpcErrorKind is DaemonRpcErrorKind.ApprovalConflict or DaemonRpcErrorKind.ApprovalTimeout or DaemonRpcErrorKind.NotFound;
+                var shouldRefresh = RpcErrorMapper.IsApprovalRefreshError(ex);
                 var wasSelected = string.Equals(SelectedRequestId, requestId, StringComparison.OrdinalIgnoreCase);
-                ErrorText = message;
-                StatusMessageText = ex.RpcCode == -32022
-                    ? "Approval decision timed out; outcome unknown. Review the refreshed list before retrying."
-                    : shouldRefresh
-                        ? $"Approval {decision} was not applied. Pending list refreshed — review the latest revision before retrying."
-                        : $"Approval {decision} failed.";
+                await Ui.InvokeAsync(() =>
+                {
+                    ErrorText = message;
+                    StatusMessageText = ex.RpcCode == -32022
+                        ? "Approval decision timed out; outcome unknown. Review the refreshed list before retrying."
+                        : shouldRefresh
+                            ? $"Approval {decision} was not applied. Pending list refreshed — review the latest revision before retrying."
+                            : $"Approval {decision} failed.";
+                }).ConfigureAwait(false);
                 Notify(
                     ex.RpcCode == -32022 ? "Approval decision timed out" : "Approval decision failed",
                     message,
@@ -490,29 +579,35 @@ public sealed class ApprovalViewModel : ViewModelBase
                 if (shouldRefresh)
                 {
                     await RefreshPendingAsync(cancellationToken).ConfigureAwait(false);
-                    ErrorText = message;
+                    await Ui.InvokeAsync(() => ErrorText = message).ConfigureAwait(false);
                     if (wasSelected)
                     {
                         await SelectAsync(requestId, cancellationToken).ConfigureAwait(false);
-                        if (string.IsNullOrWhiteSpace(DetailErrorText) && SelectedApproval is null)
+                        await Ui.InvokeAsync(() =>
                         {
-                            ErrorText = message;
-                        }
+                            if (string.IsNullOrWhiteSpace(DetailErrorText) && SelectedApproval is null)
+                            {
+                                ErrorText = message;
+                            }
+                        }).ConfigureAwait(false);
                     }
                 }
                 return false;
             }
 
-            LastDecisionText =
-                $"{result.Status} · request {result.RequestId} · revision {result.Revision} · " +
-                (result.CertificateReady ? "certificate ready" : $"certificate not ready (poll {result.PollAfterSeconds}s)");
-            StatusMessageText = lastDecisionLabel(decision, result);
-            RemoveRequest(result.RequestId);
-            if (string.Equals(SelectedRequestId, result.RequestId, StringComparison.OrdinalIgnoreCase))
+            await Ui.InvokeAsync(() =>
             {
-                SelectedApproval = null;
-                SelectedRequestId = null;
-            }
+                LastDecisionText =
+                    $"{result.Status} · request {result.RequestId} · revision {result.Revision} · " +
+                    (result.CertificateReady ? "certificate ready" : $"certificate not ready (poll {result.PollAfterSeconds}s)");
+                StatusMessageText = lastDecisionLabel(decision, result);
+                RemoveRequest(result.RequestId);
+                if (string.Equals(SelectedRequestId, result.RequestId, StringComparison.OrdinalIgnoreCase))
+                {
+                    SelectedApproval = null;
+                    SelectedRequestId = null;
+                }
+            }).ConfigureAwait(false);
             Notify(
                 decision == "APPROVE" ? "Approval decided" : "Approval denied",
                 $"{result.Status}: request {result.RequestId} (revision {result.Revision}). " +
@@ -527,14 +622,19 @@ public sealed class ApprovalViewModel : ViewModelBase
         }
         catch (OperationCanceledException)
         {
-            ErrorText = "Approval decision was cancelled.";
-            StatusMessageText = "Approval cancelled; no decision was sent.";
+            await Ui.InvokeAsync(() =>
+            {
+                ErrorText = "Approval decision was cancelled.";
+                StatusMessageText = "Approval cancelled; no decision was sent.";
+            }).ConfigureAwait(false);
             Notify("Approval cancelled", StatusMessageText, NotificationSeverity.Warning);
             return false;
         }
         finally
         {
-            IsBusy = false;
+            await Ui.InvokeAsync(() => IsActionBusy = false).ConfigureAwait(false);
+            _actionGate.Release();
+            RaiseActionCompleted();
         }
     }
 
@@ -550,118 +650,35 @@ public sealed class ApprovalViewModel : ViewModelBase
         _pagedOrder.RemoveAll(id => string.Equals(id, requestId, StringComparison.OrdinalIgnoreCase));
     }
 
-    public static string DescribeDecisionError(DaemonRpcException ex)
-    {
-        if (ex.Kind != DaemonErrorKind.Rpc)
-        {
-            return ex.Kind switch
-            {
-                DaemonErrorKind.ConnectionFailed => $"Approval decision failed: daemon unavailable: {ex.Message}",
-                DaemonErrorKind.Timeout => $"Approval decision timed out: daemon did not respond: {ex.Message}",
-                DaemonErrorKind.Disconnected => $"Approval decision failed: daemon disconnected: {ex.Message}",
-                DaemonErrorKind.Protocol => $"Approval decision failed: protocol error: {ex.Message}",
-                DaemonErrorKind.Configuration => $"Approval decision failed: configuration error: {ex.Message}",
-                _ => $"Approval decision failed: {ex.Message}",
-            };
-        }
+    public static string DescribeDecisionError(DaemonRpcException ex) =>
+        RpcErrorMapper.DescribeDecision(ex);
 
-        if (ex.RpcCode == -32003 || ex.RpcErrorKind == DaemonRpcErrorKind.Forbidden)
-        {
-            var lower = ex.Message.ToLowerInvariant();
-            if (lower.Contains("single-device") || lower.Contains("single_device"))
-            {
-                return $"Single-Device Mode rejected this decision (403): {ex.Message}";
-            }
-            if (lower.Contains("two-person") || lower.Contains("two_person") || lower.Contains("second approver"))
-            {
-                return $"Two-person approval rule rejected this decision (403): {ex.Message}";
-            }
-            if (lower.Contains("routing") || lower.Contains("fallback") || lower.Contains("exclusive approval window"))
-            {
-                return $"Approval routing/fallback denied (403): {ex.Message}";
-            }
-            return $"Approval is not permitted (403): {ex.Message}";
-        }
-        if (ex.RpcCode == -32001 || ex.RpcErrorKind == DaemonRpcErrorKind.Unauthorized)
-        {
-            return $"Approver authentication failed (401): {ex.Message} Refresh the short-lived approver token and retry.";
-        }
-        if (ex.RpcCode == -32020 || ex.RpcErrorKind == DaemonRpcErrorKind.ApprovalReauthRequired)
-        {
-            return $"PAM re-authentication is required or stale (-32020): {ex.Message} Re-authenticate and retry.";
-        }
-        if (ex.RpcCode == -32021 || ex.RpcErrorKind == DaemonRpcErrorKind.ApprovalConflict)
-        {
-            var lower = ex.Message.ToLowerInvariant();
-            if (lower.Contains("single-device") || lower.Contains("single_device"))
-            {
-                return $"Single-Device Mode rejected this decision (409): {ex.Message} List refreshed; review the latest revision and policy.";
-            }
-            if (lower.Contains("two-person") || lower.Contains("two_person") || lower.Contains("second approver"))
-            {
-                return $"Two-person approval rule rejected this decision (409): {ex.Message} List refreshed; review the latest revision and policy.";
-            }
-            if (lower.Contains("routing") || lower.Contains("fallback") || lower.Contains("exclusive approval window"))
-            {
-                return $"Approval routing/fallback denied (409): {ex.Message} List refreshed; review the latest revision and fallback window.";
-            }
-            return $"Approval conflict (409): {ex.Message} List refreshed; review the latest revision before retrying.";
-        }
-        if (ex.RpcCode == -32022 || ex.RpcErrorKind == DaemonRpcErrorKind.ApprovalTimeout)
-        {
-            return $"Approval request timed out: {ex.Message} Refresh before retrying.";
-        }
-        if (ex.RpcCode == -32004 || ex.RpcErrorKind == DaemonRpcErrorKind.NotFound)
-        {
-            return $"Approval request not found or expired (404): {ex.Message}";
-        }
-        if (ex.RpcErrorKind == DaemonRpcErrorKind.InvalidParams)
-        {
-            return $"Approval request rejected (invalid parameters): {ex.Message}";
-        }
-        return $"Approval decision failed: {ex.Message}";
-    }
+    public static string DescribeApprovalError(string operation, DaemonRpcException ex) =>
+        RpcErrorMapper.DescribeApproval(operation, ex);
 
-    public static string DescribeApprovalError(string operation, DaemonRpcException ex)
+    private void RaiseActionCompleted()
     {
-        if (ex.Kind != DaemonErrorKind.Rpc)
+        if (Ui.CheckAccess())
         {
-            return ex.Kind switch
-            {
-                DaemonErrorKind.ConnectionFailed => $"{operation}: daemon unavailable: {ex.Message}",
-                DaemonErrorKind.Timeout => $"{operation}: daemon timed out: {ex.Message}",
-                DaemonErrorKind.Disconnected => $"{operation}: daemon disconnected: {ex.Message}",
-                DaemonErrorKind.Protocol => $"{operation}: protocol error: {ex.Message}",
-                DaemonErrorKind.Configuration => $"{operation}: configuration error: {ex.Message}",
-                _ => $"{operation}: {ex.Message}",
-            };
+            ActionCompleted?.Invoke();
         }
-        return ex.RpcCode switch
+        else
         {
-            -32001 => $"{operation}: approver authentication failed (401): {ex.Message} Refresh the short-lived approver token or re-enroll.",
-            -32003 => $"{operation}: approval entry forbidden (403): {ex.Message}",
-            -32004 => $"{operation}: approval not found (404): {ex.Message}",
-            -32020 => $"{operation}: PAM re-authentication required (-32020): {ex.Message}",
-            -32021 => $"{operation}: approval conflict (409): {ex.Message} Refresh and retry with the latest revision.",
-            -32022 => $"{operation}: approval request timed out: {ex.Message}",
-            _ => ex.RpcErrorKind switch
-            {
-                DaemonRpcErrorKind.Unauthorized => $"{operation}: authorization error (401): {ex.Message}",
-                DaemonRpcErrorKind.Forbidden => $"{operation}: access denied (403): {ex.Message}",
-                DaemonRpcErrorKind.NotFound => $"{operation}: not found (404): {ex.Message}",
-                DaemonRpcErrorKind.InvalidParams => $"{operation}: invalid request: {ex.Message}",
-                DaemonRpcErrorKind.Unavailable => $"{operation}: daemon error: {ex.Message}",
-                _ => $"{operation}: daemon RPC error ({ex.RpcCode}): {ex.Message}",
-            },
-        };
+            Ui.Post(() => ActionCompleted?.Invoke());
+        }
     }
 
     private void Notify(string title, string message, NotificationSeverity severity)
     {
-        _notifications?.Notify(new AppNotification(
-            title,
-            message,
-            severity,
-            DateTimeOffset.UtcNow));
+        var notification = new AppNotification(title, message, severity, DateTimeOffset.UtcNow);
+        void Raise() => _notifications?.Notify(notification);
+        if (Ui.CheckAccess())
+        {
+            Raise();
+        }
+        else
+        {
+            Ui.Post(Raise);
+        }
     }
 }

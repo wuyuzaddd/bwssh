@@ -31,10 +31,12 @@ public sealed class PamReauthService
     public const int MaxChallenges = 8;
 
     private readonly IDaemonRpcClient _client;
+    private readonly IUiDispatcher _ui;
 
-    public PamReauthService(IDaemonRpcClient client)
+    public PamReauthService(IDaemonRpcClient client, IUiDispatcher? uiDispatcher = null)
     {
         _client = client;
+        _ui = uiDispatcher ?? InlineUiDispatcher.Instance;
     }
 
     public async Task<PamReauthOutcome> ReauthenticateAsync(
@@ -99,7 +101,10 @@ public sealed class PamReauthService
             PasswordPromptResult response;
             try
             {
-                response = await prompt.PromptAsync(result.Challenge, cancellationToken).ConfigureAwait(false);
+                var promptTask = await _ui
+                    .InvokeAsync(() => prompt.PromptAsync(result.Challenge, cancellationToken))
+                    .ConfigureAwait(false);
+                response = await promptTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -160,21 +165,9 @@ public sealed class PamReauthService
 
     public static PamReauthOutcome FromRpcFailure(DaemonRpcException ex)
     {
-        var (message, hint) = ex.RpcErrorKind switch
-        {
-            DaemonRpcErrorKind.AuthFailed => ("PAM authentication failed.", "Check your password and try again."),
-            DaemonRpcErrorKind.AuthCancelled => ("PAM authentication was cancelled.", null),
-            DaemonRpcErrorKind.AuthTimeout => ("PAM authentication timed out.", "Complete the prompt before it expires and try again."),
-            DaemonRpcErrorKind.AuthRateLimited => ("PAM authentication is rate limited.", "Wait for the retry window (5 attempts per minute) and try again."),
-            DaemonRpcErrorKind.AuthBackoff => ("PAM authentication is temporarily blocked after failures.", "Wait for the backoff period and try again."),
-            DaemonRpcErrorKind.AuthHelperUnavailable => ("PAM helper is unavailable.", "Check: systemctl status ssh-ca-pam-helper.service"),
-            DaemonRpcErrorKind.AuthInvalidState => ("PAM authentication challenge is unknown or expired.", "Retry the operation to start a fresh PAM challenge."),
-            DaemonRpcErrorKind.AuthError => ("Local PAM authentication error.", "Check the PAM helper service and PAM configuration."),
-            _ => (ex.Message, null),
-        };
-        var kind = ex.RpcErrorKind == DaemonRpcErrorKind.AuthCancelled
-            ? PamReauthOutcomeKind.Cancelled
-            : PamReauthOutcomeKind.Failed;
-        return new PamReauthOutcome(kind, message, hint);
+        var description = RpcErrorMapper.DescribePam(ex);
+        var kind = description.Cancelled ? PamReauthOutcomeKind.Cancelled : PamReauthOutcomeKind.Failed;
+        return new PamReauthOutcome(kind, description.Message, description.Hint);
     }
+
 }

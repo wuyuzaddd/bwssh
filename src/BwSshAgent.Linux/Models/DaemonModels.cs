@@ -158,7 +158,7 @@ public sealed class DeviceStatus
     public ThresholdAssessment? ActivityIdle { get; init; }
 
     [JsonPropertyName("approval_enabled")]
-    public bool ApprovalEnabled { get; init; }
+    public bool? ApprovalEnabled { get; init; }
 
     [JsonPropertyName("reassign_approval_device")]
     public bool ReassignApprovalDevice { get; init; }

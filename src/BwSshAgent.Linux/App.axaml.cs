@@ -19,7 +19,8 @@ public partial class App : Application
             var client = new DaemonRpcClient(options);
             var notifications = new NotificationCenter();
             var passwordPrompt = new AvaloniaPasswordPrompt(() => desktop.MainWindow);
-            var viewModel = new MainWindowViewModel(client, Environment.UserName, null, passwordPrompt, notifications);
+            var viewModel = new MainWindowViewModel(
+                client, Environment.UserName, null, passwordPrompt, notifications, AvaloniaUiDispatcher.Instance);
             desktop.MainWindow = new MainWindow(viewModel, notifications);
         }
         base.OnFrameworkInitializationCompleted();

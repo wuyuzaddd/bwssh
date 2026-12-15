@@ -6,6 +6,8 @@ namespace BwSshAgent.Linux.Views;
 
 public partial class PasswordPromptDialog : Window
 {
+    private bool _closed;
+
     public PasswordPromptDialog()
         : this(new AuthChallenge { Prompt = "Password: ", Echo = false })
     {
@@ -16,21 +18,42 @@ public partial class PasswordPromptDialog : Window
         InitializeComponent();
         PromptText.Text = string.IsNullOrWhiteSpace(challenge.Prompt) ? "Password: " : challenge.Prompt;
         ResponseBox.PasswordChar = challenge.Echo ? '\0' : '●';
+        Closing += (_, _) => ClearResponse();
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            ClearResponse();
+        };
         Opened += (_, _) => ResponseBox.Focus();
     }
 
-    public void CancelFromCancellation() => Close((string?)null);
+    public void CancelFromCancellation() => CloseOnce(null);
 
     private void OnOkClick(object? sender, RoutedEventArgs e)
     {
         var result = ResponseBox.Text ?? "";
-        ResponseBox.Text = "";
+        CloseOnce(result);
+    }
+
+    private void OnCancelClick(object? sender, RoutedEventArgs e) => CloseOnce(null);
+
+    private void CloseOnce(string? result)
+    {
+        if (_closed)
+        {
+            ClearResponse();
+            return;
+        }
+        _closed = true;
+        ClearResponse();
         Close(result);
     }
 
-    private void OnCancelClick(object? sender, RoutedEventArgs e)
+    private void ClearResponse()
     {
-        ResponseBox.Text = "";
-        Close((string?)null);
+        if (ResponseBox is not null)
+        {
+            ResponseBox.Text = "";
+        }
     }
 }
