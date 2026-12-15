@@ -204,16 +204,24 @@ internal static class AuditGolden
 {
     private static readonly IReadOnlyList<string> RequestFields;
     private static readonly IReadOnlyList<string> IssuedFields;
+    private static readonly IReadOnlyList<string> IssuanceFailedFields;
+    private static readonly IReadOnlyList<string> RequestCancelledFields;
+    private static readonly IReadOnlyList<string> RequestExpiredFields;
 
     static AuditGolden()
     {
         var path = Path.Combine(AppContext.BaseDirectory, "golden", "client-audit-fields.json");
         using var doc = JsonDocument.Parse(File.ReadAllText(path));
-        RequestFields = Sorted(doc.RootElement.GetProperty("request_received_fields").EnumerateArray()
-            .Select(e => e.GetString()!).ToList());
-        IssuedFields = Sorted(doc.RootElement.GetProperty("certificate_issued_fields").EnumerateArray()
-            .Select(e => e.GetString()!).ToList());
+        RequestFields = ReadFields(doc, "request_received_fields");
+        IssuedFields = ReadFields(doc, "certificate_issued_fields");
+        IssuanceFailedFields = ReadFields(doc, "issuance_failed_fields");
+        RequestCancelledFields = ReadFields(doc, "request_cancelled_fields");
+        RequestExpiredFields = ReadFields(doc, "request_expired_fields");
     }
+
+    private static IReadOnlyList<string> ReadFields(JsonDocument doc, string property) =>
+        Sorted(doc.RootElement.GetProperty(property).EnumerateArray()
+            .Select(e => e.GetString()!).ToList());
 
     private static IReadOnlyList<string> Sorted(IEnumerable<string> values) =>
         values.OrderBy(v => v, StringComparer.Ordinal).ToList();
@@ -222,6 +230,9 @@ internal static class AuditGolden
     {
         CaAuditEventTypes.RequestReceived => RequestFields,
         CaAuditEventTypes.CertificateIssued => IssuedFields,
+        CaAuditEventTypes.IssuanceFailed => IssuanceFailedFields,
+        CaAuditEventTypes.RequestCancelled => RequestCancelledFields,
+        CaAuditEventTypes.RequestExpired => RequestExpiredFields,
         _ => throw new InvalidOperationException($"No golden field list for client event {eventType}"),
     };
 
