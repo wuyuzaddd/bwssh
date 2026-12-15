@@ -371,7 +371,10 @@ public sealed class LocalGrantService : IDisposable
         int ttlMinutes,
         CancellationToken ct = default)
     {
-        ThrowIfDisposed();
+        lock (_gateLock)
+        {
+            ThrowIfDisposedLocked();
+        }
         CaLocalGrantRules.RequireMinutes(ttlMinutes);
         if (!confirmed)
         {
@@ -392,6 +395,7 @@ public sealed class LocalGrantService : IDisposable
         }
         lock (_gateLock)
         {
+            ThrowIfDisposedLocked();
             _ttlMinutes = ttlMinutes;
             _autoSignEnabled = true;
             _reauthSatisfied = true;
@@ -405,7 +409,10 @@ public sealed class LocalGrantService : IDisposable
     /// <summary>Re-authenticates after unlock/resume/manual action without re-confirming every issuance.</summary>
     public async Task<DateTimeOffset> ReauthenticateAsync(string purpose, CancellationToken ct = default)
     {
-        ThrowIfDisposed();
+        lock (_gateLock)
+        {
+            ThrowIfDisposedLocked();
+        }
         _ = _identityLoader()
             ?? throw new CaLocalGrantException("Enroll this device before re-authenticating LocalGrant.");
         var authenticatedAt = await _gate.ReauthenticateAsync(purpose, ct).ConfigureAwait(false);
@@ -415,6 +422,7 @@ public sealed class LocalGrantService : IDisposable
         }
         lock (_gateLock)
         {
+            ThrowIfDisposedLocked();
             _reauthSatisfied = true;
             _lastReauthenticatedAt = authenticatedAt;
         }
@@ -429,17 +437,17 @@ public sealed class LocalGrantService : IDisposable
             _autoSignEnabled = false;
             _reauthSatisfied = false;
             _lastReauthenticatedAt = null;
+            _store.Clear();
         }
-        _store.Clear();
         Changed?.Invoke();
     }
 
     /// <summary>Manual revoke/clear: removes every grant and requires re-authentication before reuse.</summary>
     public void RevokeAllGrants()
     {
-        _store.Clear();
         lock (_gateLock)
         {
+            _store.Clear();
             _reauthSatisfied = false;
             _lastClearReason = "manual_revoke";
         }
@@ -451,9 +459,9 @@ public sealed class LocalGrantService : IDisposable
     /// <summary>Lock (manual/idle/system): clears every grant and requires re-authentication.</summary>
     public void OnLocked()
     {
-        _store.Clear();
         lock (_gateLock)
         {
+            _store.Clear();
             _reauthSatisfied = false;
             _lastClearReason = "lock";
         }
@@ -463,9 +471,9 @@ public sealed class LocalGrantService : IDisposable
     /// <summary>Suspend: clears grants; resume requires a fresh re-authentication.</summary>
     public void OnSuspended()
     {
-        _store.Clear();
         lock (_gateLock)
         {
+            _store.Clear();
             _reauthSatisfied = false;
             _lastClearReason = "suspend";
         }
@@ -484,9 +492,9 @@ public sealed class LocalGrantService : IDisposable
     /// <summary>Unlock after lock: grants stay cleared and auto-sign requires re-authentication.</summary>
     public void OnUnlocked()
     {
-        _store.Clear();
         lock (_gateLock)
         {
+            _store.Clear();
             _reauthSatisfied = false;
             _lastClearReason = "unlock";
         }
@@ -496,9 +504,9 @@ public sealed class LocalGrantService : IDisposable
     /// <summary>Logout or device revocation: removes all state and disables auto-sign.</summary>
     public void OnLoggedOut()
     {
-        _store.Clear();
         lock (_gateLock)
         {
+            _store.Clear();
             _autoSignEnabled = false;
             _reauthSatisfied = false;
             _lastReauthenticatedAt = null;
@@ -509,9 +517,9 @@ public sealed class LocalGrantService : IDisposable
 
     public void OnDeviceRevoked()
     {
-        _store.Clear();
         lock (_gateLock)
         {
+            _store.Clear();
             _autoSignEnabled = false;
             _reauthSatisfied = false;
             _lastReauthenticatedAt = null;
@@ -528,12 +536,12 @@ public sealed class LocalGrantService : IDisposable
     public CaLocalGrant? TryGetOrCreateAutoSignGrant(LocalGrantScope scope)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        ThrowIfDisposed();
-        scope.Validate();
         CaLocalGrant? result = null;
         var changed = false;
         lock (_gateLock)
         {
+            ThrowIfDisposedLocked();
+            scope.Validate();
             if (!_autoSignEnabled || !_reauthSatisfied)
             {
                 return null;
@@ -564,16 +572,20 @@ public sealed class LocalGrantService : IDisposable
         int ttlMinutes = CaLocalGrantRules.DefaultMinutes)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        ThrowIfDisposed();
-        scope.Validate();
         CaLocalGrantRules.RequireMinutes(ttlMinutes);
-        var identity = _identityLoader()
-                       ?? throw new CaLocalGrantException("This device is not enrolled.");
-        if (!string.Equals(identity.DeviceUuid, scope.DeviceUuid, StringComparison.Ordinal))
+        CaLocalGrant grant;
+        lock (_gateLock)
         {
-            throw new CaLocalGrantException("LocalGrant scope device_uuid does not match the enrolled device.");
+            ThrowIfDisposedLocked();
+            scope.Validate();
+            var identity = _identityLoader()
+                           ?? throw new CaLocalGrantException("This device is not enrolled.");
+            if (!string.Equals(identity.DeviceUuid, scope.DeviceUuid, StringComparison.Ordinal))
+            {
+                throw new CaLocalGrantException("LocalGrant scope device_uuid does not match the enrolled device.");
+            }
+            grant = CreateGrantLocked(identity, scope, issuedAt, ttlMinutes);
         }
-        var grant = CreateGrantLocked(identity, scope, issuedAt, ttlMinutes);
         Changed?.Invoke();
         return grant;
     }
@@ -601,7 +613,7 @@ public sealed class LocalGrantService : IDisposable
         return grant;
     }
 
-    private void ThrowIfDisposed()
+    private void ThrowIfDisposedLocked()
     {
         if (_disposed)
         {
@@ -611,11 +623,17 @@ public sealed class LocalGrantService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_gateLock)
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            _autoSignEnabled = false;
+            _reauthSatisfied = false;
+            _lastReauthenticatedAt = null;
+            _store.Dispose();
         }
-        _disposed = true;
-        _store.Dispose();
     }
 }

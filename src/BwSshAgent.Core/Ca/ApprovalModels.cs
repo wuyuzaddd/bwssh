@@ -136,7 +136,7 @@ public sealed class CaPendingApproval
     public required CaDeviceRef Target { get; init; }
 
     [JsonPropertyName("transport_hop")]
-    public required CaDeviceRef? TransportHop { get; init; }
+    public CaDeviceRef? TransportHop { get; init; }
 
     [JsonPropertyName("initiator_account")]
     public string? InitiatorAccount { get; init; }
@@ -409,6 +409,10 @@ internal static class CaApprovalValidation
         {
             throw Protocol("Pending approval list next_cursor is too long.");
         }
+        if (list.ServerTime == default)
+        {
+            throw Protocol("Pending approval list server_time is missing.");
+        }
         if (list.PollAfterSeconds is < 1 or > 60)
         {
             throw Protocol("Pending approval list poll_after_seconds is outside 1-60.");
@@ -419,9 +423,12 @@ internal static class CaApprovalValidation
         }
     }
 
-    public static void ValidatePending(CaPendingApproval p)
+    public static void ValidatePending(CaPendingApproval? p)
     {
-        ArgumentNullException.ThrowIfNull(p);
+        if (p is null)
+        {
+            throw Protocol("Pending approval item is null.");
+        }
         RequireUuid(p.RequestId, "request_id");
         if (p.Revision < 0)
         {

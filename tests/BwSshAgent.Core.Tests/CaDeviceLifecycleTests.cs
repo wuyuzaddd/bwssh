@@ -53,6 +53,15 @@ public class CaDeviceLifecycleTests
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
+    private sealed class FixedReauthGate : ILocalGrantReauthGate
+    {
+        public Task<DateTimeOffset> ReauthenticateAsync(string purpose, CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult(DateTimeOffset.UtcNow);
+        }
+    }
+
     private sealed class Fixture : IDisposable
     {
         public required CaTempDirectory Dir { get; init; }
@@ -61,9 +70,11 @@ public class CaDeviceLifecycleTests
         public required LifecycleHandler Handler { get; init; }
         public required FixedTime Time { get; init; }
         public required CaDeviceLifecycleService Service { get; init; }
+        public LocalGrantService? LocalGrants { get; init; }
 
         public void Dispose()
         {
+            LocalGrants?.Dispose();
             Trust.Dispose();
             Dir.Dispose();
         }
@@ -73,7 +84,7 @@ public class CaDeviceLifecycleTests
     private const long SixtyDays = 60 * 24 * 3600;
     private const long ThirtyDays = 30 * 24 * 3600;
 
-    private static Fixture CreateFixture()
+    private static Fixture CreateFixture(bool withLocalGrants = false)
     {
         var dir = new CaTempDirectory();
         var trust = AuditTestSupport.Trust();
@@ -86,11 +97,19 @@ public class CaDeviceLifecycleTests
             Trust = trust,
             MaxRetries = 0,
         };
+        LocalGrantService? localGrants = null;
+        if (withLocalGrants)
+        {
+            var grantStore = new LocalGrantStore(
+                Path.Combine(dir.Path, "grants"), new TestSecretProtector(), time);
+            localGrants = new LocalGrantService(grantStore, () => identity, new FixedReauthGate(), time);
+        }
         var service = new CaDeviceLifecycleService(
             () => identity,
             id => new CaClient(options.WithClientCertificate(id.CreateClientCertificate()), handler),
             time,
-            _ => { });
+            _ => { },
+            localGrants);
         return new Fixture
         {
             Dir = dir,
@@ -99,6 +118,7 @@ public class CaDeviceLifecycleTests
             Handler = handler,
             Time = time,
             Service = service,
+            LocalGrants = localGrants,
         };
     }
 
@@ -505,6 +525,165 @@ public class CaDeviceLifecycleTests
         Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
         var authText = CaDeviceLifecycleErrors.Describe(unauthorized);
         Assert.DoesNotContain(fixture.Identity.DeviceToken, authText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FailedLoadMoreDoesNotPoisonCursorAndRetrySucceeds()
+    {
+        using var fixture = CreateFixture();
+        var firstId = Guid.NewGuid().ToString("D");
+        var secondId = Guid.NewGuid().ToString("D");
+        var thirdId = Guid.NewGuid().ToString("D");
+        var loadMoreCalls = 0;
+        fixture.Handler.Respond = request =>
+        {
+            if (request.PathAndQuery.StartsWith($"/v1/devices/{fixture.Identity.DeviceUuid}/events", StringComparison.Ordinal))
+            {
+                if (request.PathAndQuery.Contains("cursor=page-2", StringComparison.Ordinal))
+                {
+                    loadMoreCalls++;
+                    if (loadMoreCalls == 1)
+                    {
+                        return Json(HttpStatusCode.OK, new JsonObject
+                        {
+                            ["items"] = new JsonArray(EventNode(Guid.NewGuid().ToString("D"),
+                                "NOT_A_DEVICE_EVENT", "mdm", "malformed", new JsonObject())),
+                            ["next_cursor"] = null,
+                            ["server_time"] = Now,
+                        });
+                    }
+                    if (loadMoreCalls == 2)
+                    {
+                        throw new HttpRequestException("network offline");
+                    }
+                    return Json(HttpStatusCode.OK, new JsonObject
+                    {
+                        ["items"] = new JsonArray(EventNode(secondId, "DEVICE_ENROLLED", "mdm", "second", new JsonObject())),
+                        ["next_cursor"] = "page-3",
+                        ["server_time"] = Now,
+                    });
+                }
+                return Json(HttpStatusCode.OK, new JsonObject
+                {
+                    ["items"] = new JsonArray(EventNode(firstId, "DEVICE_ENROLLED", "mdm", "first", new JsonObject())),
+                    ["next_cursor"] = "page-2",
+                    ["server_time"] = Now,
+                });
+            }
+            return Json(HttpStatusCode.NotFound, new JsonObject());
+        };
+
+        await fixture.Service.RefreshEventsAsync(TestContext.Current.CancellationToken);
+        Assert.Single(fixture.Service.Events);
+        Assert.Equal("page-2", fixture.Service.NextCursor);
+
+        await Assert.ThrowsAsync<CaProtocolException>(() =>
+            fixture.Service.LoadMoreEventsAsync(TestContext.Current.CancellationToken));
+        Assert.Single(fixture.Service.Events);
+        Assert.Equal("page-2", fixture.Service.NextCursor);
+        Assert.NotNull(fixture.Service.LastError);
+
+        await Assert.ThrowsAsync<CaTransientException>(() =>
+            fixture.Service.LoadMoreEventsAsync(TestContext.Current.CancellationToken));
+        Assert.Single(fixture.Service.Events);
+        Assert.Equal("page-2", fixture.Service.NextCursor);
+
+        var more = await fixture.Service.LoadMoreEventsAsync(TestContext.Current.CancellationToken);
+        Assert.NotNull(more);
+        Assert.Equal(2, fixture.Service.Events.Count);
+        Assert.Equal("page-3", fixture.Service.NextCursor);
+        Assert.Null(fixture.Service.LastError);
+        Assert.Equal(3, loadMoreCalls);
+
+        // Refresh resets the requested-cursor set so the same cursor chain can be followed again.
+        fixture.Handler.Respond = request =>
+        {
+            if (request.PathAndQuery.Contains("cursor=page-2", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, new JsonObject
+                {
+                    ["items"] = new JsonArray(EventNode(thirdId, "DEVICE_ENROLLED", "mdm", "third", new JsonObject())),
+                    ["next_cursor"] = null,
+                    ["server_time"] = Now,
+                });
+            }
+            return Json(HttpStatusCode.OK, new JsonObject
+            {
+                ["items"] = new JsonArray(EventNode(firstId, "DEVICE_ENROLLED", "mdm", "first", new JsonObject())),
+                ["next_cursor"] = "page-2",
+                ["server_time"] = Now,
+            });
+        };
+        await fixture.Service.RefreshEventsAsync(TestContext.Current.CancellationToken);
+        Assert.Single(fixture.Service.Events);
+        Assert.Equal("page-2", fixture.Service.NextCursor);
+        var refreshedMore = await fixture.Service.LoadMoreEventsAsync(TestContext.Current.CancellationToken);
+        Assert.NotNull(refreshedMore);
+        Assert.Equal(2, fixture.Service.Events.Count);
+        Assert.Null(fixture.Service.NextCursor);
+    }
+
+    [Fact]
+    public async Task RevocationStatusRefreshClearsLocalGrantAndDisablesAutoSign()
+    {
+        foreach (var deviceRevoked in new[] { true, false })
+        {
+            using var fixture = CreateFixture(withLocalGrants: true);
+            var grants = fixture.LocalGrants!;
+            await grants.EnableAutoSignAsync(confirmed: true, 15);
+            var scope = new LocalGrantScope(
+                fixture.Identity.DeviceUuid,
+                @"C:\Program Files\App\app.exe|7|133800000000000000",
+                CaTestData.TargetUuid,
+                "deploy",
+                "SHA256:" + new string('A', 43));
+            Assert.NotNull(grants.TryGetOrCreateAutoSignGrant(scope));
+            Assert.True(File.Exists(grants.StorePath));
+
+            var call = 0;
+            fixture.Handler.Respond = request =>
+            {
+                if (request.PathAndQuery == $"/v1/devices/{fixture.Identity.DeviceUuid}")
+                {
+                    call++;
+                    return call == 1
+                        ? Json(HttpStatusCode.OK, StatusNode(
+                            approvalCapable: true,
+                            lastSeenAt: Now.AddMinutes(-1),
+                            lastApprovalAt: null,
+                            approvalRevokedAt: null,
+                            revokedAt: null,
+                            revocationReason: null,
+                            revision: 1,
+                            approvalIdle: SixtyDays,
+                            heartbeatIdle: ThirtyDays))
+                        : Json(HttpStatusCode.OK, StatusNode(
+                            approvalCapable: false,
+                            lastSeenAt: Now.AddMinutes(-1),
+                            lastApprovalAt: null,
+                            approvalRevokedAt: deviceRevoked ? (DateTimeOffset?)null : Now,
+                            revokedAt: deviceRevoked ? Now : (DateTimeOffset?)null,
+                            revocationReason: deviceRevoked ? "device revoked" : "approval revoked",
+                            revision: 2,
+                            approvalIdle: SixtyDays,
+                            heartbeatIdle: ThirtyDays));
+                }
+                return Json(HttpStatusCode.NotFound, new JsonObject());
+            };
+
+            await fixture.Service.RefreshStatusAsync(TestContext.Current.CancellationToken);
+            Assert.True(grants.AutoSignEnabled);
+            Assert.Equal(1, grants.ActiveGrantCount);
+            Assert.True(File.Exists(grants.StorePath));
+
+            await fixture.Service.RefreshStatusAsync(TestContext.Current.CancellationToken);
+            Assert.False(grants.AutoSignEnabled);
+            Assert.True(grants.RequiresReauth);
+            Assert.Equal(0, grants.ActiveGrantCount);
+            Assert.False(File.Exists(grants.StorePath));
+            Assert.Equal("device_revoked", grants.LastClearReason);
+            Assert.Null(grants.TryGetOrCreateAutoSignGrant(scope));
+        }
     }
 
     private static CaDeviceStatus Status(

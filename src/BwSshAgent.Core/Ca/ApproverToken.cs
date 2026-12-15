@@ -8,7 +8,8 @@ namespace BwSshAgent.Core.Ca;
 /// <summary>
 /// A short-lived approver JWT obtained from the enterprise IdP/MDM. The raw bearer value is only
 /// exposed to the approval client and is never persisted or logged; ToString is always redacted.
-/// The token is bound to the enrolled device UUID and its mTLS certificate fingerprint.
+/// The token is bound to the enrolled device UUID and its mTLS certificate fingerprint via the
+/// top-level <c>mtls_fingerprint_sha256</c> claim issued by the CA's devicetoken manager.
 /// </summary>
 public sealed class CaApproverToken
 {
@@ -139,9 +140,8 @@ public sealed class CaApproverToken
             }
 
             var fingerprint = identity.GetMtlsCertificateSha256();
-            var tokenFingerprint = ReadTokenMtlsFingerprint(payload);
-            if (tokenFingerprint != null &&
-                !string.Equals(tokenFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
+            var tokenFingerprint = RequireTokenMtlsFingerprint(payload);
+            if (!string.Equals(tokenFingerprint, fingerprint, StringComparison.OrdinalIgnoreCase))
             {
                 throw new CaApprovalException("The approver token is bound to a different device mTLS certificate.");
             }
@@ -153,7 +153,7 @@ public sealed class CaApproverToken
                 amr,
                 authTime,
                 expiresAt,
-                fingerprint);
+                tokenFingerprint);
         }
     }
 
@@ -271,52 +271,32 @@ public sealed class CaApproverToken
         throw new CaApprovalException($"The approver token {name} claim is invalid.");
     }
 
-    private static string? ReadTokenMtlsFingerprint(JsonElement payload)
+    private static string RequireTokenMtlsFingerprint(JsonElement payload)
     {
-        if (payload.TryGetProperty("mtls_fingerprint_sha256", out var direct) &&
-            direct.ValueKind == JsonValueKind.String)
+        if (!payload.TryGetProperty("mtls_fingerprint_sha256", out var value) ||
+            value.ValueKind != JsonValueKind.String)
         {
-            var raw = direct.GetString();
-            if (!string.IsNullOrWhiteSpace(raw)) return NormalizeFingerprint(raw);
+            throw new CaApprovalException("The approver token mtls_fingerprint_sha256 claim is missing.");
         }
-        if (payload.TryGetProperty("cnf", out var cnf) && cnf.ValueKind == JsonValueKind.Object)
+        var raw = value.GetString();
+        if (string.IsNullOrWhiteSpace(raw))
         {
-            foreach (var name in new[] { "x5t#S256", "mtls_fingerprint_sha256" })
-            {
-                if (cnf.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String)
-                {
-                    var raw = value.GetString();
-                    if (!string.IsNullOrWhiteSpace(raw)) return NormalizeFingerprint(raw);
-                }
-            }
+            throw new CaApprovalException("The approver token mtls_fingerprint_sha256 claim is empty.");
         }
-        return null;
+        var normalized = NormalizeFingerprint(raw);
+        if (normalized is null)
+        {
+            throw new CaApprovalException("The approver token mtls_fingerprint_sha256 claim is invalid.");
+        }
+        return normalized;
     }
 
-    private static string NormalizeFingerprint(string raw)
+    private static string? NormalizeFingerprint(string raw)
     {
-        raw = raw.Trim();
-        if (raw.Length == 64 && raw.All(Uri.IsHexDigit))
-        {
-            return raw.ToLowerInvariant();
-        }
-        try
-        {
-            var bytes = Convert.FromHexString(raw);
-            if (bytes.Length == 32) return Convert.ToHexString(bytes).ToLowerInvariant();
-        }
-        catch (FormatException)
-        {
-        }
-        try
-        {
-            var bytes = DecodeBase64Url(raw);
-            if (bytes.Length == 32) return Convert.ToHexString(bytes).ToLowerInvariant();
-        }
-        catch (FormatException)
-        {
-        }
-        return raw;
+        var trimmed = raw.Trim();
+        return trimmed.Length == 64 && trimmed.All(Uri.IsHexDigit)
+            ? trimmed.ToLowerInvariant()
+            : null;
     }
 }
 

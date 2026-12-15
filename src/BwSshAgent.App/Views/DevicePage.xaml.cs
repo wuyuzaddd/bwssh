@@ -65,10 +65,13 @@ public sealed partial class DevicePage : Page, IRefreshable
 
     private async Task RefreshAsync()
     {
-        if (_service == null || _cts == null || _refreshing || _loadingEvents)
+        var service = _service;
+        var cts = _cts;
+        if (service == null || cts == null || _refreshing || _loadingEvents)
         {
             return;
         }
+        var token = cts.Token;
         _refreshing = true;
         string? statusError = null;
         string? eventsError = null;
@@ -76,9 +79,9 @@ public sealed partial class DevicePage : Page, IRefreshable
         {
             try
             {
-                await _service.RefreshStatusAsync(_cts.Token);
+                await service.RefreshStatusAsync(token);
             }
-            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 return;
             }
@@ -88,9 +91,9 @@ public sealed partial class DevicePage : Page, IRefreshable
             }
             try
             {
-                await _service.RefreshEventsAsync(_cts.Token);
+                await service.RefreshEventsAsync(token);
             }
-            catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
                 return;
             }
@@ -118,19 +121,22 @@ public sealed partial class DevicePage : Page, IRefreshable
 
     private async void OnLoadMore(object sender, RoutedEventArgs e)
     {
-        if (_service == null || _cts == null || _loadingEvents || !_service.HasMoreEvents)
+        var service = _service;
+        var cts = _cts;
+        if (service == null || cts == null || _loadingEvents || _refreshing || !service.HasMoreEvents)
         {
             return;
         }
+        var token = cts.Token;
         _loadingEvents = true;
         EventsBusy.IsActive = true;
         LoadMoreButton.IsEnabled = false;
         try
         {
-            await _service.LoadMoreEventsAsync(_cts.Token);
+            await service.LoadMoreEventsAsync(token);
             UpdateEvents();
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
         catch (Exception ex)

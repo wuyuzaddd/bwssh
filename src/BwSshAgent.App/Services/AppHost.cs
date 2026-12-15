@@ -94,7 +94,7 @@ public sealed class AppHost
                 _caRuntime.CreateApproverTokenProvider(),
                 new WindowsHelloApprovalGate(),
                 Log.Warn);
-            _deviceLifecycle = _caRuntime.CreateDeviceLifecycleService(Log.Warn);
+            _deviceLifecycle = _caRuntime.CreateDeviceLifecycleService(Log.Warn, localGrants: _localGrants);
             return _caProvider;
         }
         catch (Exception ex)

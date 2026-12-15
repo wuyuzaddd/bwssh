@@ -499,7 +499,7 @@ public class CaApprovalTests
     {
         using var fixture = CreateFixture();
         var now = Now;
-        var good = MakeJwt(fixture.Identity, now, includeFingerprint: true);
+        var good = MakeJwt(fixture.Identity, now);
         var provider = new MdmApproverTokenProvider(_ => Task.FromResult<string?>(good), new FixedTime(now));
         var token = await provider.GetTokenAsync(fixture.Identity, TestContext.Current.CancellationToken);
         Assert.Equal("CORP\\alice", token.Subject);
@@ -525,7 +525,7 @@ public class CaApprovalTests
         await Assert.ThrowsAsync<CaApprovalException>(() =>
             new MdmApproverTokenProvider(_ => Task.FromResult<string?>(expired), new FixedTime(now))
                 .GetTokenAsync(fixture.Identity, TestContext.Current.CancellationToken));
-        var wrongMtls = MakeJwt(fixture.Identity, now, includeFingerprint: true, fingerprint: new string('0', 64));
+        var wrongMtls = MakeJwt(fixture.Identity, now, fingerprint: new string('0', 64));
         var mismatch = await Assert.ThrowsAsync<CaApprovalException>(() =>
             new MdmApproverTokenProvider(_ => Task.FromResult<string?>(wrongMtls), new FixedTime(now))
                 .GetTokenAsync(fixture.Identity, TestContext.Current.CancellationToken));
@@ -533,6 +533,97 @@ public class CaApprovalTests
 
         // No file is created by the provider in the fixture directory.
         Assert.Empty(Directory.GetFiles(fixture.Dir.Path, "*", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task ApproverTokenRequiresTopLevelMtlsFingerprintClaim()
+    {
+        using var fixture = CreateFixture();
+        var now = Now;
+        var missing = MakeJwt(fixture.Identity, now, omitFingerprint: true);
+        var empty = MakeJwt(fixture.Identity, now, fingerprint: " ");
+        var invalid = MakeJwt(fixture.Identity, now, fingerprint: "not-a-sha256");
+        var cnfOnly = MakeJwt(fixture.Identity, now, fingerprintInCnf: true);
+        var mismatch = MakeJwt(fixture.Identity, now, fingerprint: new string('0', 64));
+        foreach (var jwt in new[] { missing, empty, invalid, cnfOnly, mismatch })
+        {
+            var ex = await Assert.ThrowsAsync<CaApprovalException>(() =>
+                new MdmApproverTokenProvider(_ => Task.FromResult<string?>(jwt), new FixedTime(now))
+                    .GetTokenAsync(fixture.Identity, TestContext.Current.CancellationToken));
+            Assert.DoesNotContain(jwt, ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(new string('0', 64), ex.Message, StringComparison.Ordinal);
+        }
+
+        var upper = MakeJwt(fixture.Identity, now,
+            fingerprint: fixture.Identity.GetMtlsCertificateSha256().ToUpperInvariant());
+        var token = await new MdmApproverTokenProvider(_ => Task.FromResult<string?>(upper), new FixedTime(now))
+            .GetTokenAsync(fixture.Identity, TestContext.Current.CancellationToken);
+        Assert.Equal(fixture.Identity.GetMtlsCertificateSha256(), token.DeviceMtlsFingerprintSha256);
+    }
+
+    [Fact]
+    public async Task DirectPendingApprovalAcceptsOmittedTransportHop()
+    {
+        using var fixture = CreateFixture();
+        var node = PendingNode(RequestId, 1, "DIRECT");
+        var detailNode = PendingNode(RequestId, 1, "DIRECT");
+        Assert.True(node.Remove("transport_hop"));
+        Assert.True(detailNode.Remove("transport_hop"));
+        fixture.Handler.Respond = request =>
+        {
+            if (request.PathAndQuery == $"/v1/approvals/{RequestId}")
+            {
+                return Json(HttpStatusCode.OK, detailNode);
+            }
+            if (request.PathAndQuery.StartsWith("/v1/approvals/pending", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, new JsonObject
+                {
+                    ["items"] = new JsonArray(node),
+                    ["next_cursor"] = null,
+                    ["server_time"] = Now,
+                    ["poll_after_seconds"] = 5,
+                });
+            }
+            return Json(HttpStatusCode.NotFound, new JsonObject());
+        };
+
+        var snapshot = await fixture.Service.RefreshAsync(TestContext.Current.CancellationToken);
+        var pending = Assert.Single(snapshot.Items);
+        Assert.Equal("DIRECT", pending.ConnectionMode);
+        Assert.Null(pending.TransportHop);
+
+        var detail = await fixture.Service.GetDetailAsync(RequestId, TestContext.Current.CancellationToken);
+        Assert.Equal("DIRECT", detail.ConnectionMode);
+        Assert.Null(detail.TransportHop);
+    }
+
+    [Fact]
+    public async Task PendingListRejectsDefaultServerTimeAndNullItem()
+    {
+        using var defaultTime = CreateFixture();
+        defaultTime.Handler.Respond = _ => Json(HttpStatusCode.OK, new JsonObject
+        {
+            ["items"] = new JsonArray(PendingNode(RequestId, 1, "DIRECT")),
+            ["next_cursor"] = null,
+            ["server_time"] = DateTimeOffset.MinValue,
+            ["poll_after_seconds"] = 5,
+        });
+        await Assert.ThrowsAsync<CaProtocolException>(() =>
+            defaultTime.Service.RefreshAsync(TestContext.Current.CancellationToken));
+
+        using var nullItem = CreateFixture();
+        var items = new JsonArray();
+        items.Add((JsonNode?)null);
+        nullItem.Handler.Respond = _ => Json(HttpStatusCode.OK, new JsonObject
+        {
+            ["items"] = items,
+            ["next_cursor"] = null,
+            ["server_time"] = Now,
+            ["poll_after_seconds"] = 5,
+        });
+        await Assert.ThrowsAsync<CaProtocolException>(() =>
+            nullItem.Service.RefreshAsync(TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -947,9 +1038,10 @@ public class CaApprovalTests
         TimeSpan? lifetime = null,
         string amr = "WINDOWS_HELLO",
         string? deviceUuid = null,
-        bool includeFingerprint = false,
         string? fingerprint = null,
-        DateTimeOffset? authTime = null)
+        DateTimeOffset? authTime = null,
+        bool omitFingerprint = false,
+        bool fingerprintInCnf = false)
     {
         var auth = authTime ?? now;
         var exp = auth + (lifetime ?? TimeSpan.FromMinutes(5));
@@ -963,12 +1055,20 @@ public class CaApprovalTests
             ["aud"] = "sshca-approvals",
             ["exp"] = exp.ToUnixTimeSeconds(),
         };
-        if (includeFingerprint)
+        if (!omitFingerprint)
         {
-            payload["cnf"] = new JsonObject
+            var mtls = fingerprint ?? identity.GetMtlsCertificateSha256();
+            if (fingerprintInCnf)
             {
-                ["mtls_fingerprint_sha256"] = fingerprint ?? identity.GetMtlsCertificateSha256(),
-            };
+                payload["cnf"] = new JsonObject
+                {
+                    ["mtls_fingerprint_sha256"] = mtls,
+                };
+            }
+            else
+            {
+                payload["mtls_fingerprint_sha256"] = mtls;
+            }
         }
         var body = Base64Url(Encoding.UTF8.GetBytes(payload.ToJsonString()));
         var signature = Base64Url(Encoding.UTF8.GetBytes("test-jwt-signature-not-verified-by-client"));

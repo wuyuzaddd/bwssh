@@ -530,4 +530,133 @@ public class CaLocalGrantTests
         Assert.Throws<CaValidationException>(() => CaLocalGrantRules.ValidateForRequest(
             grant with { ExpiresAt = grant.IssuedAt.AddSeconds(30) }, request));
     }
+    [Fact]
+    public async Task ConcurrentClearAndGrantMutationNeverLeavesStaleGrantOrFile()
+    {
+        var clears = new (string Name, Action<LocalGrantService> Clear)[]
+        {
+            ("disable_auto_sign", service => service.DisableAutoSign()),
+            ("revoke_all", service => service.RevokeAllGrants()),
+            ("locked", service => service.OnLocked()),
+            ("suspended", service => service.OnSuspended()),
+            ("unlocked", service => service.OnUnlocked()),
+            ("logged_out", service => service.OnLoggedOut()),
+            ("device_revoked", service => service.OnDeviceRevoked()),
+        };
+        foreach (var (name, clear) in clears)
+        {
+            foreach (var autoSign in new[] { false, true })
+            {
+                using var dir = new CaTempDirectory();
+                var time = new MutableTimeProvider();
+                var identity = AuditTestSupport.Identity();
+                var store = new LocalGrantStore(
+                    Path.Combine(dir.Path, "grants"), new TestSecretProtector(), time);
+                using var entered = new ManualResetEventSlim();
+                using var release = new ManualResetEventSlim();
+                var blockLoader = new int[1];
+                using var service = new LocalGrantService(store, () =>
+                {
+                    if (Volatile.Read(ref blockLoader[0]) == 1)
+                    {
+                        entered.Set();
+                        release.Wait(TimeSpan.FromSeconds(30));
+                    }
+                    return identity;
+                }, new FixedReauthGate(), time);
+                await service.EnableAutoSignAsync(confirmed: true, 15);
+                var firstScope = new LocalGrantScope(
+                    identity.DeviceUuid, ProcessIdentity + "|first", CaTestData.TargetUuid, "deploy", Fingerprint);
+                var targetScope = new LocalGrantScope(
+                    identity.DeviceUuid,
+                    ProcessIdentity + "|" + name + "|" + autoSign,
+                    CaTestData.TargetUuid,
+                    "deploy",
+                    Fingerprint);
+                Assert.NotNull(autoSign
+                    ? service.TryGetOrCreateAutoSignGrant(firstScope)
+                    : service.CreateGrant(firstScope, time.GetUtcNow()));
+                Assert.Equal(1, service.ActiveGrantCount);
+                Assert.True(File.Exists(store.FilePath));
+
+                Volatile.Write(ref blockLoader[0], 1);
+                var mutation = Task.Run<CaLocalGrant?>(() => autoSign
+                    ? service.TryGetOrCreateAutoSignGrant(targetScope)
+                    : service.CreateGrant(targetScope, time.GetUtcNow()));
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)),
+                    "mutation did not reach identity loader: " + name);
+                var clearTask = Task.Run(() => clear(service));
+                var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(250);
+                while (store.Count != 0 && !clearTask.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    Thread.Sleep(5);
+                }
+                release.Set();
+                var grant = await mutation;
+                await clearTask;
+                Assert.NotNull(grant);
+                Assert.Equal(0, service.ActiveGrantCount);
+                Assert.False(File.Exists(store.FilePath), name + " left local-grants.dat");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentDisposeAndGrantMutationNeverLeavesStaleGrantOrFile()
+    {
+        foreach (var autoSign in new[] { false, true })
+        {
+            using var dir = new CaTempDirectory();
+            var time = new MutableTimeProvider();
+            var identity = AuditTestSupport.Identity();
+            var store = new LocalGrantStore(
+                Path.Combine(dir.Path, "grants"), new TestSecretProtector(), time);
+            using var entered = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var blockLoader = new int[1];
+            var service = new LocalGrantService(store, () =>
+            {
+                if (Volatile.Read(ref blockLoader[0]) == 1)
+                {
+                    entered.Set();
+                    release.Wait(TimeSpan.FromSeconds(30));
+                }
+                return identity;
+            }, new FixedReauthGate(), time);
+            try
+            {
+                await service.EnableAutoSignAsync(confirmed: true, 15);
+                var scope = new LocalGrantScope(
+                    identity.DeviceUuid,
+                    ProcessIdentity + "|dispose|" + autoSign,
+                    CaTestData.TargetUuid,
+                    "deploy",
+                    Fingerprint);
+                Volatile.Write(ref blockLoader[0], 1);
+                var mutation = Task.Run<CaLocalGrant?>(() => autoSign
+                    ? service.TryGetOrCreateAutoSignGrant(scope)
+                    : service.CreateGrant(scope, time.GetUtcNow()));
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)),
+                    "mutation did not reach identity loader for dispose");
+                var disposeTask = Task.Run(() => service.Dispose());
+                var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(250);
+                while (!disposeTask.IsCompleted && DateTime.UtcNow < deadline)
+                {
+                    Thread.Sleep(5);
+                }
+                release.Set();
+                var grant = await mutation;
+                await disposeTask;
+                Assert.NotNull(grant);
+                Assert.Equal(0, service.ActiveGrantCount);
+                Assert.False(File.Exists(store.FilePath));
+                Assert.Throws<ObjectDisposedException>(() => service.CreateGrant(scope, time.GetUtcNow()));
+            }
+            finally
+            {
+                release.Set();
+                service.Dispose();
+            }
+        }
+    }
 }

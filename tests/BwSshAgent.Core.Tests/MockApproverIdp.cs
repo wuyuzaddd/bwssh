@@ -52,10 +52,7 @@ internal sealed class MockApproverIdp : IApproverTokenProvider, IDisposable
             ["auth_time"] = now.ToUnixTimeSeconds(),
             ["aud"] = Audience,
             ["exp"] = now.Add(Lifetime).ToUnixTimeSeconds(),
-            ["cnf"] = new JsonObject
-            {
-                ["mtls_fingerprint_sha256"] = identity.GetMtlsCertificateSha256(),
-            },
+            ["mtls_fingerprint_sha256"] = identity.GetMtlsCertificateSha256(),
         };
         var body = Base64Url(Encoding.UTF8.GetBytes(payload.ToJsonString()));
         var signingInput = header + "." + body;
@@ -123,6 +120,13 @@ internal sealed class MockApproverIdp : IApproverTokenProvider, IDisposable
                 return false;
             }
             if (!string.Equals(payload["aud"]?.GetValue<string>(), Audience, StringComparison.Ordinal))
+            {
+                return false;
+            }
+            var mtlsFingerprint = payload["mtls_fingerprint_sha256"]?.GetValue<string>();
+            if (string.IsNullOrEmpty(mtlsFingerprint) ||
+                mtlsFingerprint.Length != 64 ||
+                !mtlsFingerprint.All(Uri.IsHexDigit))
             {
                 return false;
             }
