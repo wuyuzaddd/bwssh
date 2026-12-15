@@ -69,6 +69,46 @@ jobs:
         shell: pwsh
         run: ./build.ps1 -Version 0.0.0 -Architecture "${{ matrix.arch }}" -Configuration Release -SkipInstaller
 
+  linux:
+    name: Linux (x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install Avalonia Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1 libx11-6 libice6 libsm6 libgl1 libxext6 libxrender1 \
+            libxi6 libxcursor1 libxrandr2 libxinerama1
+          sudo apt-get install -y --no-install-recommends libgtk-3-0t64 \
+            || sudo apt-get install -y --no-install-recommends libgtk-3-0
+
+      - name: Restore Linux solution
+        run: dotnet restore BwSshAgent.Linux.sln
+
+      - name: Build Linux solution
+        run: dotnet build BwSshAgent.Linux.sln -c Release --no-restore
+
+      - name: Headless Linux tests (fake Unix-socket daemon)
+        run: dotnet test --project tests/BwSshAgent.Linux.Tests/BwSshAgent.Linux.Tests.csproj -c Release --no-build
+
+      - name: Publish linux-x64 package
+        run: dotnet publish src/BwSshAgent.Linux/BwSshAgent.Linux.csproj -c Release -r linux-x64 --self-contained true -p:Version=0.0.0 -o artifacts/linux-x64
+
+      - name: Upload linux-x64 package
+        uses: actions/upload-artifact@v7
+        with:
+          name: bwssh-linux-x64
+          path: artifacts/linux-x64
+          if-no-files-found: error
+          retention-days: 14
+
   macos:
     name: macOS (${{ matrix.arch }})
     # macOS compile/test is deferred for now (unreliable hosted arm64 capacity). Push/PR runs
