@@ -117,6 +117,16 @@ public sealed class CaRuntime : IDisposable
             timeProvider,
             diagnostics);
 
+    /// <summary>Builds the device lifecycle status/event reader over this runtime's store and pinned mTLS client factory.</summary>
+    public CaDeviceLifecycleService CreateDeviceLifecycleService(
+        Action<string>? diagnostics = null,
+        TimeProvider? timeProvider = null) =>
+        new(
+            Store,
+            CaClients.CreateDeviceFactory(ClientOptions(diagnostics)),
+            timeProvider,
+            diagnostics);
+
     /// <summary>Builds the credential provider over this runtime's store, targets and MDM profile.</summary>
     public CaCredentialProvider CreateProvider(
         Action<string>? diagnostics = null,
