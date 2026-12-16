@@ -683,7 +683,7 @@ public sealed class BreakGlassService : IDisposable
                 try
                 {
                     installed = new BreakGlassInstalledIdentity(
-                        key.Seed, record!.CertificateLine!, record.EntitlementId!);
+                        key!.Seed, record!.CertificateLine!, record.EntitlementId!);
                     if (_agentSink != null)
                     {
                         _agentSink.InstallBreakGlassIdentity(installed);

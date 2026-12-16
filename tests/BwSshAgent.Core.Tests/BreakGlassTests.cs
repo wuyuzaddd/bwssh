@@ -356,7 +356,7 @@ public class BreakGlassTests
         Assert.Equal(0, newRecord.RenewalFailures);
         Assert.Null(newRecord.NextRenewalAttemptAt);
         Assert.True(newRecord.LastRenewalAt > oldRecord.LastRenewalAt);
-        Assert.Equal(2, fixture.Ca.Requests.Count(r => r.Path == "/v1/certificates" && r.Method == "POST"));
+        Assert.Equal(3, fixture.Ca.Requests.Count(r => r.Path == "/v1/certificates" && r.Method == "POST"));
         var lastRequest = JsonNode.Parse(
             fixture.Ca.Requests.Last(r => r.Path == "/v1/certificates").Body)!;
         Assert.Null(lastRequest["replaces_request_id"]);
