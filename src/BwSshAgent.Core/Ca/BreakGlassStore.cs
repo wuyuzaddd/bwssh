@@ -182,7 +182,7 @@ public sealed class BreakGlassStore
     {
         Directory.CreateDirectory(_directory);
         ProtectDirectory(_directory);
-        var plain = JsonSerializer.SerializeToUtf8Bytes(new ClearPendingMarker
+        var plain = JsonSerializer.SerializeToUtf8Bytes(new ClearPendingMarkerData
         {
             Version = Version,
             Reason = string.IsNullOrWhiteSpace(reason) ? "clear_pending" : reason,
@@ -285,7 +285,7 @@ public sealed class BreakGlassStore
         }
     }
 
-    private sealed class ClearPendingMarker
+    private sealed class ClearPendingMarkerData
     {
         public int Version { get; set; }
         public string? Reason { get; set; }
