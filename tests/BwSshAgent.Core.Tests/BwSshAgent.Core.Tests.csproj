@@ -16,6 +16,9 @@
   <ItemGroup>
     <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="contract-schemas/*.json" Link="contract-schemas/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="contract-schemas/examples/*.json" Link="contract-schemas/examples/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="contract-schemas/examples/invalid/*.json" Link="contract-schemas/examples/invalid/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="golden/*.json" Link="golden/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Using Include="Xunit" />
   </ItemGroup>
 </Project>

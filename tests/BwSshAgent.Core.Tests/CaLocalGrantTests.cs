@@ -170,7 +170,7 @@ public class CaLocalGrantTests
             };
             if (enableAutoSign)
             {
-                await grants.EnableAutoSignAsync(confirmed: true, 15, default);
+                await grants.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
             }
             var diagnostics = new List<string>();
             var provider = new CaCredentialProvider(
@@ -272,25 +272,25 @@ public class CaLocalGrantTests
         fixture.Gate.Failure = new CaApprovalGateException("cancelled");
 
         await Assert.ThrowsAsync<CaLocalGrantException>(() =>
-            fixture.Service.EnableAutoSignAsync(confirmed: false, 15));
+            fixture.Service.EnableAutoSignAsync(confirmed: false, 15, TestContext.Current.CancellationToken));
         Assert.Equal(0, fixture.Gate.Calls);
         Assert.False(fixture.Service.AutoSignEnabled);
 
         await Assert.ThrowsAsync<CaValidationException>(() =>
-            fixture.Service.EnableAutoSignAsync(confirmed: true, 0));
+            fixture.Service.EnableAutoSignAsync(confirmed: true, 0, TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<CaValidationException>(() =>
-            fixture.Service.EnableAutoSignAsync(confirmed: true, 1441));
+            fixture.Service.EnableAutoSignAsync(confirmed: true, 1441, TestContext.Current.CancellationToken));
         Assert.Equal(0, fixture.Gate.Calls);
 
         await Assert.ThrowsAsync<CaApprovalGateException>(() =>
-            fixture.Service.EnableAutoSignAsync(confirmed: true, 15));
+            fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken));
         Assert.Equal(1, fixture.Gate.Calls);
         Assert.Equal(LocalGrantReauthPurposes.EnableAutoSign, fixture.Gate.LastPurpose);
         Assert.False(fixture.Service.AutoSignEnabled);
         Assert.True(fixture.Service.RequiresReauth);
 
         fixture.Gate.Failure = null;
-        var enabledAt = await fixture.Service.EnableAutoSignAsync(confirmed: true, 1440);
+        var enabledAt = await fixture.Service.EnableAutoSignAsync(confirmed: true, 1440, TestContext.Current.CancellationToken);
         Assert.NotEqual(default, enabledAt);
         Assert.True(fixture.Service.AutoSignEnabled);
         Assert.False(fixture.Service.RequiresReauth);
@@ -307,7 +307,7 @@ public class CaLocalGrantTests
     public async Task ScopeMismatchInEveryComponentNeverReusesGrant()
     {
         using var fixture = ServiceFixture.Create();
-        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
         var scope = fixture.Scope();
         var grant = fixture.Service.TryGetOrCreateAutoSignGrant(scope)!;
         Assert.Equal(grant.GrantId, fixture.Service.TryGetOrCreateAutoSignGrant(scope)!.GrantId);
@@ -342,7 +342,7 @@ public class CaLocalGrantTests
     public async Task ExpiredGrantIsPrunedAndNotReused()
     {
         using var fixture = ServiceFixture.Create();
-        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
         fixture.Time.Advance(BaseTime - fixture.Time.GetUtcNow());
         var scope = fixture.Scope();
         var first = fixture.Service.TryGetOrCreateAutoSignGrant(scope)!;
@@ -367,7 +367,7 @@ public class CaLocalGrantTests
     public async Task LockLogoutRevokeResumeAndUnlockClearAndRequireReauth()
     {
         using var fixture = ServiceFixture.Create();
-        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
         var scope = fixture.Scope();
 
         Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
@@ -380,7 +380,7 @@ public class CaLocalGrantTests
         Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
         Assert.Equal("lock", fixture.Service.LastClearReason);
 
-        await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock);
+        await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock, TestContext.Current.CancellationToken);
         Assert.False(fixture.Service.RequiresReauth);
         Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
 
@@ -390,7 +390,7 @@ public class CaLocalGrantTests
         Assert.False(File.Exists(fixture.Store.FilePath));
         Assert.True(fixture.Service.RequiresReauth);
         Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
-        await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Resume);
+        await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Resume, TestContext.Current.CancellationToken);
         Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
 
         fixture.Service.OnUnlocked();
@@ -398,7 +398,7 @@ public class CaLocalGrantTests
         Assert.True(fixture.Service.RequiresReauth);
         Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
 
-        await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Manual);
+        await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Manual, TestContext.Current.CancellationToken);
         Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
         fixture.Service.RevokeAllGrants();
         Assert.Equal(0, fixture.Service.ActiveGrantCount);
@@ -408,7 +408,7 @@ public class CaLocalGrantTests
         fixture.Service.OnLoggedOut();
         Assert.False(fixture.Service.AutoSignEnabled);
         Assert.Equal(0, fixture.Service.ActiveGrantCount);
-        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
         Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(scope));
         fixture.Service.OnDeviceRevoked();
         Assert.False(fixture.Service.AutoSignEnabled);
@@ -430,7 +430,7 @@ public class CaLocalGrantTests
         foreach (var (name, clear) in keepAutoSign)
         {
             using var fixture = ServiceFixture.Create();
-            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
             Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
             clear(fixture.Service);
             Assert.True(fixture.Service.AutoSignEnabled, name);
@@ -438,7 +438,7 @@ public class CaLocalGrantTests
             Assert.Equal(0, fixture.Service.ActiveGrantCount);
             Assert.False(File.Exists(fixture.Store.FilePath), name);
             Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
-            await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock);
+            await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock, TestContext.Current.CancellationToken);
             Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
         }
 
@@ -451,7 +451,7 @@ public class CaLocalGrantTests
         foreach (var (name, clear) in disableAutoSign)
         {
             using var fixture = ServiceFixture.Create();
-            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
             Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
             clear(fixture.Service);
             Assert.False(fixture.Service.AutoSignEnabled, name);
@@ -459,7 +459,7 @@ public class CaLocalGrantTests
             Assert.Equal(0, fixture.Service.ActiveGrantCount);
             Assert.False(File.Exists(fixture.Store.FilePath), name);
             Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
-            await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Manual);
+            await fixture.Service.ReauthenticateAsync(LocalGrantReauthPurposes.Manual, TestContext.Current.CancellationToken);
             Assert.False(fixture.Service.AutoSignEnabled, name);
             Assert.Null(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
         }
@@ -480,7 +480,7 @@ public class CaLocalGrantTests
         foreach (var (name, clear, disablesAutoSign, reason) in clears)
         {
             using var fixture = ServiceFixture.Create();
-            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+            await fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
             Assert.NotNull(fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope()));
             Assert.True(File.Exists(fixture.Store.FilePath));
 
@@ -517,8 +517,8 @@ public class CaLocalGrantTests
             var (dir, service, _) = CreateRaceFixture(gate);
             try
             {
-                var enable = service.EnableAutoSignAsync(confirmed: true, 15);
-                await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+                var enable = service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
+                await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
                 clear(service);
                 gate.Complete();
                 await Assert.ThrowsAsync<CaLocalGrantException>(() => enable);
@@ -557,11 +557,11 @@ public class CaLocalGrantTests
                 var identity = AuditTestSupport.Identity();
                 var scope = new LocalGrantScope(
                     identity.DeviceUuid, ProcessIdentity + "|race", CaTestData.TargetUuid, "deploy", Fingerprint);
-                await service.EnableAutoSignAsync(confirmed: true, 15);
+                await service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
                 service.OnLocked();
                 gate.Block = true;
-                var reauth = service.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock);
-                await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+                var reauth = service.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock, TestContext.Current.CancellationToken);
+                await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
                 clear(service);
                 gate.Complete();
                 await Assert.ThrowsAsync<CaLocalGrantException>(() => reauth);
@@ -584,8 +584,8 @@ public class CaLocalGrantTests
         var (dir, service, _) = CreateRaceFixture(gate);
         try
         {
-            var enable = service.EnableAutoSignAsync(confirmed: true, 15);
-            await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+            var enable = service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
+            await gate.Entered.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             service.Dispose();
             gate.Complete();
             await Assert.ThrowsAsync<CaLocalGrantException>(() => enable);
@@ -602,11 +602,11 @@ public class CaLocalGrantTests
         var (reauthDir, reauthService, _) = CreateRaceFixture(reauthGate);
         try
         {
-            await reauthService.EnableAutoSignAsync(confirmed: true, 15);
+            await reauthService.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
             reauthService.OnLocked();
             reauthGate.Block = true;
-            var reauth = reauthService.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock);
-            await reauthGate.Entered.WaitAsync(TimeSpan.FromSeconds(10));
+            var reauth = reauthService.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock, TestContext.Current.CancellationToken);
+            await reauthGate.Entered.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             reauthService.Dispose();
             reauthGate.Complete();
             await Assert.ThrowsAsync<CaLocalGrantException>(() => reauth);
@@ -623,7 +623,7 @@ public class CaLocalGrantTests
     public async Task NewStoreNeverLoadsGrantsAcrossRestartAndSecretMaterialNeverLeaks()
     {
         using var fixture = ServiceFixture.Create();
-        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15);
+        await fixture.Service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
         var grant = fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope())!;
         Assert.True(File.Exists(fixture.Store.FilePath));
 
@@ -717,7 +717,7 @@ public class CaLocalGrantTests
             Assert.Null(body.LocalGrant);
             Assert.Single(locked.Provider.PublicKeys);
 
-            await locked.Grants.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock);
+            await locked.Grants.ReauthenticateAsync(LocalGrantReauthPurposes.Unlock, TestContext.Current.CancellationToken);
             locked.Provider.Broker.Destroy(Assert.Single(locked.Provider.PublicKeys).CipherId);
             await locked.Provider.PrepareAsync(locked.Client, TestContext.Current.CancellationToken);
             Assert.NotNull(locked.DeserializeRequest().LocalGrant);
@@ -758,7 +758,7 @@ public class CaLocalGrantTests
     public async Task LocalGrantTtlOneMinuteIsValidAndZeroOrTooLongIsRejected()
     {
         using var fixture = ServiceFixture.Create();
-        await fixture.Service.EnableAutoSignAsync(confirmed: true, 1);
+        await fixture.Service.EnableAutoSignAsync(confirmed: true, 1, TestContext.Current.CancellationToken);
         var grant = fixture.Service.TryGetOrCreateAutoSignGrant(fixture.Scope())!;
         Assert.Equal(TimeSpan.FromMinutes(1), grant.ExpiresAt - grant.IssuedAt);
 
@@ -812,7 +812,7 @@ public class CaLocalGrantTests
                     }
                     return identity;
                 }, new FixedReauthGate(), time);
-                await service.EnableAutoSignAsync(confirmed: true, 15);
+                await service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
                 var firstScope = new LocalGrantScope(
                     identity.DeviceUuid, ProcessIdentity + "|first", CaTestData.TargetUuid, "deploy", Fingerprint);
                 var targetScope = new LocalGrantScope(
@@ -831,9 +831,9 @@ public class CaLocalGrantTests
                 var mutation = Task.Run<CaLocalGrant?>(() => autoSign
                     ? service.TryGetOrCreateAutoSignGrant(targetScope)
                     : service.CreateGrant(targetScope, time.GetUtcNow()));
-                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)),
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
                     "mutation did not reach identity loader: " + name);
-                var clearTask = Task.Run(() => clear(service));
+                var clearTask = Task.Run(() => clear(service), TestContext.Current.CancellationToken);
                 var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(250);
                 while (store.Count != 0 && !clearTask.IsCompleted && DateTime.UtcNow < deadline)
                 {
@@ -873,7 +873,7 @@ public class CaLocalGrantTests
             }, new FixedReauthGate(), time);
             try
             {
-                await service.EnableAutoSignAsync(confirmed: true, 15);
+                await service.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
                 var scope = new LocalGrantScope(
                     identity.DeviceUuid,
                     ProcessIdentity + "|dispose|" + autoSign,
@@ -884,9 +884,9 @@ public class CaLocalGrantTests
                 var mutation = Task.Run<CaLocalGrant?>(() => autoSign
                     ? service.TryGetOrCreateAutoSignGrant(scope)
                     : service.CreateGrant(scope, time.GetUtcNow()));
-                Assert.True(entered.Wait(TimeSpan.FromSeconds(30)),
+                Assert.True(entered.Wait(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken),
                     "mutation did not reach identity loader for dispose");
-                var disposeTask = Task.Run(() => service.Dispose());
+                var disposeTask = Task.Run(() => service.Dispose(), TestContext.Current.CancellationToken);
                 var deadline = DateTime.UtcNow + TimeSpan.FromMilliseconds(250);
                 while (!disposeTask.IsCompleted && DateTime.UtcNow < deadline)
                 {

@@ -259,12 +259,18 @@ public class CaS10EndToEndTests
         {
             AuditSchema.ValidateBatch(batch);
         }
+        var eventIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var batchIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var batch in harness.Server.AuditBatches)
+        {
+            Assert.True(batchIds.Add(batch.BatchId), "client audit batch IDs must be unique: " + batch.BatchId);
+        }
         var events = harness.Server.AuditBatches.SelectMany(b => b.Events).ToList();
-        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var e in events)
         {
             AuditSchema.ValidateEvent(e);
-            Assert.True(ids.Add(e.EventId), "client audit event IDs must be unique");
+            AuditGolden.AssertClientEventFields(e);
+            Assert.True(eventIds.Add(e.EventId), "client audit event IDs must be unique");
             Assert.False(e.EventType.StartsWith("APPROVAL_", StringComparison.Ordinal),
                 "clients must never emit approval/grant audit events: " + e.EventType);
             Assert.Null(e.ApproverUuid);
@@ -283,6 +289,17 @@ public class CaS10EndToEndTests
             Assert.DoesNotContain("Auto_Sign", wire, StringComparison.Ordinal);
             Assert.DoesNotContain("LOCAL_GRANT", wire, StringComparison.Ordinal);
             Assert.DoesNotContain("AUTO_SIGN", wire, StringComparison.Ordinal);
+        }
+        foreach (var raw in harness.Server.AuditRawBatches)
+        {
+            foreach (var forbidden in new[]
+                     {
+                         "APPROVAL_", "Grant_ID", "Grant_Type", "Local_Grant_Status", "Auto_Sign",
+                         "Approval_Method", "LOCAL_GRANT", "AUTO_SIGN",
+                     })
+            {
+                Assert.DoesNotContain(forbidden, raw, StringComparison.Ordinal);
+            }
         }
         Assert.Empty(harness.Server.AuditVerificationErrors);
     }

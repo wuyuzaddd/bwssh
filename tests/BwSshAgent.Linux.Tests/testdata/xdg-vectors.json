@@ -1,0 +1,294 @@
+{
+  "version": 1,
+  "description": "Canonical XDG resolution vectors shared across ssh-ca-linux and T127 clients. {ROOT} is replaced with a private per-test directory owned by the current user.",
+  "vectors": [
+    {
+      "name": "all xdg paths set",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_CONFIG_HOME": "{ROOT}/home/config",
+        "XDG_STATE_HOME": "{ROOT}/home/state",
+        "XDG_RUNTIME_DIR": "{ROOT}/run"
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/home",
+          "mode": 493
+        },
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/run",
+          "mode": 448
+        }
+      ],
+      "expect": {
+        "config_file": "{ROOT}/home/config/ssh-ca/config.json",
+        "state_dir": "{ROOT}/home/state/ssh-ca",
+        "audit_dir": "{ROOT}/home/state/ssh-ca/audit",
+        "credential_dir": "{ROOT}/home/state/ssh-ca/identity",
+        "runtime_dir": "{ROOT}/run/ssh-ca",
+        "socket_path": "{ROOT}/run/ssh-ca/daemon.sock",
+        "agent_socket_path": "{ROOT}/run/ssh-ca/agent.sock",
+        "lock_path": "{ROOT}/run/ssh-ca/daemon.lock"
+      }
+    },
+    {
+      "name": "environment values are trimmed",
+      "env": {
+        "HOME": "  {ROOT}/home  ",
+        "XDG_CONFIG_HOME": "\t{ROOT}/cfg \n",
+        "XDG_STATE_HOME": " {ROOT}/state ",
+        "XDG_RUNTIME_DIR": " {ROOT}/run "
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/home",
+          "mode": 493
+        },
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/run",
+          "mode": 448
+        }
+      ],
+      "expect": {
+        "config_file": "{ROOT}/cfg/ssh-ca/config.json",
+        "state_dir": "{ROOT}/state/ssh-ca",
+        "runtime_dir": "{ROOT}/run/ssh-ca",
+        "socket_path": "{ROOT}/run/ssh-ca/daemon.sock"
+      }
+    },
+    {
+      "name": "state fallback run directory when runtime unset",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_CONFIG_HOME": "{ROOT}/cfg",
+        "XDG_RUNTIME_DIR": "   "
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/home",
+          "mode": 493
+        }
+      ],
+      "expect": {
+        "state_dir": "{ROOT}/home/.local/state/ssh-ca",
+        "runtime_dir": "{ROOT}/home/.local/state/ssh-ca/run",
+        "socket_path": "{ROOT}/home/.local/state/ssh-ca/run/daemon.sock",
+        "agent_socket_path": "{ROOT}/home/.local/state/ssh-ca/run/agent.sock",
+        "lock_path": "{ROOT}/home/.local/state/ssh-ca/run/daemon.lock"
+      }
+    },
+    {
+      "name": "custom state home fallback run directory when runtime unset",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_CONFIG_HOME": "{ROOT}/cfg",
+        "XDG_STATE_HOME": "{ROOT}/custom-state"
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/home",
+          "mode": 493
+        }
+      ],
+      "expect": {
+        "state_dir": "{ROOT}/custom-state/ssh-ca",
+        "audit_dir": "{ROOT}/custom-state/ssh-ca/audit",
+        "credential_dir": "{ROOT}/custom-state/ssh-ca/identity",
+        "runtime_dir": "{ROOT}/custom-state/ssh-ca/run",
+        "socket_path": "{ROOT}/custom-state/ssh-ca/run/daemon.sock",
+        "agent_socket_path": "{ROOT}/custom-state/ssh-ca/run/agent.sock",
+        "lock_path": "{ROOT}/custom-state/ssh-ca/run/daemon.lock"
+      }
+    },
+    {
+      "name": "private existing directory under world-writable ancestor allowed",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_RUNTIME_DIR": "{ROOT}/tmp/like-user/private"
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/home",
+          "mode": 493
+        },
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/tmp",
+          "mode": 1023
+        },
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/tmp/like-user",
+          "mode": 493
+        },
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/tmp/like-user/private",
+          "mode": 448
+        }
+      ],
+      "expect": {
+        "runtime_dir": "{ROOT}/tmp/like-user/private/ssh-ca",
+        "socket_path": "{ROOT}/tmp/like-user/private/ssh-ca/daemon.sock"
+      }
+    },
+    {
+      "name": "uncreated runtime under world-writable ancestor rejected",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_RUNTIME_DIR": "{ROOT}/world/sub"
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/home",
+          "mode": 493
+        },
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/world",
+          "mode": 511
+        }
+      ],
+      "error_contains": "world-writable"
+    },
+    {
+      "name": "symlink in runtime component rejected",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_RUNTIME_DIR": "{ROOT}/link/run"
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/home",
+          "mode": 493
+        },
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/real",
+          "mode": 448
+        },
+        {
+          "op": "symlink",
+          "path": "{ROOT}/link",
+          "target": "{ROOT}/real"
+        }
+      ],
+      "error_contains": "symlink"
+    },
+    {
+      "name": "root HOME rejected",
+      "env": {
+        "HOME": " / "
+      },
+      "error_contains": "HOME"
+    },
+    {
+      "name": "relative HOME rejected",
+      "env": {
+        "HOME": "relative/home"
+      },
+      "error_contains": "HOME"
+    },
+    {
+      "name": "relative HOME rejected with valid XDG_RUNTIME_DIR",
+      "env": {
+        "HOME": "relative/home",
+        "XDG_RUNTIME_DIR": "{ROOT}/run"
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/run",
+          "mode": 448
+        }
+      ],
+      "error_contains": "HOME"
+    },
+    {
+      "name": "root HOME rejected with valid XDG_RUNTIME_DIR",
+      "env": {
+        "HOME": " / ",
+        "XDG_RUNTIME_DIR": "{ROOT}/run"
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/run",
+          "mode": 448
+        }
+      ],
+      "error_contains": "HOME"
+    },
+    {
+      "name": "missing HOME rejected even with valid XDG_RUNTIME_DIR",
+      "env": {
+        "XDG_RUNTIME_DIR": "{ROOT}/run"
+      },
+      "prepare": [
+        {
+          "op": "mkdir",
+          "path": "{ROOT}/run",
+          "mode": 448
+        }
+      ],
+      "error_contains": "HOME"
+    },
+    {
+      "name": "relative XDG_CONFIG_HOME rejected",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_CONFIG_HOME": "config"
+      },
+      "error_contains": "XDG_CONFIG_HOME"
+    },
+    {
+      "name": "root XDG_CONFIG_HOME rejected",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_CONFIG_HOME": "/"
+      },
+      "error_contains": "XDG_CONFIG_HOME"
+    },
+    {
+      "name": "relative XDG_STATE_HOME rejected",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_STATE_HOME": "state"
+      },
+      "error_contains": "XDG_STATE_HOME"
+    },
+    {
+      "name": "root XDG_STATE_HOME rejected",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_STATE_HOME": "/"
+      },
+      "error_contains": "XDG_STATE_HOME"
+    },
+    {
+      "name": "relative XDG_RUNTIME_DIR rejected",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_RUNTIME_DIR": "run"
+      },
+      "error_contains": "XDG_RUNTIME_DIR"
+    },
+    {
+      "name": "root XDG_RUNTIME_DIR rejected",
+      "env": {
+        "HOME": "{ROOT}/home",
+        "XDG_RUNTIME_DIR": "/"
+      },
+      "error_contains": "XDG_RUNTIME_DIR"
+    }
+  ]
+}

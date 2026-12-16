@@ -3,6 +3,7 @@
 | Document | Description |
 | --- | --- |
 | [CA mode (Windows)](ca-mode.md) · [English](ca-mode.en.md) | Enterprise CA mode (S10): manifest/approver-token configuration, pinned TLS bundle, `targets.json`, certificate lifecycle, approval inbox/decisions, routing/15s fallback, Single-Device and non-GUI rules, LocalGrant/auto-sign, device lifecycle and 60/30-day prompts, audit upload and distinct 30-day/7-day retention, troubleshooting, security notes and manual SSH acceptance |
+| [Linux GUI (Avalonia)](linux-gui.md) | Linux per-OS-user GUI: daemon status, approval inbox/decisions with PAM re-authentication and routing/fallback, LocalGrant/auto-sign management, device lifecycle events and notifications, troubleshooting |
 | [macOS development](../macos/README.md) | Building, testing and debugging the macOS app |
 | [Demo assets](demo/) | Source files and render script for the README animations |
 

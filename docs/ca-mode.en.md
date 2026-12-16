@@ -334,7 +334,7 @@ Diagnostics:
 - LocalGrant hit/miss (scope/new public-key fingerprint), lock clear, re-authentication after unlock, and CA audit fields `Grant_*`/`Auto_Sign`/`Local_Grant_Status` (including `REJECTED:<REASON>`) generated and validated independently by the mock CA; client-uploaded audit has no approval/grant events, duplicate event IDs or forged fields;
 - device status/event pagination, 60/30-day thresholds and approaching/expired/revoked prompts;
 - audit retention: asserts the local desktop audit log is 30 days and separately asserts the CA outbox defaults 7 days / 5000 events / 4 MiB and oldest-drop behavior;
-- the mock CA independently verifies the audit signature with the **enrollment public key** over RFC 8785 canonical bytes and validates the full contract v1.4.0 schema copy;
+- the mock CA independently verifies the audit signature with the **enrollment public key** over RFC 8785 canonical bytes and validates the full contract v1.4.0 schema copy; actual client-emitted events also match the shared Windows/Linux `golden/client-audit-fields.json` field fixture and golden audit examples, and contain no `APPROVAL_*` or `Grant_*`/`Auto_Sign` approval/grant audit fields (CA is the sole source);
 - real `ssh-keygen -s` signs the certificate and `ssh-keygen -L` checks type/principals/validity/Key ID;
 - asserts certificate and agent identity principal/Key ID/Comment contain no device UUID;
 - scans client data directories, LocalGrant storage and logs for ephemeral keys, certificate blobs, plaintext device tokens/tokens and private material; identity/grant files are DPAPI/opaque ciphertext;
