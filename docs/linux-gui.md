@@ -1,4 +1,4 @@
-# Linux GUI (Avalonia): status, approvals, LocalGrant and notifications
+# Linux GUI (Avalonia): status, approvals, LocalGrant, BreakGlass and notifications
 
 `src/BwSshAgent.Linux` is a standalone `net10.0` Avalonia desktop app for
 Linux. It is a thin UI on top of the per-OS-user `ssh-ca-daemon` Unix-socket
@@ -30,7 +30,7 @@ dotnet test --project tests/BwSshAgent.Linux.Tests/BwSshAgent.Linux.Tests.csproj
 ```
 
 The tests are headless and require no display. Windows Core tests also include
-the contract-v1.4.0 audit consistency/golden-fixture suite; Linux tests start a
+the contract-v1.5.0 audit consistency/golden-fixture suite; Linux tests start a
 fake daemon on a real Unix domain socket and exercise the production JSON-RPC
 client, PAM flow, notification sink and view models: status/trust/device
 errors, approval
@@ -38,7 +38,12 @@ list/detail display fields, `poll_after_seconds`/`next_cursor` polling, 409
 refreshes, APPROVE/DENY PAM challenge/cancel/failure/timeout, remembered
 authorization, routing/fallback and single-device/two-person 403/409
 classification, LocalGrant list/get/status/enable/reenable/reauth/clear and
-confirmation/TTL validation, device lifecycle history/empty state/server
+confirmation/TTL validation, BreakGlass status/request/renew/reauth/activate/
+clear RPC parameters and stable error-code mapping (`-32031`..`-32034`), full
+pre-PAM field-format validation, offline activation reason/confirmation/PAM
+challenge/cancel/failure and bounded backoff `breakglass.activation_result`
+polling (slow success/failure and explicit timeout), confirmation-reset flows,
+device-revoked/entitlement-expired/revoked/not-yet-valid disabled states, device lifecycle history/empty state/server
 thresholds, nullable `approval_enabled` gating, notifications, UI dispatcher
 marshaling/recording-dispatcher guards, action-gate concurrency/reentrancy,
 poller lifecycle/auto-refresh/backoff (lock/clear/expiry/revocation without
@@ -120,6 +125,10 @@ failures separately from daemon RPC error codes:
 | `-32021` | Approval conflict (HTTP 409): stale revision, already decided, no longer pending |
 | `-32022` | Approval request to the CA timed out |
 | `-32030` | PAM re-authentication required for LocalGrant enable/reauth |
+| `-32031` | BreakGlass PAM re-authentication required or stale |
+| `-32032` | BreakGlass invalid request/confirmation/reason or inactive/revoked/expired entitlement/target/TTL rejection |
+| `-32033` | BreakGlass unavailable (CA/cache/PAM/device context unavailable or protected cache state unsafe/corrupt) |
+| `-32034` | BreakGlass cache metadata or executable cached certificate unavailable |
 
 RPC methods used by the GUI:
 
@@ -131,12 +140,20 @@ RPC methods used by the GUI:
 - `approval.decide` — signed APPROVE/DENY through the daemon;
 - `localgrant.list`, `localgrant.status`, `localgrant.get`,
   `localgrant.enable`, `localgrant.reenable`, `localgrant.reauth`,
-  `localgrant.clear` — LocalGrant/auto-sign management.
+  `localgrant.clear` — LocalGrant/auto-sign management;
+- `breakglass.status`, `breakglass.request`, `breakglass.renew`,
+  `breakglass.reauth`, `breakglass.activate`, `breakglass.activation_result`,
+  `breakglass.clear` — BreakGlass status, online cache issuance/renewal,
+  re-authentication, daemon-orchestrated offline activation, final activation
+  result and cache clear.
 
-The GUI never sends `LOCAL_GRANT`, never writes approval/grant audit records or
-device heartbeat/status events, and never calls `audit.upload`. The CA remains
-the sole authority for approval/grant audit, routing/fallback, Single-Device
-Mode, two-person rules and certificate signing.
+The GUI never sends `LOCAL_GRANT`, never writes approval/grant/BreakGlass
+activation audit records or device heartbeat/status events, and never calls
+`audit.upload`. The GUI does not contact the CA over HTTP and does not read or
+write BreakGlass keys/cache files; all BreakGlass state and actions go through
+the same-OS-user daemon JSON-RPC socket. The CA/daemon remain the sole authority
+for approval/grant/activation audit, routing/fallback, Single-Device Mode,
+two-person rules, BreakGlass cache issuance and certificate signing.
 
 ## Status, device lifecycle and entry gating
 
@@ -258,6 +275,76 @@ The LocalGrant card manages remembered authorization without exposing secrets:
 - Auto-sign scope is exact; a new process/Target/Principal/key fingerprint
   mints a new grant. The UI states **永久批准 ≠ 永久证书**.
 
+## BreakGlass emergency cache and offline activation
+
+The BreakGlass card is a thin Avalonia UI over the T136 daemon RPC contract
+(contract v1.5.0). Emergency CA is deferred and not used; the GUI never calls
+CA HTTP endpoints, never reads/writes keys or the encrypted cache, and never
+creates BreakGlass activation audit events itself.
+
+- **Status**: displays non-secret `initialized`/`cached`, cache state (no cache,
+  valid, expired, revoked, unavailable/error), entitlement ID/status/window/
+  source/enabled, allowed target UUIDs, target UUID/hostname/IP, principal,
+  cached `request_id`, serial, public-key fingerprint, validity, issued/last
+  renewed/next renewal timestamps, `last_reauth_at`, `reauth_required` and
+  sanitized `last_error`. Private keys, master keys, bearer tokens and
+  certificate lines never cross RPC or appear in the UI/logs/notifications.
+- **Disabled/alert states**: device revocation (from `device.status`) disables
+  request, renewal, re-auth and activation and shows an alert with the reason;
+  entitlement `REVOKED`/`EXPIRED`/`SCHEDULED` or an expired/not-yet-valid
+  cached certificate disables renewal and activation with an explanatory alert.
+  Normal activation is enabled only for an effective ACTIVE entitlement plus an
+  executable, unexpired cached certificate; the daemon/service layer still
+  records contract failure events when called directly. `Clear` remains
+  available as the local recovery action. Daemon unavailable/transport errors
+  and `-32031`..`-32034` are classified with safe messages.
+- **Request**: the form takes `entitlement_id` (1–128 chars matching
+  `^[A-Za-z0-9._:-]+$`), canonical target UUID, target hostname (1–253),
+  target IPv4/IPv6, SSH principal (not a UUID), optional TTL (default `86400`,
+  validated `300..604800`) and an explicit confirmation checkbox. Unchecked
+  confirmation or any invalid field/TTL is rejected before any PAM prompt or
+  RPC. The GUI runs the existing PAM `auth.start`/`auth.respond`/`auth.cancel`
+  flow, then calls `breakglass.request` with `confirmed=true` and exact
+  parameters, applies the returned status and refreshes.
+- **Renew**: requires explicit confirmation plus fresh PAM re-authentication
+  before calling `breakglass.renew{confirmed:true}`; the button and pre-PAM
+  gate require an initialized, cached executable certificate with an ACTIVE
+  entitlement and no expired/not-yet-valid certificate. Automatic 6-hour renewal
+  runs inside the daemon; the UI only displays `next_renewal_at` and
+  `reauth_required` (paused when local re-auth is older than 24h or
+  locked/suspended). `breakglass.reauth` refreshes local re-auth metadata after
+  PAM without contacting the CA; lock/idle is handled by the daemon and shown
+  via `reauth_required`. Request, renewal and activation attempts reset both
+  confirmation flags/checkboxes after success, failure or cancellation.
+- **Offline activation**: the reason must be 1–1024 Unicode characters with no
+  NUL/CR/LF; invalid reasons are rejected client-side before PAM/RPC. The
+  activation checkbox is passed as `confirmed`; declining confirmation with a
+  valid reason and eligible cache still calls
+  `breakglass.activate{reason, confirmed:false}` so the daemon can record a
+  FAILED `BREAK_GLASS_ACTIVATION` audit event when cache metadata exists (no
+  cache returns `-32034` with no event, and no PAM prompt is started). With
+  confirmation accepted, `breakglass.activate` returns either a final result or
+  a daemon-orchestrated PENDING PAM challenge (`activation_id`, `auth_id`,
+  `challenge`); the GUI reuses the no-echo PAM dialog and drives
+  `auth.respond`/`auth.cancel`, then polls `breakglass.activation_result` until
+  a final `SUCCEEDED`/`FAILED` result or an explicit bounded deadline. Polling
+  uses configurable/testable exponential backoff rather than a fixed ~500 ms
+  cap, so a slow daemon that is still `PENDING` is never misreported as
+  `FAILED`; an exceeded deadline is displayed as an explicit `TIMEOUT` while
+  the daemon retains ownership of the activation outcome. Success displays the
+  agent socket, certificate file, serial, validity and fingerprint for SSH;
+  failure/cancel/timeout displays the safe daemon-reported reason and refreshes
+  status. The GUI never self-reports `Reauthenticated=true` and never writes
+  activation events.
+- **Clear**: confirmed in the UI, calls `breakglass.clear`, removes the
+  emergency key/cache/agent entry through the daemon and refreshes to
+  `initialized=false`/`cached=false`; all mutating actions are gated by the
+  action-busy state.
+- **Polling/notifications**: the main open-window poller also polls
+  `breakglass.status` every 5s (with backoff) and action completions trigger an
+  immediate refresh; toasts report request/renew/reauth/activation/clear
+  success and PAM/daemon failures without secrets.
+
 ## Notifications
 
 An in-window toast/banner (with window title prefix) is shown for:
@@ -266,11 +353,12 @@ An in-window toast/banner (with window title prefix) is shown for:
   duplicate), and
 - decision outcomes (approved/denied/issued, certificate ready/pending);
 - decision failures, PAM cancel/failure/timeout, LocalGrant enable/clear
-  results, and device lifecycle warnings (revoked/approval_revoked/idle
+  results, BreakGlass request/renew/re-auth/activation/clear outcomes and
+  failures, and device lifecycle warnings (revoked/approval_revoked/idle
   approaching/expired).
 
 Notifications are informational only, contain no secrets/tokens/private keys,
-and never trigger or repeat approval/grant audit writes.
+and never trigger or repeat approval/grant/BreakGlass audit writes.
 
 ## S11 acceptance, headless operation and platform scope
 
@@ -281,7 +369,7 @@ and never trigger or repeat approval/grant audit writes.
   state.
 - Windows and Linux audit field consistency is checked in
   `tests/BwSshAgent.Core.Tests/AuditContractConsistencyTests.cs`: actual
-  client-emitted `AuditEvent`s validate against the copied contract-v1.4.0
+  client-emitted `AuditEvent`s validate against the copied contract-v1.5.0
   schemas and golden examples, and against the shared
   `golden/client-audit-fields.json` field fixture. Clients emit only
   request/issuance/terminal events with no `APPROVAL_*` event types and no
@@ -291,9 +379,10 @@ and never trigger or repeat approval/grant audit writes.
   troubleshooting live in the sibling `wuyuzaddd/ssh-ca-linux` repository
   (`docs/systemd.md`); the GUI only connects to
   `$XDG_RUNTIME_DIR/ssh-ca/daemon.sock` as the same OS user (uid).
-- **macOS remains deferred**: S11 does not change or claim the macOS app or
+- **macOS remains deferred**: S11/S12 do not change or claim the macOS app or
   macOS CI. The macOS CI job stays manual (`run_macos=true`) and is not
-  required for S11 acceptance; S12 BreakGlass/Emergency CA remains separate.
+  required or claimed green for Linux GUI BreakGlass acceptance; Emergency CA
+  remains deferred and is not used by Linux BreakGlass.
 
 ## Troubleshooting
 
@@ -310,6 +399,10 @@ and never trigger or repeat approval/grant audit writes.
 | LocalGrant auto-sign disabled after restart/lock | runtime-only grants are cleared on daemon start/reboot/lock/suspend/logout/revocation | unlock/resume, re-authenticate, then confirm Re-enable/Enable with PAM |
 | LocalGrant `-32030` | PAM re-authentication required/stale for enable/reauth | complete the PAM dialog (unlock/resume first if locked) |
 | LocalGrant rejection `LOCAL_GRANT_INVALID: ...` | CA rejected expired/changed scope, signature or policy | check clock/scope; clear grants and re-enable/re-authenticate; inspect CA audit reasons |
+| BreakGlass `-32031` | fresh PAM re-authentication missing/stale (>5m) or locked/suspended | unlock/resume, complete the PAM dialog and retry; after 24h use `ssh-ca breakglass reauth` |
+| BreakGlass `-32032` | invalid parameters/confirmation/reason, inactive/revoked/expired entitlement, target/TTL rejection | verify entitlement ACTIVE, target UUID allowed, TTL 300–604800, reason 1–1024 without NUL/CR/LF and confirmation checked |
+| BreakGlass `-32033` | CA/cache/PAM/device context unavailable or protected cache state unsafe/corrupt | check `$XDG_STATE_HOME/ssh-ca/breakglass` ownership/modes (0700/0600), `systemctl status ssh-ca-pam-helper.service`; clear and re-request after investigating |
+| BreakGlass `-32034` | no cache metadata or no executable cached certificate | request a BreakGlass cache while the CA is online first; clear/request again after revocation |
 | Device revoked/approval_revoked or idle prompts | server revoked device/capability or server thresholds reached | re-enroll/reassign device; event history is read-only — the GUI never forges heartbeat/status |
 | Trust unavailable | system `ssh-ca-trust-sync` has not written `/var/lib/ssh-ca/trust/status/status.json` | check `ssh-ca-trust-sync.service` and `ssh-ca trust status` |
 | GUI fails to start on minimal Ubuntu | missing Avalonia/X11/GTK runtime libraries | install the packages listed above |

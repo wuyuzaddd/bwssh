@@ -28,6 +28,8 @@ public sealed class AppHost
     private CaCredentialProvider? _caProvider;
     private CaApprovalService? _approvals;
     private LocalGrantService? _localGrants;
+    private BreakGlassService? _breakGlass;
+    private BreakGlassHostCoordinator? _breakGlassHost;
     private CaDeviceLifecycleService? _deviceLifecycle;
     private DateTimeOffset _lastSyncAttempt = DateTimeOffset.MinValue;
     private bool _exiting;
@@ -94,7 +96,21 @@ public sealed class AppHost
                 _caRuntime.CreateApproverTokenProvider(),
                 new WindowsHelloApprovalGate(),
                 Log.Warn);
-            _deviceLifecycle = _caRuntime.CreateDeviceLifecycleService(Log.Warn, localGrants: _localGrants);
+            var breakGlassStore = new BreakGlassStore(Path.Combine(AppPaths.Root, "ca"));
+            _breakGlass = new BreakGlassService(
+                breakGlassStore,
+                () => _caRuntime?.Store.LoadIdentity(),
+                _caRuntime.Manifest.Profile,
+                _caRuntime.Targets,
+                CaClients.CreateDeviceFactory(_caRuntime.ClientOptions(Log.Warn)),
+                new WindowsHelloApprovalGate(),
+                _caProvider,
+                _caProvider.RecordAuditEvent,
+                (timeout, ct) => _caProvider!.FlushAuditAsync(timeout, ct),
+                diagnostics: Log.Warn);
+            _breakGlassHost = new BreakGlassHostCoordinator(_breakGlass);
+            _deviceLifecycle = _caRuntime.CreateDeviceLifecycleService(
+                Log.Warn, localGrants: _localGrants, breakGlass: _breakGlass);
             return _caProvider;
         }
         catch (Exception ex)
@@ -108,6 +124,9 @@ public sealed class AppHost
             _caProvider = null;
             _approvals = null;
             _localGrants = null;
+            _breakGlass?.Dispose();
+            _breakGlass = null;
+            _breakGlassHost = null;
             _deviceLifecycle = null;
             return DisabledCredentialProvider.Instance;
         }
@@ -143,6 +162,9 @@ public sealed class AppHost
 
     /// <summary>LocalGrant/auto-sign lifecycle service; non-null only when CA mode loaded successfully.</summary>
     public LocalGrantService? LocalGrants => _localGrants;
+
+    /// <summary>BreakGlass emergency cache/activation service; non-null only when CA mode loaded successfully.</summary>
+    public BreakGlassService? BreakGlass => _breakGlass;
 
     /// <summary>Read-only device lifecycle status/event service; non-null only when CA mode loaded successfully.</summary>
     public CaDeviceLifecycleService? DeviceLifecycle => _deviceLifecycle;
@@ -188,6 +210,7 @@ public sealed class AppHost
         Credentials.Unlocked += OnCredentialsUnlocked;
         Credentials.LockedOrLoggedOut += OnCredentialsLocked;
         _localGrants?.Changed += RaiseStateChanged;
+        _breakGlass?.Changed += RaiseStateChanged;
         if (_caProvider != null)
         {
             _caProvider.StatusChanged += RaiseStateChanged;
@@ -198,21 +221,25 @@ public sealed class AppHost
         Tray.SessionLocked += () =>
         {
             _localGrants?.OnLocked();
+            _breakGlassHost?.OnSessionLocked();
             LockIf(Settings.LockOnSystemLock, L.T("系统锁屏", "system lock"));
         };
         Tray.SessionUnlocked += () =>
         {
             _localGrants?.OnUnlocked();
+            _breakGlassHost?.OnSessionUnlocked();
             RaiseStateChanged();
         };
         Tray.Suspending += () =>
         {
             _localGrants?.OnSuspended();
+            _breakGlassHost?.OnSessionSuspended();
             LockIf(Settings.LockOnSleep, L.T("系统睡眠", "system sleep"));
         };
         Tray.Resuming += () =>
         {
             _localGrants?.OnResumed();
+            _breakGlassHost?.OnSessionResumed();
             RaiseStateChanged();
         };
 
@@ -415,6 +442,7 @@ public sealed class AppHost
             // Locking a CA session destroys every in-memory key and certificate and clears LocalGrants;
             // auto-sign requires a fresh re-authentication after unlock.
             _localGrants?.OnLocked();
+            _breakGlassHost?.OnSessionLocked();
             _caProvider?.Lock();
             RaiseStateChanged();
             return;
@@ -458,6 +486,17 @@ public sealed class AppHost
                     L.T("注册已返回，但本机无法读取新的设备身份。", "Enrollment returned, but the new device identity could not be read."));
             }
             _localGrants?.OnDeviceRevoked();
+            try
+            {
+                if (_breakGlassHost != null)
+                {
+                    await _breakGlassHost.OnEnrollmentCompletedAsync(ct).ConfigureAwait(true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Clearing BreakGlass cache after enrollment failed: " + ex.Message);
+            }
             RaiseStateChanged();
             return identity;
         }
@@ -496,6 +535,7 @@ public sealed class AppHost
         if (_backend == CredentialBackend.Ca)
         {
             _localGrants?.OnUnlocked();
+            _breakGlassHost?.OnSessionUnlocked();
         }
         RaiseStateChanged();
     }
@@ -505,6 +545,7 @@ public sealed class AppHost
         if (_backend == CredentialBackend.Ca)
         {
             _localGrants?.OnLocked();
+            _breakGlassHost?.OnSessionLocked();
         }
         RaiseStateChanged();
     }
@@ -518,6 +559,10 @@ public sealed class AppHost
         }
 
         _caProvider?.ExpireDue();
+        if (_breakGlassHost != null)
+        {
+            _ = RenewBreakGlassAsync(_breakGlassHost);
+        }
 
         if (_backend == CredentialBackend.Bitwarden && Settings.SyncIntervalMinutes > 0 &&
             Session.State != VaultState.LoggedOut && !Accounts.Syncing &&
@@ -530,6 +575,18 @@ public sealed class AppHost
         if (_mainWindow != null && Agent.ActiveGrants.Count > 0)
         {
             RaiseStateChanged();
+        }
+    }
+
+    private static async Task RenewBreakGlassAsync(BreakGlassHostCoordinator coordinator)
+    {
+        try
+        {
+            await coordinator.RenewIfDueAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("BreakGlass automatic renewal failed (" + ex.GetType().Name + ").");
         }
     }
 
@@ -568,6 +625,7 @@ public sealed class AppHost
         }
         Session.Lock(L.T("退出", "Exit"));
         _localGrants?.OnLoggedOut();
+        _breakGlassHost?.OnLoggedOut();
         _caProvider?.Lock();
         try
         {
@@ -585,6 +643,7 @@ public sealed class AppHost
         }
         _caProvider?.Dispose();
         _localGrants?.Dispose();
+        _breakGlass?.Dispose();
         _caRuntime?.Dispose();
         Toasts.Unregister();
         Tray.Dispose();

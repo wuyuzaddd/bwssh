@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace BwSshAgent.Core.Ca;
@@ -80,7 +81,7 @@ public static class CaAuditEventValidator
     private static readonly HashSet<string> AppContextSources = new(StringComparer.Ordinal)
         { "DECLARED", "PROCESS_TREE", "UNAVAILABLE" };
     private static readonly HashSet<string> RequestOrigins = new(StringComparer.Ordinal)
-        { "CLI", "WINDOWS_APPROVAL", "SYSTEM" };
+        { "CLI", "WINDOWS_APPROVAL", "SYSTEM", "BREAK_GLASS" };
     private static readonly HashSet<string> PublicKeyAlgorithms = new(StringComparer.Ordinal)
     {
         "ssh-ed25519", "ecdsa-sha2-nistp256", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
@@ -90,6 +91,9 @@ public static class CaAuditEventValidator
     private static readonly HashSet<string> ApprovalMethods = new(StringComparer.Ordinal)
         { "WINDOWS_HELLO", "FIDO2", "TPM", "PASSWORD", "SSO", "LOCAL_GRANT" };
     private static readonly HashSet<string> PolicyDecisions = new(StringComparer.Ordinal) { "ALLOW", "DENY" };
+    private static readonly HashSet<string> ActivationResults = new(StringComparer.Ordinal)
+        { "SUCCEEDED", "FAILED" };
+    private static readonly HashSet<string> ActivationModes = new(StringComparer.Ordinal) { "OFFLINE" };
 
     public static void Validate(CaAuditEvent e)
     {
@@ -217,6 +221,35 @@ public static class CaAuditEventValidator
         {
             throw Invalid("Certificate_Serial must be a decimal string of at most 40 digits");
         }
+        if (e.BreakGlassEntitlementId != null && !CaBreakGlassValidation.IsEntitlementId(e.BreakGlassEntitlementId))
+        {
+            throw Invalid("Break_Glass_Entitlement_ID is invalid");
+        }
+        if (e.CachedCertificateSerial != null && !CaAuditEventRules.IsCertificateSerial(e.CachedCertificateSerial))
+        {
+            throw Invalid("Cached_Certificate_Serial must be a decimal string of at most 40 digits");
+        }
+        if (e.ActivationResult != null && !ActivationResults.Contains(e.ActivationResult))
+        {
+            throw Invalid("Activation_Result is invalid");
+        }
+        if (e.ActivationMode != null && !ActivationModes.Contains(e.ActivationMode))
+        {
+            throw Invalid("Activation_Mode is invalid");
+        }
+        if (e.ActivationReason != null && !CaBreakGlassValidation.IsSafeReason(e.ActivationReason))
+        {
+            throw Invalid("Activation_Reason must be 1-1024 characters without NUL/CR/LF");
+        }
+        if (e.FailureReason != null && !CaBreakGlassValidation.IsSafeReason(e.FailureReason))
+        {
+            throw Invalid("Failure_Reason must be 1-1024 characters without NUL/CR/LF");
+        }
+        if (e.ReauthMethod != null &&
+            (!ApprovalMethods.Contains(e.ReauthMethod) || e.ReauthMethod == "LOCAL_GRANT"))
+        {
+            throw Invalid("Reauth_Method must be an AuthMethod other than LOCAL_GRANT");
+        }
         OptionalText("Certificate_Key_ID", e.CertificateKeyId, 128);
         OptionalText("CA_Key_ID", e.CaKeyId, 128);
         OptionalText("Approver_Account", e.ApproverAccount, 256);
@@ -238,7 +271,10 @@ public static class CaAuditEventValidator
         {
             foreach (var reason in e.PolicyReasons)
             {
-                if (reason.Length > 256) throw Invalid("A Policy_Reasons entry is longer than 256 characters");
+                if (CaBreakGlassValidation.CodePointCount(reason) > 256)
+                {
+                    throw Invalid("A Policy_Reasons entry is longer than 256 characters");
+                }
             }
         }
         if (e.ApprovalMethod != null && !ApprovalMethods.Contains(e.ApprovalMethod))
@@ -318,6 +354,82 @@ public static class CaAuditEventValidator
             throw Invalid(
                 "Approval_Assertion_Verified and Approval_Authenticated_At must be omitted for LOCAL_GRANT");
         }
+
+        var isActivation = e.EventType == CaAuditEventTypes.BreakGlassActivation;
+        var breakGlassFieldsPresent =
+            e.BreakGlassEntitlementId != null || e.CachedCertificateSerial != null ||
+            e.ActivationResult != null || e.ActivationMode != null || e.ActivationReason != null ||
+            e.FailureReason != null || e.Reauthenticated != null || e.ExplicitConfirmed != null ||
+            e.ReauthMethod != null;
+        if (!isActivation)
+        {
+            if (breakGlassFieldsPresent)
+            {
+                throw Invalid("BreakGlass activation fields are only valid for BREAK_GLASS_ACTIVATION");
+            }
+            if (e.RequestOrigin == "BREAK_GLASS")
+            {
+                throw Invalid("Request_Origin=BREAK_GLASS is only valid for BREAK_GLASS_ACTIVATION");
+            }
+            return;
+        }
+
+        if (e.RequestOrigin != "BREAK_GLASS")
+        {
+            throw Invalid("BREAK_GLASS_ACTIVATION requires Request_Origin=BREAK_GLASS");
+        }
+        if (e.CertificatePurpose != "BREAK_GLASS_CACHE")
+        {
+            throw Invalid("BREAK_GLASS_ACTIVATION requires Certificate_Purpose=BREAK_GLASS_CACHE");
+        }
+        if (e.ActivationMode != "OFFLINE")
+        {
+            throw Invalid("BREAK_GLASS_ACTIVATION requires Activation_Mode=OFFLINE");
+        }
+        if (string.IsNullOrEmpty(e.BreakGlassEntitlementId) ||
+            string.IsNullOrEmpty(e.CachedCertificateSerial) ||
+            string.IsNullOrEmpty(e.PublicKeyFingerprintSha256) ||
+            string.IsNullOrEmpty(e.ActivationResult) ||
+            string.IsNullOrEmpty(e.ActivationReason) ||
+            e.Reauthenticated == null || e.ExplicitConfirmed == null)
+        {
+            throw Invalid("BREAK_GLASS_ACTIVATION is missing required activation fields");
+        }
+        if (e.CertificateSerial != null)
+        {
+            throw Invalid("Certificate_Serial is forbidden on BREAK_GLASS_ACTIVATION");
+        }
+        if (e.EventTime.ToUniversalTime() > e.RecordedAt.ToUniversalTime())
+        {
+            throw Invalid("EventTime must be <= RecordedAt");
+        }
+        if (e.ActivationResult == "SUCCEEDED")
+        {
+            if (e.Reauthenticated != true || e.ExplicitConfirmed != true)
+            {
+                throw Invalid("SUCCEEDED activation requires Reauthenticated=true and Explicit_Confirmed=true");
+            }
+            if (string.IsNullOrEmpty(e.ReauthMethod) || e.ReauthMethod == "LOCAL_GRANT")
+            {
+                throw Invalid("SUCCEEDED activation requires Reauth_Method other than LOCAL_GRANT");
+            }
+            if (e.FailureReason != null)
+            {
+                throw Invalid("Failure_Reason is forbidden for SUCCEEDED activation");
+            }
+        }
+        else
+        {
+            if (string.IsNullOrEmpty(e.FailureReason))
+            {
+                throw Invalid("FAILED activation requires Failure_Reason");
+            }
+            if (e.Reauthenticated == true &&
+                (string.IsNullOrEmpty(e.ReauthMethod) || e.ReauthMethod == "LOCAL_GRANT"))
+            {
+                throw Invalid("FAILED activation with Reauthenticated=true requires Reauth_Method other than LOCAL_GRANT");
+            }
+        }
     }
 
     private static bool Hex64(string value) =>
@@ -326,12 +438,18 @@ public static class CaAuditEventValidator
     private static void RequiredText(string field, string? value, int max)
     {
         if (string.IsNullOrWhiteSpace(value)) throw Invalid($"{field} is required");
-        if (value.Length > max) throw Invalid($"{field} is longer than {max} characters");
+        if (CaBreakGlassValidation.CodePointCount(value) > max)
+        {
+            throw Invalid($"{field} is longer than {max} characters");
+        }
     }
 
     private static void OptionalText(string field, string? value, int max)
     {
-        if (value != null && value.Length > max) throw Invalid($"{field} is longer than {max} characters");
+        if (value != null && CaBreakGlassValidation.CodePointCount(value) > max)
+        {
+            throw Invalid($"{field} is longer than {max} characters");
+        }
     }
 
     private static void RequiredHostname(string field, string? value)
@@ -423,6 +541,110 @@ public static class CaAuditEventFactory
     {
         var e = Base(CaAuditEventTypes.RequestCancelled, context, requestId, principals, ttlSeconds, now);
         return Copy(e, decisionReason: RedactReason(reason));
+    }
+
+    public static CaAuditEvent BreakGlassActivationSucceeded(
+        CaAuditContext context,
+        string requestId,
+        IReadOnlyList<string> principals,
+        int ttlSeconds,
+        string entitlementId,
+        string cachedCertificateSerial,
+        string publicKeyFingerprintSha256,
+        string activationReason,
+        string reauthMethod,
+        DateTimeOffset eventTime,
+        DateTimeOffset recordedAt) =>
+        BreakGlassActivation(
+            context, requestId, principals, ttlSeconds, entitlementId, cachedCertificateSerial,
+            publicKeyFingerprintSha256, activationReason, true, true, reauthMethod, null,
+            CaBreakGlassConstants.ActivationResultSucceeded, eventTime, recordedAt);
+
+    public static CaAuditEvent BreakGlassActivationFailed(
+        CaAuditContext context,
+        string requestId,
+        IReadOnlyList<string> principals,
+        int ttlSeconds,
+        string entitlementId,
+        string cachedCertificateSerial,
+        string publicKeyFingerprintSha256,
+        string activationReason,
+        bool reauthenticated,
+        bool explicitConfirmed,
+        string? reauthMethod,
+        string failureReason,
+        DateTimeOffset eventTime,
+        DateTimeOffset recordedAt) =>
+        BreakGlassActivation(
+            context, requestId, principals, ttlSeconds, entitlementId, cachedCertificateSerial,
+            publicKeyFingerprintSha256, activationReason, reauthenticated, explicitConfirmed,
+            reauthenticated ? reauthMethod : null, failureReason,
+            CaBreakGlassConstants.ActivationResultFailed, eventTime, recordedAt);
+
+    private static CaAuditEvent BreakGlassActivation(
+        CaAuditContext context,
+        string requestId,
+        IReadOnlyList<string> principals,
+        int ttlSeconds,
+        string entitlementId,
+        string cachedCertificateSerial,
+        string publicKeyFingerprintSha256,
+        string activationReason,
+        bool reauthenticated,
+        bool explicitConfirmed,
+        string? reauthMethod,
+        string? failureReason,
+        string activationResult,
+        DateTimeOffset eventTime,
+        DateTimeOffset recordedAt)
+    {
+        var recorded = recordedAt.ToUniversalTime();
+        var occurred = eventTime.ToUniversalTime();
+        if (occurred > recorded)
+        {
+            recorded = occurred;
+        }
+        var viaHop = context.ConnectionMode == CaProvenance.ViaTransportHop;
+        return new CaAuditEvent
+        {
+            SchemaVersion = CaAuditEventRules.SchemaVersion,
+            EventId = Guid.NewGuid().ToString("D"),
+            RequestId = requestId,
+            EventType = CaAuditEventTypes.BreakGlassActivation,
+            EventTime = occurred,
+            RecordedAt = recorded,
+            ConnectionMode = context.ConnectionMode,
+            SubjectUuid = context.SubjectUuid,
+            SubjectAccount = context.SubjectAccount,
+            SubjectType = context.SubjectType,
+            SubjectOwnerUuid = context.SubjectType == "SERVICE" ? context.SubjectOwnerUuid : null,
+            InitiatorUuid = context.InitiatorUuid,
+            InitiatorHostname = context.InitiatorHostname,
+            InitiatorIp = context.InitiatorIp,
+            TargetUuid = context.TargetUuid,
+            TargetHostname = context.TargetHostname,
+            TargetIp = context.TargetIp,
+            AppContext = context.AppContext,
+            AppContextSource = context.AppContextSource,
+            TransportHopUuid = viaHop ? context.TransportHopUuid : null,
+            TransportHopHostname = viaHop ? context.TransportHopHostname : null,
+            TransportHopIp = viaHop ? context.TransportHopIp : null,
+            TransportHopSessionId = viaHop ? context.TransportHopSessionId : null,
+            Principals = [.. principals],
+            TtlSeconds = Math.Clamp(ttlSeconds, CaAuditEventRules.MinTtlSeconds, CaAuditEventRules.MaxTtlSeconds),
+            CertificatePurpose = CaPolicy.BreakGlassCachePurpose,
+            PublicKeyFingerprintSha256 = publicKeyFingerprintSha256,
+            BreakGlassEntitlementId = entitlementId,
+            CachedCertificateSerial = cachedCertificateSerial,
+            ActivationResult = activationResult,
+            ActivationMode = CaBreakGlassConstants.ActivationModeOffline,
+            ActivationReason = activationReason,
+            FailureReason = failureReason,
+            Reauthenticated = reauthenticated,
+            ExplicitConfirmed = explicitConfirmed,
+            ReauthMethod = reauthMethod,
+            RequestOrigin = CaBreakGlassConstants.RequestOriginBreakGlass,
+        };
     }
 
     private static CaAuditEvent Base(
@@ -538,8 +760,21 @@ public static class CaAuditEventFactory
             return null;
         }
         var redacted = CaRedaction.Redact(reason);
-        return redacted.Length <= CaAuditEventRules.MaxDecisionReason
-            ? redacted
-            : redacted[..CaAuditEventRules.MaxDecisionReason];
+        if (CaBreakGlassValidation.CodePointCount(redacted) <= CaAuditEventRules.MaxDecisionReason)
+        {
+            return redacted;
+        }
+        var builder = new StringBuilder(CaAuditEventRules.MaxDecisionReason);
+        var count = 0;
+        foreach (var rune in redacted.EnumerateRunes())
+        {
+            if (count >= CaAuditEventRules.MaxDecisionReason)
+            {
+                break;
+            }
+            builder.Append(rune.ToString());
+            count++;
+        }
+        return builder.ToString();
     }
 }

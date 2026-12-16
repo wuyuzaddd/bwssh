@@ -7,7 +7,7 @@ using System.Text.Json;
 namespace BwSshAgent.Core.Ca;
 
 /// <summary>
-/// HTTP client for the v1.3.0 CA API. Every call is mTLS + Bearer device token (enrollment uses the
+/// HTTP client for the v1.5.0 CA API. Every call is mTLS + Bearer device token (enrollment uses the
 /// one-time token), carries an Idempotency-Key and parses RFC 9457 problems. 401/403 fail closed: they
 /// raise <see cref="CaAuthenticationException"/> and are never retried, because the contract has no
 /// refresh endpoint (MDM must re-issue a one-time token and re-enroll the device).
@@ -18,6 +18,10 @@ public sealed class CaClient : IDisposable
 
     /// <summary>Upper bound for any CA response body; larger replies are a protocol error.</summary>
     internal const int MaxResponseBytes = 1 << 20;
+    private static readonly JsonSerializerOptions BreakGlassJson = new(CaJson.Options)
+    {
+        UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+    };
     private readonly CaClientOptions _options;
     private readonly HttpClient _http;
     private readonly TimeProvider _time;
@@ -158,7 +162,8 @@ public sealed class CaClient : IDisposable
         foreach (var rejected in receipt.Rejected)
         {
             if (!ids.Contains(rejected.EventId) || string.IsNullOrEmpty(rejected.Code) ||
-                rejected.Message is null || rejected.Message.Length > CaAuditEventRules.MaxRejectionMessage)
+                rejected.Message is null ||
+                CaBreakGlassValidation.CodePointCount(rejected.Message) > CaAuditEventRules.MaxRejectionMessage)
             {
                 throw new CaProtocolException("Audit batch receipt contains an invalid rejection.");
             }
@@ -210,6 +215,10 @@ public sealed class CaClient : IDisposable
         if (status.Status == CaRequestStatus.Issued && status.Certificate == null)
         {
             throw new CaProtocolException("ISSUED status has no certificate.");
+        }
+        if (status.Certificate != null)
+        {
+            CaBreakGlassValidation.ValidateIssuedCertificate(status.Certificate);
         }
         return new CaPollResult(status, reply.ETag);
     }
@@ -386,6 +395,30 @@ public sealed class CaClient : IDisposable
             throw new CaProtocolException("Device status device_uuid does not match the requested device.");
         }
         return status;
+    }
+
+    /// <summary>GET /v1/break-glass/entitlements/{entitlement_id} with device token + mTLS (Subject self-read).</summary>
+    public async Task<CaBreakGlassEntitlement> GetBreakGlassEntitlementAsync(
+        string entitlementId,
+        string deviceToken,
+        CancellationToken ct)
+    {
+        if (!CaBreakGlassValidation.IsEntitlementId(entitlementId))
+        {
+            throw new CaValidationException("entitlement_id is invalid.");
+        }
+        var token = Authorization(deviceToken);
+        var reply = await SendAsync(
+            () => GetRequest($"v1/break-glass/entitlements/{entitlementId}", token),
+            "BreakGlass entitlement",
+            ct);
+        var entitlement = DeserializeBreakGlass<CaBreakGlassEntitlement>(reply, "BreakGlass entitlement");
+        CaBreakGlassValidation.ValidateEntitlement(entitlement);
+        if (!string.Equals(entitlement.EntitlementId, entitlementId, StringComparison.Ordinal))
+        {
+            throw new CaProtocolException("BreakGlass entitlement_id does not match the requested id.");
+        }
+        return entitlement;
     }
 
     /// <summary>GET /v1/devices/{device_uuid}/events with device token + mTLS and cursor pagination.</summary>
@@ -641,6 +674,19 @@ public sealed class CaClient : IDisposable
         }
     }
 
+    private static T DeserializeBreakGlass<T>(CaReply reply, string what)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(reply.Body, BreakGlassJson)
+                   ?? throw new CaProtocolException($"CA returned an empty {what}.");
+        }
+        catch (JsonException ex)
+        {
+            throw new CaProtocolException($"CA returned a malformed {what}.", ex);
+        }
+    }
+
     private static bool IsKnownStatus(string status) => status is
         CaRequestStatus.Pending or CaRequestStatus.Approved or CaRequestStatus.Issued or
         CaRequestStatus.Denied or CaRequestStatus.Expired or CaRequestStatus.Cancelled or
@@ -687,14 +733,56 @@ public sealed class CaClient : IDisposable
         {
             throw new CaValidationException("public_key must be a single-line OpenSSH public key.");
         }
-        if (request.TtlSeconds is < CaPolicy.MinTtlSeconds or > CaPolicy.MaxTtlSeconds)
+        var purpose = request.CertificatePurpose ?? CaPolicy.StandardPurpose;
+        if (purpose is not (CaPolicy.StandardPurpose or CaPolicy.BreakGlassCachePurpose))
         {
-            throw new CaValidationException(
-                $"ttl_seconds must be between {CaPolicy.MinTtlSeconds} and {CaPolicy.MaxTtlSeconds}.");
+            throw new CaValidationException("certificate_purpose must be STANDARD or BREAK_GLASS_CACHE.");
         }
-        if (request.Principals is not { Count: > 0 and <= CaPolicy.MaxPrincipals })
+        if (request.BreakGlassEntitlementId != null &&
+            !CaBreakGlassValidation.IsEntitlementId(request.BreakGlassEntitlementId))
         {
-            throw new CaValidationException("principals must contain 1-16 entries.");
+            throw new CaValidationException("break_glass_entitlement_id is invalid.");
+        }
+        if (purpose == CaPolicy.BreakGlassCachePurpose)
+        {
+            if (request.BreakGlassEntitlementId == null)
+            {
+                throw new CaValidationException(
+                    "BREAK_GLASS_CACHE requires break_glass_entitlement_id.");
+            }
+            if (request.TtlSeconds is < CaPolicy.BreakGlassMinTtlSeconds or > CaPolicy.BreakGlassMaxTtlSeconds)
+            {
+                throw new CaValidationException(
+                    $"BREAK_GLASS_CACHE ttl_seconds must be between {CaPolicy.BreakGlassMinTtlSeconds} and {CaPolicy.BreakGlassMaxTtlSeconds}.");
+            }
+            if (request.Principals is not { Count: 1 })
+            {
+                throw new CaValidationException("BREAK_GLASS_CACHE principals must contain exactly 1 entry.");
+            }
+            if (request.CertificateOptions is { } options &&
+                (options.PermitPortForwarding == true || options.PermitAgentForwarding == true ||
+                 options.PermitX11Forwarding == true))
+            {
+                throw new CaValidationException(
+                    "BREAK_GLASS_CACHE must not request port, agent or X11 forwarding.");
+            }
+        }
+        else
+        {
+            if (request.BreakGlassEntitlementId != null)
+            {
+                throw new CaValidationException(
+                    "break_glass_entitlement_id is only valid for BREAK_GLASS_CACHE.");
+            }
+            if (request.TtlSeconds is < CaPolicy.MinTtlSeconds or > CaPolicy.MaxTtlSeconds)
+            {
+                throw new CaValidationException(
+                    $"ttl_seconds must be between {CaPolicy.MinTtlSeconds} and {CaPolicy.MaxTtlSeconds}.");
+            }
+            if (request.Principals is not { Count: > 0 and <= CaPolicy.MaxPrincipals })
+            {
+                throw new CaValidationException("principals must contain 1-16 entries.");
+            }
         }
         _ = CaPrincipal.RequireList(request.Principals, "principals");
         var audit = request.Audit

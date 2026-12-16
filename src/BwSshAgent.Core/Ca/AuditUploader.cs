@@ -325,8 +325,25 @@ public sealed class CaAuditUploader
         return "UPLOAD_REJECTED";
     }
 
-    private static string Truncate(string value, int max) =>
-        value.Length <= max ? value : value[..max];
+    private static string Truncate(string value, int max)
+    {
+        if (CaBreakGlassValidation.CodePointCount(value) <= max)
+        {
+            return value;
+        }
+        var builder = new StringBuilder(max);
+        var count = 0;
+        foreach (var rune in value.EnumerateRunes())
+        {
+            if (count >= max)
+            {
+                break;
+            }
+            builder.Append(rune.ToString());
+            count++;
+        }
+        return builder.ToString();
+    }
 
     private static bool IsValidToken(string token) =>
         token.Length is >= 16 and <= 8192 &&

@@ -21,7 +21,7 @@ public sealed class DaemonRpcClientTests
                 ["pid"] = 1234,
                 ["uid"] = 1000,
                 ["version"] = "0.1.0-dev",
-                ["contract_version"] = "v1.4.0",
+                ["contract_version"] = "v1.5.0",
                 ["socket"] = "/run/user/1000/ssh-ca/daemon.sock",
                 ["config_path"] = "/home/alice/.config/ssh-ca/config.json",
                 ["state_dir"] = "/home/alice/.local/state/ssh-ca",
@@ -37,7 +37,7 @@ public sealed class DaemonRpcClientTests
         Assert.Equal(1234, status.Pid);
         Assert.Equal(1000, status.Uid);
         Assert.Equal("0.1.0-dev", status.Version);
-        Assert.Equal("v1.4.0", status.ContractVersion);
+        Assert.Equal("v1.5.0", status.ContractVersion);
         Assert.Equal("/run/user/1000/ssh-ca/daemon.sock", status.Socket);
         Assert.Equal(DateTimeOffset.Parse("2026-12-15T08:00:00Z"), status.StartedAt);
 
@@ -162,6 +162,10 @@ public sealed class DaemonRpcClientTests
     [InlineData(-32021, DaemonRpcErrorKind.ApprovalConflict)]
     [InlineData(-32022, DaemonRpcErrorKind.ApprovalTimeout)]
     [InlineData(-32030, DaemonRpcErrorKind.LocalGrantReauthRequired)]
+    [InlineData(-32031, DaemonRpcErrorKind.BreakGlassReauthRequired)]
+    [InlineData(-32032, DaemonRpcErrorKind.BreakGlassInvalidRequest)]
+    [InlineData(-32033, DaemonRpcErrorKind.BreakGlassUnavailable)]
+    [InlineData(-32034, DaemonRpcErrorKind.BreakGlassNoCache)]
     public async Task CallAsync_maps_approval_localgrant_and_pam_error_codes(int code, DaemonRpcErrorKind expected)
     {
         await using var daemon = new FakeDaemon((_, _) => FakeReply.Error(code, "sanitized message"));

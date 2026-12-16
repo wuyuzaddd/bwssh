@@ -34,6 +34,9 @@ public sealed partial class ShellPage : Page, IRefreshable
         DeviceNav.Visibility = caMode && _window!.Host.DeviceLifecycle != null
             ? Visibility.Visible
             : Visibility.Collapsed;
+        BreakGlassNav.Visibility = caMode && _window!.Host.BreakGlass != null
+            ? Visibility.Visible
+            : Visibility.Collapsed;
         var update = _window?.Host.AvailableUpdate;
         UpdateLink.Visibility = update == null ? Visibility.Collapsed : Visibility.Visible;
         if (update != null)
@@ -53,6 +56,7 @@ public sealed partial class ShellPage : Page, IRefreshable
         {
             "approvals" => typeof(ApprovalsPage),
             "device" => typeof(DevicePage),
+            "breakglass" => typeof(BreakGlassPage),
             "audit" => typeof(AuditPage),
             "diag" => typeof(DiagnosticsPage),
             "settings" => typeof(SettingsPage),

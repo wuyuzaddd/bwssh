@@ -55,6 +55,55 @@ public static class RpcErrorMapper
     public static string DescribeLocalGrant(string operation, DaemonRpcException ex) =>
         DescribeWithProfile(operation, ex, RpcErrorProfile.LocalGrant);
 
+    public static string DescribeBreakGlass(string operation, DaemonRpcException ex)
+    {
+        if (ex.Kind != DaemonErrorKind.Rpc)
+        {
+            return ex.Kind switch
+            {
+                DaemonErrorKind.ConnectionFailed =>
+                    $"{operation}: daemon unavailable: {ex.Message}. Start it with: systemctl --user start ssh-ca-daemon.service",
+                DaemonErrorKind.Timeout =>
+                    $"{operation}: daemon timed out: {ex.Message}. Check: systemctl --user status ssh-ca-daemon.service",
+                DaemonErrorKind.Disconnected =>
+                    $"{operation}: daemon disconnected: {ex.Message}. Check: systemctl --user status ssh-ca-daemon.service",
+                DaemonErrorKind.Protocol => $"{operation}: protocol error: {ex.Message}",
+                DaemonErrorKind.Configuration => $"{operation}: configuration error: {ex.Message}",
+                _ => $"{operation}: {ex.Message}",
+            };
+        }
+
+        switch (ex.RpcCode)
+        {
+            case -32031:
+                return $"{operation}: PAM re-authentication required (-32031): {ex.Message} Complete PAM re-authentication and retry.";
+            case -32032:
+                return $"{operation}: invalid BreakGlass request or state (-32032): {ex.Message}";
+            case -32033:
+                return $"{operation}: BreakGlass unavailable (-32033): {ex.Message} Check the cached BreakGlass state, PAM helper and CA connectivity.";
+            case -32034:
+                return $"{operation}: no BreakGlass cache metadata (-32034): {ex.Message} Request a cache while the CA is online first.";
+            case -32004:
+                return $"{operation}: BreakGlass activation not found (404): {ex.Message}";
+            case -32010 or -32011 or -32012 or -32013 or -32014 or -32015 or -32016 or -32017:
+                var pam = DescribePam(ex);
+                return $"{operation}: {pam.Message} {pam.Hint}".Trim();
+        }
+
+        return ex.RpcErrorKind switch
+        {
+            DaemonRpcErrorKind.BreakGlassReauthRequired =>
+                $"{operation}: PAM re-authentication required (-32031): {ex.Message}",
+            DaemonRpcErrorKind.BreakGlassInvalidRequest =>
+                $"{operation}: invalid BreakGlass request or state (-32032): {ex.Message}",
+            DaemonRpcErrorKind.BreakGlassUnavailable =>
+                $"{operation}: BreakGlass unavailable (-32033): {ex.Message}",
+            DaemonRpcErrorKind.BreakGlassNoCache =>
+                $"{operation}: no BreakGlass cache metadata (-32034): {ex.Message}",
+            _ => Describe(operation, ex),
+        };
+    }
+
     public static string DescribeDecision(DaemonRpcException ex)
     {
         if (ex.Kind != DaemonErrorKind.Rpc)
@@ -240,5 +289,6 @@ public static class RpcErrorMapper
         DeviceEvents,
         Approval,
         LocalGrant,
+        BreakGlass,
     }
 }

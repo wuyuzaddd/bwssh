@@ -18,10 +18,8 @@
       "default": "STANDARD"
     },
     "break_glass_entitlement_id": {
-      "type": "string",
       "description": "Required for BREAK_GLASS_CACHE. References an approved, time-bounded emergency entitlement.",
-      "maxLength": 128,
-      "pattern": "^[A-Za-z0-9._:-]+$"
+      "$ref": "./common.schema.json#/$defs/EntitlementId"
     },
     "ttl_seconds": {
       "type": "integer",

@@ -300,6 +300,10 @@ public sealed class DaemonRpcClient : IDaemonRpcClient, IAsyncDisposable
         -32021 => DaemonRpcErrorKind.ApprovalConflict,
         -32022 => DaemonRpcErrorKind.ApprovalTimeout,
         -32030 => DaemonRpcErrorKind.LocalGrantReauthRequired,
+        -32031 => DaemonRpcErrorKind.BreakGlassReauthRequired,
+        -32032 => DaemonRpcErrorKind.BreakGlassInvalidRequest,
+        -32033 => DaemonRpcErrorKind.BreakGlassUnavailable,
+        -32034 => DaemonRpcErrorKind.BreakGlassNoCache,
         _ => DaemonRpcErrorKind.Unknown,
     };
 

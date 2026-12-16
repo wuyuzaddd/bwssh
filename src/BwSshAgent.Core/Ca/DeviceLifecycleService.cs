@@ -1,7 +1,7 @@
 namespace BwSshAgent.Core.Ca;
 
 /// <summary>
-/// Reads the enrolled device's v1.4.0 lifecycle status and immutable event stream with its device
+/// Reads the enrolled device's contract v1.5.0 lifecycle status and immutable event stream with its device
 /// token + mTLS. It never writes heartbeat/status/events: v1 has no heartbeat endpoint and the
 /// lifecycle stream is read-only for the client.
 /// </summary>
@@ -14,6 +14,7 @@ public sealed class CaDeviceLifecycleService
     private readonly TimeProvider _time;
     private readonly Action<string>? _diagnostics;
     private readonly LocalGrantService? _localGrants;
+    private readonly BreakGlassService? _breakGlass;
     private readonly HashSet<string> _requestedCursors = new(StringComparer.Ordinal);
     private CaDeviceStatus? _status;
     private CaDeviceLifecycleAssessment? _assessment;
@@ -27,8 +28,9 @@ public sealed class CaDeviceLifecycleService
         Func<CaDeviceIdentity, CaClient> clientFactory,
         TimeProvider? timeProvider = null,
         Action<string>? diagnostics = null,
-        LocalGrantService? localGrants = null)
-        : this(store.LoadIdentity, clientFactory, timeProvider, diagnostics, localGrants)
+        LocalGrantService? localGrants = null,
+        BreakGlassService? breakGlass = null)
+        : this(store.LoadIdentity, clientFactory, timeProvider, diagnostics, localGrants, breakGlass)
     {
     }
 
@@ -37,13 +39,15 @@ public sealed class CaDeviceLifecycleService
         Func<CaDeviceIdentity, CaClient> clientFactory,
         TimeProvider? timeProvider = null,
         Action<string>? diagnostics = null,
-        LocalGrantService? localGrants = null)
+        LocalGrantService? localGrants = null,
+        BreakGlassService? breakGlass = null)
     {
         _identityLoader = identityLoader ?? throw new ArgumentNullException(nameof(identityLoader));
         _clientFactory = clientFactory ?? throw new ArgumentNullException(nameof(clientFactory));
         _time = timeProvider ?? TimeProvider.System;
         _diagnostics = diagnostics;
         _localGrants = localGrants;
+        _breakGlass = breakGlass;
     }
 
     public CaDeviceStatus? Status => _status;
@@ -82,6 +86,23 @@ public sealed class CaDeviceLifecycleService
                     clearError = CaDeviceLifecycleErrors.Describe(ex);
                     _diagnostics?.Invoke(
                         "Failed to clear LocalGrants after device revocation: " + clearError);
+                }
+                if (status.RevokedAt.HasValue)
+                {
+                    try
+                    {
+                        if (_breakGlass != null)
+                        {
+                            await _breakGlass.OnDeviceRevokedAsync(ct).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        clearError ??= CaDeviceLifecycleErrors.Describe(ex);
+                        _diagnostics?.Invoke(
+                            "Failed to clear BreakGlass cache after device revocation: " +
+                            CaDeviceLifecycleErrors.Describe(ex));
+                    }
                 }
             }
             _status = status;

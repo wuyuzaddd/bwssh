@@ -61,6 +61,7 @@ public sealed class MainWindowPollerTests
                     requiresReauth: false,
                     reauthenticated: true,
                     activeGrantCount: 1)),
+                "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
                 _ => FakeReply.Error(-32601, "unknown " + method),
             };
         });
@@ -294,6 +295,44 @@ public sealed class MainWindowPollerTests
             mode = 1;
             await WaitUntilAsync(() =>
                 vm.LocalGrants.Grants.Count == 0 && vm.LocalGrants.StateText == "No active LocalGrants");
+        }
+        finally
+        {
+            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task Auto_refresh_reflects_break_glass_revocation_without_manual_refresh()
+    {
+        var mode = 0;
+        await using var daemon = FullDaemon((method, _) =>
+        {
+            if (method == "breakglass.status" && mode == 1)
+            {
+                return FakeReply.Result(TestJson.BreakGlassStatusJson(
+                    initialized: true,
+                    cached: false,
+                    entitlementStatus: "REVOKED"));
+            }
+            return null;
+        });
+        var vm = CreateViewModel(daemon);
+        var poller = new MainWindowPoller(
+            vm,
+            statusInterval: TimeSpan.FromMilliseconds(30),
+            initialBackoff: TimeSpan.FromMilliseconds(30),
+            maxBackoff: TimeSpan.FromMilliseconds(90));
+        poller.Start();
+        try
+        {
+            await WaitUntilAsync(() => vm.DeviceStateText == "Registered" && vm.BreakGlass.StateText == "Ready");
+            mode = 1;
+            await WaitUntilAsync(() =>
+                vm.BreakGlass.StateText == "Revoked" &&
+                vm.BreakGlass.AlertText.Contains("revoked", StringComparison.OrdinalIgnoreCase) &&
+                !vm.BreakGlass.RenewEnabled &&
+                !vm.BreakGlass.ActivateEnabled);
         }
         finally
         {

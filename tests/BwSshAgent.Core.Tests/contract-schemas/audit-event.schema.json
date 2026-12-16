@@ -42,7 +42,8 @@
         "ISSUANCE_FAILED",
         "REQUEST_EXPIRED",
         "REQUEST_CANCELLED",
-        "CERTIFICATE_REVOKED"
+        "CERTIFICATE_REVOKED",
+        "BREAK_GLASS_ACTIVATION"
       ]
     },
     "EventTime": { "$ref": "./common.schema.json#/$defs/Timestamp" },
@@ -117,8 +118,54 @@
     "PublicKey_Fingerprint_SHA256": { "$ref": "./common.schema.json#/$defs/Sha256Fingerprint" },
     "Certificate_Serial": {
       "type": "string",
-      "description": "OpenSSH certificate serial number, decimal string to avoid JSON number precision loss.",
+      "description": "OpenSSH certificate serial number, decimal string to avoid JSON number precision loss. Forbidden on BREAK_GLASS_ACTIVATION, which uses Cached_Certificate_Serial only.",
       "pattern": "^[0-9]{1,40}$"
+    },
+    "Break_Glass_Entitlement_ID": {
+      "description": "BreakGlass entitlement authorizing the cached certificate. Required for BREAK_GLASS_ACTIVATION; forbidden for other EventType values.",
+      "$ref": "./common.schema.json#/$defs/EntitlementId"
+    },
+    "Cached_Certificate_Serial": {
+      "type": "string",
+      "description": "Serial of the pre-issued cached certificate that was activated. Required for BREAK_GLASS_ACTIVATION; forbidden for other EventType values.",
+      "pattern": "^[0-9]{1,40}$"
+    },
+    "Activation_Result": {
+      "type": "string",
+      "description": "Outcome of a BREAK_GLASS_ACTIVATION attempt. SUCCEEDED requires Reauthenticated=true and Explicit_Confirmed=true; FAILED requires Failure_Reason.",
+      "enum": ["SUCCEEDED", "FAILED"]
+    },
+    "Activation_Mode": {
+      "type": "string",
+      "description": "Offline activation mode. Required to be OFFLINE for BREAK_GLASS_ACTIVATION; forbidden for other EventType values.",
+      "enum": ["OFFLINE"]
+    },
+    "Activation_Reason": {
+      "type": "string",
+      "description": "Operator-entered reason for the offline BreakGlass activation. No NUL/CR/LF. Required for BREAK_GLASS_ACTIVATION; forbidden for other EventType values.",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\x00\\r\\n]+$"
+    },
+    "Failure_Reason": {
+      "type": "string",
+      "description": "Failure detail for Activation_Result=FAILED only. No NUL/CR/LF. Forbidden for SUCCEEDED and non-activation events.",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\x00\\r\\n]+$"
+    },
+    "Reauthenticated": {
+      "type": "boolean",
+      "description": "Whether local re-authentication succeeded/occurred for this activation attempt. Required for BREAK_GLASS_ACTIVATION; forbidden for other EventType values."
+    },
+    "Explicit_Confirmed": {
+      "type": "boolean",
+      "description": "Whether the operator explicitly confirmed the offline activation. Required for BREAK_GLASS_ACTIVATION; forbidden for other EventType values."
+    },
+    "Reauth_Method": {
+      "description": "Local re-authentication method selected for activation. AuthMethod value other than LOCAL_GRANT. Required for SUCCEEDED activations and for FAILED activations with Reauthenticated=true; forbidden for non-activation events.",
+      "$ref": "./common.schema.json#/$defs/AuthMethod",
+      "not": { "const": "LOCAL_GRANT" }
     },
     "Certificate_Key_ID": {
       "type": "string",
@@ -183,7 +230,8 @@
     },
     "Request_Origin": {
       "type": "string",
-      "enum": ["CLI", "WINDOWS_APPROVAL", "SYSTEM"]
+      "description": "Component that triggered the audited action. BREAK_GLASS is valid only for EventType=BREAK_GLASS_ACTIVATION.",
+      "enum": ["CLI", "WINDOWS_APPROVAL", "SYSTEM", "BREAK_GLASS"]
     },
     "Attestation_Verified": { "type": "boolean" },
     "Attestation": { "$ref": "./common.schema.json#/$defs/Attestation" },
@@ -331,6 +379,82 @@
           "Auto_Sign": { "not": { "const": true } }
         }
       }
+    },
+    {
+      "if": {
+        "required": ["EventType"],
+        "properties": { "EventType": { "const": "BREAK_GLASS_ACTIVATION" } }
+      },
+      "then": {
+        "required": [
+          "Certificate_Purpose",
+          "Request_Origin",
+          "Activation_Mode",
+          "Break_Glass_Entitlement_ID",
+          "Cached_Certificate_Serial",
+          "PublicKey_Fingerprint_SHA256",
+          "Activation_Result",
+          "Activation_Reason",
+          "Reauthenticated",
+          "Explicit_Confirmed"
+        ],
+        "properties": {
+          "Certificate_Purpose": { "const": "BREAK_GLASS_CACHE" },
+          "Request_Origin": { "const": "BREAK_GLASS" },
+          "Activation_Mode": { "const": "OFFLINE" },
+          "Certificate_Serial": false
+        }
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            { "required": ["Break_Glass_Entitlement_ID"] },
+            { "required": ["Cached_Certificate_Serial"] },
+            { "required": ["Activation_Result"] },
+            { "required": ["Activation_Mode"] },
+            { "required": ["Activation_Reason"] },
+            { "required": ["Failure_Reason"] },
+            { "required": ["Reauthenticated"] },
+            { "required": ["Explicit_Confirmed"] },
+            { "required": ["Reauth_Method"] },
+            {
+              "required": ["Request_Origin"],
+              "properties": { "Request_Origin": { "const": "BREAK_GLASS" } }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["Activation_Result"],
+        "properties": { "Activation_Result": { "const": "SUCCEEDED" } }
+      },
+      "then": {
+        "required": ["Reauthenticated", "Explicit_Confirmed", "Reauth_Method"],
+        "properties": {
+          "Reauthenticated": { "const": true },
+          "Explicit_Confirmed": { "const": true }
+        },
+        "not": { "required": ["Failure_Reason"] }
+      }
+    },
+    {
+      "if": {
+        "required": ["Activation_Result"],
+        "properties": { "Activation_Result": { "const": "FAILED" } }
+      },
+      "then": { "required": ["Failure_Reason"] }
+    },
+    {
+      "if": {
+        "required": ["Activation_Result", "Reauthenticated"],
+        "properties": {
+          "Activation_Result": { "const": "FAILED" },
+          "Reauthenticated": { "const": true }
+        }
+      },
+      "then": { "required": ["Reauth_Method"] }
     }
   ]
 }

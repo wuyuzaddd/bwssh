@@ -26,7 +26,7 @@ public sealed record CaRunStatus(CaRunPhase Phase, string? Message, DateTimeOffs
 /// ever persisted. Issuance is single-flight per target/principal set, polling stops on the contract's
 /// terminal states, and lock/token-expiry/401 all fail closed with no signing.
 /// </summary>
-public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
+public sealed class CaCredentialProvider : ICredentialProvider, IBreakGlassAgentSink, IDisposable
 {
     private readonly CaMdmProfile _profile;
     private readonly CaTargetSet _targets;
@@ -46,6 +46,7 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     private readonly ISecretProtector? _auditProtector;
     private readonly bool _auditPlainText;
     private readonly LocalGrantService? _localGrants;
+    private BreakGlassInstalledIdentity? _breakGlass;
     private CaDeviceIdentity? _identity;
     private CaClient? _client;
     private CaAuditPipeline? _audit;
@@ -220,11 +221,20 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
     {
         get
         {
-            if (State != CredentialState.Unlocked)
+            lock (_gate)
             {
-                return [];
+                if (_disposed || _locked || EnrollmentRequired)
+                {
+                    return [];
+                }
+                var now = _time.GetUtcNow();
+                var keys = _broker.Active().Select(Describe).ToList();
+                if (_breakGlass is { } breakGlass && !breakGlass.IsExpired(now))
+                {
+                    keys.Add(breakGlass.ToPublicKeyEntry());
+                }
+                return keys;
             }
-            return [.. _broker.Active().Select(Describe)];
         }
     }
 
@@ -239,7 +249,20 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             return null;
         }
         var identity = _broker.FindByCertificateBlob(blob);
-        return identity == null ? null : Describe(identity);
+        if (identity != null)
+        {
+            return Describe(identity);
+        }
+        var now = _time.GetUtcNow();
+        lock (_gate)
+        {
+            if (_breakGlass is { } breakGlass && !breakGlass.IsExpired(now) &&
+                breakGlass.CertificateBlob.AsSpan().SequenceEqual(blob))
+            {
+                return breakGlass.ToPublicKeyEntry();
+            }
+        }
+        return null;
     }
 
     public byte[]? Sign(string keyId, ReadOnlySpan<byte> data, uint flags)
@@ -248,7 +271,58 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
         {
             return null;
         }
+        lock (_gate)
+        {
+            if (_breakGlass is { } breakGlass &&
+                string.Equals(breakGlass.KeyId, keyId, StringComparison.Ordinal))
+            {
+                return breakGlass.IsExpired(_time.GetUtcNow())
+                    ? null
+                    : breakGlass.Sign(data, flags);
+            }
+        }
         return _broker.Sign(keyId, data, flags);
+    }
+
+    /// <summary>Installs the activated cached BreakGlass certificate as an additional agent identity.</summary>
+    public void InstallBreakGlassIdentity(BreakGlassInstalledIdentity identity)
+    {
+        ArgumentNullException.ThrowIfNull(identity);
+        lock (_gate)
+        {
+            if (_disposed || _locked)
+            {
+                identity.Dispose();
+                throw new CaBreakGlassException(
+                    "The BreakGlass identity cannot be installed while the provider is locked or disposed.",
+                    "provider_unavailable");
+            }
+            _breakGlass?.Dispose();
+            _breakGlass = identity;
+        }
+        StatusChanged?.Invoke();
+    }
+
+    public void ClearBreakGlassIdentity()
+    {
+        bool changed;
+        lock (_gate)
+        {
+            changed = _breakGlass != null;
+            _breakGlass?.Dispose();
+            _breakGlass = null;
+        }
+        if (changed)
+        {
+            StatusChanged?.Invoke();
+        }
+    }
+
+    /// <summary>Appends an audit event (for example a BreakGlass activation) to the shared pipeline.</summary>
+    public bool RecordAuditEvent(CaAuditEvent e)
+    {
+        var pipeline = SnapshotAudit();
+        return pipeline != null && pipeline.Record(e);
     }
 
     /// <summary>
@@ -504,6 +578,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
                         _identityEpoch = nextIdentityEpoch;
                         _inflight.Clear();
                         _broker.DestroyAll();
+                        _breakGlass?.Dispose();
+                        _breakGlass = null;
                         DisposeClient();
                         _identity?.Clear();
                         _identity = identity;
@@ -728,6 +804,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             _epoch++;
             _inflight.Clear();
             _broker.DestroyAll();
+            _breakGlass?.Dispose();
+            _breakGlass = null;
             DisposeClient();
         }
         SetStatus(CaRunPhase.Idle, null);
@@ -796,6 +874,8 @@ public sealed class CaCredentialProvider : ICredentialProvider, IDisposable
             _identityEpoch++;
             _inflight.Clear();
             _broker.Dispose();
+            _breakGlass?.Dispose();
+            _breakGlass = null;
             DisposeClient();
             previous = _audit;
             // Close acknowledged requests on the still-current pipeline before detaching it. The

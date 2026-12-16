@@ -13,7 +13,7 @@ public sealed class MainWindowViewModelTests
       "pid": 1234,
       "uid": 1000,
       "version": "0.1.0-dev",
-      "contract_version": "v1.4.0",
+      "contract_version": "v1.5.0",
       "socket": "/run/user/1000/ssh-ca/daemon.sock",
       "config_path": "/home/alice/.config/ssh-ca/config.json",
       "state_dir": "/home/alice/.local/state/ssh-ca",
@@ -110,6 +110,7 @@ public sealed class MainWindowViewModelTests
                 "daemon.status" => FakeReply.Result(DaemonStatusJson),
                 "device.status" => FakeReply.Result(DeviceStatusJson),
                 "trust.status" => FakeReply.Result(TrustStatusJson),
+                "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
                 _ => FakeReply.Error(-32601, "unknown method " + method),
             };
         });
@@ -124,7 +125,7 @@ public sealed class MainWindowViewModelTests
 
         Assert.Equal("Running", vm.DaemonStateText);
         Assert.Contains("0.1.0-dev", vm.DaemonDetailText);
-        Assert.Contains("v1.4.0", vm.DaemonDetailText);
+        Assert.Contains("v1.5.0", vm.DaemonDetailText);
         Assert.Equal("alice (uid 1000)", vm.OsUserText);
         Assert.Equal("Registered", vm.DeviceStateText);
         Assert.Equal("alice@corp.example.com (c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f)", vm.SubjectText);

@@ -11,7 +11,7 @@
       <DockPanel LastChildFill="True">
         <Button DockPanel.Dock="Right" Content="Refresh" Click="OnRefreshClick" />
         <StackPanel>
-          <TextBlock Text="bwssh Linux · ssh-ca status, approvals &amp; LocalGrant" FontSize="20" FontWeight="SemiBold" Foreground="White" />
+          <TextBlock Text="bwssh Linux · ssh-ca status, approvals, LocalGrant &amp; BreakGlass" FontSize="20" FontWeight="SemiBold" Foreground="White" />
           <TextBlock Text="All actions go through the per-OS-user ssh-ca daemon Unix-socket JSON-RPC. Secrets are never stored or logged."
                      Foreground="#D1D5DB" TextWrapping="Wrap" />
         </StackPanel>
@@ -242,6 +242,136 @@
               <Button Content="Clear + disable auto-sign" Click="OnDisableAutoSignClick" IsEnabled="{Binding LocalGrants.ActionButtonsEnabled}" />
             </StackPanel>
             <TextBlock Text="Enabling/re-enabling auto-sign requires explicit secondary confirmation plus PAM re-authentication. Grant scope is exact (device/process/Target/Principal/key fingerprint)."
+                       Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
+          </StackPanel>
+        </Border>
+
+        <Border Padding="14" CornerRadius="6" BorderThickness="1" BorderBrush="#D1D5DB">
+          <StackPanel Spacing="6">
+            <TextBlock Text="BreakGlass emergency cache &amp; offline activation" FontSize="17" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding BreakGlass.ScopeNotice}" Foreground="#B45309" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding BreakGlass.AlertText}" Foreground="#B91C1C" TextWrapping="Wrap" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding BreakGlass.StateText}" FontWeight="SemiBold" />
+            <TextBlock Text="{Binding BreakGlass.ErrorText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding BreakGlass.StatusMessageText}" Foreground="#1D4ED8" TextWrapping="Wrap" />
+            <TextBlock Text="{Binding BreakGlass.LastActionText}" TextWrapping="Wrap" />
+            <Grid ColumnDefinitions="190,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="4">
+              <TextBlock Grid.Row="0" Grid.Column="0" Text="Cache state" Foreground="#4B5563" />
+              <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding BreakGlass.CacheStateText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="1" Grid.Column="0" Text="Initialized / cached" Foreground="#4B5563" />
+              <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="4">
+                <TextBlock Text="{Binding BreakGlass.InitializedText}" />
+                <TextBlock Text="/" />
+                <TextBlock Text="{Binding BreakGlass.CachedText}" />
+              </StackPanel>
+              <TextBlock Grid.Row="2" Grid.Column="0" Text="Entitlement ID" Foreground="#4B5563" />
+              <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding BreakGlass.EntitlementIdText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="3" Grid.Column="0" Text="Entitlement status" Foreground="#4B5563" />
+              <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding BreakGlass.EntitlementStatusText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="4" Grid.Column="0" Text="Entitlement window" Foreground="#4B5563" />
+              <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding BreakGlass.EntitlementWindowText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="5" Grid.Column="0" Text="Entitlement source" Foreground="#4B5563" />
+              <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding BreakGlass.EntitlementSourceText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="6" Grid.Column="0" Text="Entitlement enabled" Foreground="#4B5563" />
+              <TextBlock Grid.Row="6" Grid.Column="1" Text="{Binding BreakGlass.EntitlementEnabledText}" />
+              <TextBlock Grid.Row="7" Grid.Column="0" Text="Subject UUID" Foreground="#4B5563" />
+              <TextBlock Grid.Row="7" Grid.Column="1" Text="{Binding BreakGlass.SubjectUuidText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="8" Grid.Column="0" Text="Allowed target UUIDs" Foreground="#4B5563" />
+              <TextBlock Grid.Row="8" Grid.Column="1" Text="{Binding BreakGlass.TargetUuidsText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="9" Grid.Column="0" Text="Target" Foreground="#4B5563" />
+              <TextBlock Grid.Row="9" Grid.Column="1" Text="{Binding BreakGlass.TargetText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="10" Grid.Column="0" Text="Principal" Foreground="#4B5563" />
+              <TextBlock Grid.Row="10" Grid.Column="1" Text="{Binding BreakGlass.PrincipalText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="11" Grid.Column="0" Text="Request ID" Foreground="#4B5563" />
+              <TextBlock Grid.Row="11" Grid.Column="1" Text="{Binding BreakGlass.RequestIdText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="12" Grid.Column="0" Text="Cached serial" Foreground="#4B5563" />
+              <TextBlock Grid.Row="12" Grid.Column="1" Text="{Binding BreakGlass.SerialText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="13" Grid.Column="0" Text="Fingerprint" Foreground="#4B5563" />
+              <TextBlock Grid.Row="13" Grid.Column="1" Text="{Binding BreakGlass.FingerprintText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="14" Grid.Column="0" Text="Certificate validity" Foreground="#4B5563" />
+              <TextBlock Grid.Row="14" Grid.Column="1" Text="{Binding BreakGlass.ValidityText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="15" Grid.Column="0" Text="Issued / last renewed" Foreground="#4B5563" />
+              <StackPanel Grid.Row="15" Grid.Column="1" Orientation="Horizontal" Spacing="4">
+                <TextBlock Text="{Binding BreakGlass.IssuedAtText}" />
+                <TextBlock Text="/" />
+                <TextBlock Text="{Binding BreakGlass.LastRenewedText}" />
+              </StackPanel>
+              <TextBlock Grid.Row="16" Grid.Column="0" Text="Next renewal" Foreground="#4B5563" />
+              <TextBlock Grid.Row="16" Grid.Column="1" Text="{Binding BreakGlass.NextRenewalText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="17" Grid.Column="0" Text="Last local re-auth" Foreground="#4B5563" />
+              <TextBlock Grid.Row="17" Grid.Column="1" Text="{Binding BreakGlass.LastReauthText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="18" Grid.Column="0" Text="Re-auth required" Foreground="#4B5563" />
+              <TextBlock Grid.Row="18" Grid.Column="1" Text="{Binding BreakGlass.ReauthRequiredText}" TextWrapping="Wrap" />
+              <TextBlock Grid.Row="19" Grid.Column="0" Text="Last error" Foreground="#4B5563" />
+              <TextBlock Grid.Row="19" Grid.Column="1" Text="{Binding BreakGlass.LastErrorText}" TextWrapping="Wrap" />
+            </Grid>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <Button Content="Refresh BreakGlass" Click="OnBreakGlassRefreshClick" />
+              <Button Content="Re-authenticate (PAM)" Click="OnBreakGlassReauthClick" IsEnabled="{Binding BreakGlass.ReauthEnabled}" />
+              <Button Content="Clear BreakGlass cache" Click="OnBreakGlassClearClick" IsEnabled="{Binding BreakGlass.ClearEnabled}" />
+            </StackPanel>
+
+            <Border Padding="10" CornerRadius="4" BorderThickness="1" BorderBrush="#E5E7EB">
+              <StackPanel Spacing="5">
+                <TextBlock Text="Request / renew cached certificate" FontWeight="SemiBold" />
+                <TextBlock Text="Requires explicit confirmation and fresh local PAM re-authentication. The daemon submits the certificate request and polls for issuance; a failed replacement keeps the old cache. Automatic renewal runs in the daemon every 6 hours and pauses when local re-authentication is older than 24 hours."
+                           Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <TextBlock Text="Entitlement ID" VerticalAlignment="Center" Foreground="#4B5563" />
+                  <TextBox x:Name="BreakGlassEntitlementBox" Width="220" Text="{Binding BreakGlass.EntitlementId, Mode=TwoWay}" />
+                  <TextBlock Text="Principal" VerticalAlignment="Center" Foreground="#4B5563" />
+                  <TextBox x:Name="BreakGlassPrincipalBox" Width="140" Text="{Binding BreakGlass.Principal, Mode=TwoWay}" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <TextBlock Text="Target UUID" VerticalAlignment="Center" Foreground="#4B5563" />
+                  <TextBox x:Name="BreakGlassTargetUuidBox" Width="270" Text="{Binding BreakGlass.TargetUuid, Mode=TwoWay}" />
+                  <TextBlock Text="Hostname" VerticalAlignment="Center" Foreground="#4B5563" />
+                  <TextBox x:Name="BreakGlassTargetHostnameBox" Width="160" Text="{Binding BreakGlass.TargetHostname, Mode=TwoWay}" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <TextBlock Text="Target IP" VerticalAlignment="Center" Foreground="#4B5563" />
+                  <TextBox x:Name="BreakGlassTargetIpBox" Width="160" Text="{Binding BreakGlass.TargetIp, Mode=TwoWay}" />
+                  <TextBlock Text="TTL seconds (300–604800)" VerticalAlignment="Center" Foreground="#4B5563" />
+                  <TextBox x:Name="BreakGlassTtlBox" Width="100" Text="86400" />
+                </StackPanel>
+                <CheckBox x:Name="BreakGlassConfirmBox" IsChecked="{Binding BreakGlass.RequestConfirmed, Mode=TwoWay}"
+                          Content="I explicitly confirm requesting/renewing the BreakGlass emergency cache certificate for this target" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <Button Content="Request BreakGlass cache" Click="OnBreakGlassRequestClick" IsEnabled="{Binding BreakGlass.RequestEnabled}" />
+                  <Button Content="Renew cached certificate" Click="OnBreakGlassRenewClick" IsEnabled="{Binding BreakGlass.RenewEnabled}" />
+                </StackPanel>
+              </StackPanel>
+            </Border>
+
+            <Border Padding="10" CornerRadius="4" BorderThickness="1" BorderBrush="#E5E7EB">
+              <StackPanel Spacing="5">
+                <TextBlock Text="Offline activation" FontWeight="SemiBold" />
+                <TextBlock Text="Offline activation does not contact the CA and uses only the cached certificate. It requires a 1–1024 character reason (no NUL/CR/LF), explicit confirmation and PAM re-authentication. Success and failure are recorded by the daemon as a single BREAK_GLASS_ACTIVATION audit event for batch upload when online; the GUI writes no audit events."
+                           Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <TextBlock Text="Activation reason" VerticalAlignment="Center" Foreground="#4B5563" />
+                  <TextBox x:Name="BreakGlassReasonBox" Width="460" Text="{Binding BreakGlass.ActivationReason, Mode=TwoWay}" />
+                </StackPanel>
+                <CheckBox x:Name="BreakGlassActivateConfirmBox" IsChecked="{Binding BreakGlass.ActivationConfirmed, Mode=TwoWay}"
+                          Content="I explicitly confirm offline activation of this cached BreakGlass certificate" />
+                <Button Content="Activate cached certificate (PAM)" Click="OnBreakGlassActivateClick" IsEnabled="{Binding BreakGlass.ActivateEnabled}" />
+                <Grid ColumnDefinitions="190,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="4">
+                  <TextBlock Grid.Row="0" Grid.Column="0" Text="Activation status" Foreground="#4B5563" />
+                  <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding BreakGlass.ActivationStatusText}" TextWrapping="Wrap" />
+                  <TextBlock Grid.Row="1" Grid.Column="0" Text="Agent socket" Foreground="#4B5563" />
+                  <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding BreakGlass.ActivationAgentSocketText}" TextWrapping="Wrap" />
+                  <TextBlock Grid.Row="2" Grid.Column="0" Text="Certificate file" Foreground="#4B5563" />
+                  <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding BreakGlass.ActivationCertificateFileText}" TextWrapping="Wrap" />
+                  <TextBlock Grid.Row="3" Grid.Column="0" Text="Certificate serial" Foreground="#4B5563" />
+                  <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding BreakGlass.ActivationSerialText}" TextWrapping="Wrap" />
+                  <TextBlock Grid.Row="4" Grid.Column="0" Text="Validity" Foreground="#4B5563" />
+                  <TextBlock Grid.Row="4" Grid.Column="1" Text="{Binding BreakGlass.ActivationValidityText}" TextWrapping="Wrap" />
+                  <TextBlock Grid.Row="5" Grid.Column="0" Text="Activation failure" Foreground="#4B5563" />
+                  <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding BreakGlass.ActivationFailureText}" Foreground="#B91C1C" TextWrapping="Wrap" />
+                </Grid>
+              </StackPanel>
+            </Border>
+            <TextBlock Text="所有 BreakGlass 状态与操作仅经 per-OS-user daemon JSON-RPC；GUI 不直接访问 CA、不读写密钥/缓存文件、不写入审计事件或产生批准/授权。"
                        Foreground="#6B7280" TextWrapping="Wrap" FontSize="11" />
           </StackPanel>
         </Border>
