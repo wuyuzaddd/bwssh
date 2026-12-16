@@ -1584,8 +1584,6 @@ public sealed class BreakGlassViewModel : ViewModelBase
         InitializedText = status.Initialized ? "Yes" : "No";
         CachedText = status.Cached ? "Yes" : "No";
         CacheStateText = ComputeCacheState(status);
-        ReauthRequiredText = status.ReauthRequired ? "Yes — PAM re-authentication required" : "No";
-        LastErrorText = string.IsNullOrWhiteSpace(status.LastError) ? EmptyValue : status.LastError!;
 
         var entitlement = status.Entitlement;
         if (entitlement is null)
@@ -1631,6 +1629,8 @@ public sealed class BreakGlassViewModel : ViewModelBase
             NextRenewalText = FormatTimestamp(status.NextRenewalAt);
             LastReauthText = FormatTimestamp(status.LastReauthAt);
         }
+        ReauthRequiredText = status.ReauthRequired ? "Yes — PAM re-authentication required" : "No";
+        LastErrorText = string.IsNullOrWhiteSpace(status.LastError) ? EmptyValue : status.LastError!;
 
         if (clearError)
         {
