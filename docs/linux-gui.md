@@ -307,7 +307,9 @@ creates BreakGlass activation audit events itself.
   flow, then calls `breakglass.request` with `confirmed=true` and exact
   parameters, applies the returned status and refreshes.
 - **Renew**: requires explicit confirmation plus fresh PAM re-authentication
-  before calling `breakglass.renew{confirmed:true}`. Automatic 6-hour renewal
+  before calling `breakglass.renew{confirmed:true}`; the button and pre-PAM
+  gate require an initialized, cached executable certificate with an ACTIVE
+  entitlement and no expired/not-yet-valid certificate. Automatic 6-hour renewal
   runs inside the daemon; the UI only displays `next_renewal_at` and
   `reauth_required` (paused when local re-auth is older than 24h or
   locked/suspended). `breakglass.reauth` refreshes local re-auth metadata after

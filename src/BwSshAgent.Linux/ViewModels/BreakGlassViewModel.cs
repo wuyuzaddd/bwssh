@@ -1614,7 +1614,8 @@ public sealed class BreakGlassViewModel : ViewModelBase
 
     private async Task<bool> IsDisabledForRenewOrActivateAsync() =>
         await Ui.InvokeAsync(() => _deviceRevoked || (!string.IsNullOrEmpty(_entitlementStatus) &&
-            (!_entitlementActive || _entitlementInactive || _cachedCertExpired || _cachedCertNotYetValid))).ConfigureAwait(false);
+            (!_entitlementActive || _entitlementInactive || !_cachedExecutable ||
+             _cachedCertExpired || _cachedCertNotYetValid))).ConfigureAwait(false);
 
     private async Task RefreshStatusQuietlyAsync(CancellationToken cancellationToken)
     {
@@ -1844,7 +1845,8 @@ public sealed class BreakGlassViewModel : ViewModelBase
         AlertText = BuildAlertText();
         RequestEnabled = !IsActionBusy && !_deviceRevoked && _daemonAvailable && _statusOk;
         RenewEnabled = !IsActionBusy && !_deviceRevoked && _daemonAvailable && _statusOk &&
-            _initialized && _cached && _entitlementActive && !_entitlementInactive && !_cachedCertExpired;
+            _initialized && _cached && _cachedExecutable && _entitlementActive && !_entitlementInactive &&
+            !_cachedCertExpired && !_cachedCertNotYetValid;
         ReauthEnabled = !IsActionBusy && !_deviceRevoked && _daemonAvailable && _statusOk &&
             _initialized;
         ActivateEnabled = !IsActionBusy && !_deviceRevoked && _daemonAvailable && _statusOk &&

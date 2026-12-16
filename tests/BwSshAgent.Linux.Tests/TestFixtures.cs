@@ -561,7 +561,8 @@ internal static class TestJson
         string? serial = "1844674407370955162",
         string? fingerprint = "SHA256:bwsshBreakGlassFingerprint",
         string? entitlementId = BreakGlassEntitlementId,
-        bool includeEntitlement = true)
+        bool includeEntitlement = true,
+        bool omitValidBefore = false)
     {
         var nowValue = now ?? DateTimeOffset.Parse("2026-12-15T08:05:00Z");
         var validBeforeValue = validBefore ?? DateTimeOffset.Parse("2026-12-16T08:00:00Z");
@@ -597,7 +598,7 @@ internal static class TestJson
               "serial": {{(serial is null ? "null" : JsonSerializer.Serialize(serial))}},
               "public_key_fingerprint_sha256": {{(fingerprint is null ? "null" : JsonSerializer.Serialize(fingerprint))}},
               "valid_after": "2026-12-15T07:59:00Z",
-              "valid_before": {{JsonSerializer.Serialize(validBeforeValue.ToString("O"))}},
+              {{(omitValidBefore ? "" : $"\"valid_before\": {JsonSerializer.Serialize(validBeforeValue.ToString("O"))},")}}
               "issued_at": "2026-12-15T08:00:00Z",
               "last_renewed_at": "2026-12-15T08:00:00Z",
               "next_renewal_at": "2026-12-15T14:00:00Z",

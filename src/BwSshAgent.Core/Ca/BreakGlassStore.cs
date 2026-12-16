@@ -26,6 +26,7 @@ public sealed class DpapiBreakGlassProtector : ISecretProtector
 public sealed class BreakGlassStore
 {
     public const string FileName = "break-glass.dat";
+    public const string ClearPendingMarkerFileName = "break-glass.clear-pending";
     private const int Version = 1;
     private const int MaxBlobBytes = 512 * 1024;
 
@@ -38,6 +39,7 @@ public sealed class BreakGlassStore
 
     private readonly string _directory;
     private readonly string _path;
+    private readonly string _clearPendingPath;
     private readonly ISecretProtector _protector;
     private readonly Action<string, string> _move;
 
@@ -54,16 +56,25 @@ public sealed class BreakGlassStore
         }
         _directory = Path.GetFullPath(directory);
         _path = Path.Combine(_directory, FileName);
+        _clearPendingPath = Path.Combine(_directory, ClearPendingMarkerFileName);
         _protector = protector ?? new DpapiBreakGlassProtector();
         _move = move ?? ((source, destination) => File.Move(source, destination, overwrite: true));
     }
 
     public string DirectoryPath => _directory;
     public string FilePath => _path;
+    public string ClearPendingMarkerPath => _clearPendingPath;
     public bool Exists => File.Exists(_path);
+    public bool ClearPendingMarkerExists => File.Exists(_clearPendingPath);
+    public bool HasClearPendingMarker => ClearPendingMarkerExists;
 
     internal BreakGlassCacheRecord? Load()
     {
+        if (File.Exists(_clearPendingPath))
+        {
+            // A pending clear/quarantine marker makes any remaining cache blob unusable.
+            return null;
+        }
         if (!File.Exists(_path))
         {
             return null;
@@ -167,6 +178,90 @@ public sealed class BreakGlassStore
         }
     }
 
+    internal void SaveClearPendingMarker(string reason)
+    {
+        Directory.CreateDirectory(_directory);
+        ProtectDirectory(_directory);
+        var plain = JsonSerializer.SerializeToUtf8Bytes(new ClearPendingMarkerData
+        {
+            Version = Version,
+            Reason = string.IsNullOrWhiteSpace(reason) ? "clear_pending" : reason,
+        }, JsonOptions);
+        byte[] ciphertext;
+        try
+        {
+            ciphertext = _protector.Protect(plain);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plain);
+        }
+
+        var temp = _clearPendingPath + ".tmp";
+        try
+        {
+            File.WriteAllBytes(temp, ciphertext);
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(temp, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+            CaSecretFile.EnsureOwnerOnly(temp);
+            _move(temp, _clearPendingPath);
+            if (OperatingSystem.IsWindows())
+            {
+                CaSecretFile.EnsureOwnerOnly(_clearPendingPath);
+            }
+            else
+            {
+                File.SetUnixFileMode(_clearPendingPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CaConfigurationException(
+                "The BreakGlass clear-pending marker could not be saved atomically.", ex);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(ciphertext);
+            try
+            {
+                if (File.Exists(temp))
+                {
+                    File.SetAttributes(temp, FileAttributes.Normal);
+                    File.Delete(temp);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    internal void ClearPendingMarker()
+    {
+        try
+        {
+            foreach (var path in new[] { _clearPendingPath, _clearPendingPath + ".tmp" })
+            {
+                if (File.Exists(path))
+                {
+                    if (OperatingSystem.IsWindows() &&
+                        (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0)
+                    {
+                        File.SetAttributes(path, FileAttributes.Normal);
+                    }
+                    File.Delete(path);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new CaConfigurationException(
+                "The BreakGlass clear-pending marker could not be cleared.", ex);
+        }
+    }
+
     public void Clear()
     {
         try
@@ -188,6 +283,12 @@ public sealed class BreakGlassStore
         {
             throw new CaConfigurationException("The BreakGlass cache file could not be cleared.", ex);
         }
+    }
+
+    private sealed class ClearPendingMarkerData
+    {
+        public int Version { get; set; }
+        public string? Reason { get; set; }
     }
 
     private static void ProtectDirectory(string directory)
