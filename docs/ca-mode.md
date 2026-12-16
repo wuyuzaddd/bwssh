@@ -388,6 +388,19 @@ CI 不启动真实 `sshd`，因此“服务器接受证书并完成登录”属�
 
 CA 侧吊销、审批与策略由 CA 服务负责；bwssh 不缓存长期证书，也不实现本地吊销列表。
 
+## 12. BreakGlass 真实 CA 人工验收门禁
+
+自动化 S12 测试覆盖 CA HTTP/Postgres/mTLS 集成测试，以及 Linux/Windows 客户端对 mock CA（按 contract-v1.5.0 schema 校验）的首次签发、6h 续期、24h 再认证、离线激活成功/失败事件与审计批上传；**真实 CA + Linux/Windows 客户端 + mTLS + 离线激活** 的完整联调是人工验收门禁，未在 CI 运行，完成时须在 S12 handoff 记录日期/操作者/commit/tag 与证据：
+
+1. 启动真实 `ssh-cert-authority`（Postgres + mTLS + 文件/KMS signer），准备 CA bundle、admin token。
+2. 在 Windows 客户端完成设备注册（mTLS 证书 + device token）。
+3. CA 管理员为该 Subject 创建 ACTIVE `BreakGlassEntitlement`（目标 UUID、TTL 86400、窗口 ≤15 天），客户端 `GET` 查询为 `ACTIVE`。
+4. 在线首次签发：Windows BreakGlass 页输入 entitlement/target/principal，显式确认并完成 Windows Hello/本地再认证；确认返回证书含 `break_glass_entitlement_id` 且 `break_glass_cache` 已登记；等待 6h 或手动续期确认成功。
+5. 断开 CA 网络；在 BreakGlass 页输入 reason、显式确认、完成本地再认证后离线激活；确认缓存证书可用于真实 SSH，本地审计缓冲产生单条 schema-valid `BREAK_GLASS_ACTIVATION` SUCCEEDED 事件。
+6. 恢复网络并上传审计批次；确认 CA 返回 202 无拒绝、事件完整导出到 WORM；重复一次失败激活场景确认 FAILED 事件字段/原因正确。
+7. CA 管理员撤销 entitlement，确认 `revoked_cache_certificates` 计数、下一版 KRL 含缓存证书序列号、客户端在线刷新后停止续期并清理可执行缓存；验证设备撤销 `clear_break_glass_cache` 清理本地密钥/缓存/agent。
+8. 记录已知限制（TPM/OS keystore 可选增强、真实目标机 sshd 验收、macOS 延后、无 Emergency CA 端点）到 handoff。
+
 ## 11. 非 CA 模式
 
 默认仍是 Bitwarden 模式，行为、密钥管理、审批、审计与之前完全一致；本地桌面审计日志仍为 30 天，不使用 CA 发件箱。CA 模式的代码只在 `Mode=CA` 时构造；切换模式不需要迁移现有密码库数据。非 CA 回归由完整测试套件覆盖（`CredentialBackendTests`、`BitwardenCredentialProviderTests`、`CredentialProviderTests` 及既有 Vault/Agent 测试）。
