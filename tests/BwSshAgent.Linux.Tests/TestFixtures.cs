@@ -542,6 +542,81 @@ internal static class TestJson
     }
     """);
 
+    public const string BreakGlassEntitlementId = "bge-2026-12-15-001";
+
+    public static JsonElement BreakGlassStatusJson(
+        bool initialized = true,
+        bool cached = true,
+        string entitlementStatus = "ACTIVE",
+        string? source = "CA_GET",
+        string? lastError = null,
+        bool reauthRequired = false,
+        DateTimeOffset? validBefore = null,
+        DateTimeOffset? now = null,
+        string? targetUuid = TargetId,
+        string? targetHostname = "prod-db-01",
+        string? targetIp = "10.0.30.8",
+        string? principal = "alice",
+        string? requestId = RequestId,
+        string? serial = "1844674407370955162",
+        string? fingerprint = "SHA256:bwsshBreakGlassFingerprint",
+        string? entitlementId = BreakGlassEntitlementId,
+        bool includeEntitlement = true)
+    {
+        var nowValue = now ?? DateTimeOffset.Parse("2026-12-15T08:05:00Z");
+        var validBeforeValue = validBefore ?? DateTimeOffset.Parse("2026-12-16T08:00:00Z");
+        var reauthRequiredValue = reauthRequired || (!initialized && !cached);
+        var entitlementJson = "";
+        if (initialized && includeEntitlement)
+        {
+            var enabled = string.Equals(entitlementStatus, "ACTIVE", StringComparison.OrdinalIgnoreCase);
+            entitlementJson = $$"""
+              "entitlement": {
+                "entitlement_id": {{JsonSerializer.Serialize(entitlementId ?? BreakGlassEntitlementId)}},
+                "subject_uuid": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+                "not_before": "2026-12-15T00:00:00Z",
+                "not_after": "2026-12-20T00:00:00Z",
+                "ttl_seconds": 604800,
+                "target_uuids": [{{JsonSerializer.Serialize(targetUuid ?? TargetId)}}],
+                "status": {{JsonSerializer.Serialize(entitlementStatus)}},
+                "last_refreshed_at": "2026-12-15T08:00:00Z",
+                "source": {{(source is null ? "null" : JsonSerializer.Serialize(source))}},
+                "enabled": {{(enabled ? "true" : "false")}}
+              },
+            """;
+        }
+        var metadataJson = "";
+        if (initialized || cached)
+        {
+            metadataJson = $$"""
+              "target_uuid": {{(targetUuid is null ? "null" : JsonSerializer.Serialize(targetUuid))}},
+              "target_hostname": {{(targetHostname is null ? "null" : JsonSerializer.Serialize(targetHostname))}},
+              "target_ip": {{(targetIp is null ? "null" : JsonSerializer.Serialize(targetIp))}},
+              "principal": {{(principal is null ? "null" : JsonSerializer.Serialize(principal))}},
+              "request_id": {{(requestId is null ? "null" : JsonSerializer.Serialize(requestId))}},
+              "serial": {{(serial is null ? "null" : JsonSerializer.Serialize(serial))}},
+              "public_key_fingerprint_sha256": {{(fingerprint is null ? "null" : JsonSerializer.Serialize(fingerprint))}},
+              "valid_after": "2026-12-15T07:59:00Z",
+              "valid_before": {{JsonSerializer.Serialize(validBeforeValue.ToString("O"))}},
+              "issued_at": "2026-12-15T08:00:00Z",
+              "last_renewed_at": "2026-12-15T08:00:00Z",
+              "next_renewal_at": "2026-12-15T14:00:00Z",
+              "last_reauth_at": {{(reauthRequiredValue ? "null" : "\"2026-12-15T08:00:00Z\"")}},
+            """;
+        }
+        return Json($$"""
+        {
+          "initialized": {{(initialized ? "true" : "false")}},
+          "cached": {{(cached ? "true" : "false")}},
+          {{entitlementJson}}
+          {{metadataJson}}
+          "reauth_required": {{(reauthRequiredValue ? "true" : "false")}},
+          {{(lastError is null ? "" : $"\"last_error\": {JsonSerializer.Serialize(lastError)},")}}
+          "now": {{JsonSerializer.Serialize(nowValue.ToString("O"))}}
+        }
+        """);
+    }
+
     public static JsonElement? Param(FakeRequest request, string name)
     {
         if (request.Params is { } parameters &&

@@ -162,6 +162,10 @@ public sealed class DaemonRpcClientTests
     [InlineData(-32021, DaemonRpcErrorKind.ApprovalConflict)]
     [InlineData(-32022, DaemonRpcErrorKind.ApprovalTimeout)]
     [InlineData(-32030, DaemonRpcErrorKind.LocalGrantReauthRequired)]
+    [InlineData(-32031, DaemonRpcErrorKind.BreakGlassReauthRequired)]
+    [InlineData(-32032, DaemonRpcErrorKind.BreakGlassInvalidRequest)]
+    [InlineData(-32033, DaemonRpcErrorKind.BreakGlassUnavailable)]
+    [InlineData(-32034, DaemonRpcErrorKind.BreakGlassNoCache)]
     public async Task CallAsync_maps_approval_localgrant_and_pam_error_codes(int code, DaemonRpcErrorKind expected)
     {
         await using var daemon = new FakeDaemon((_, _) => FakeReply.Error(code, "sanitized message"));

@@ -40,6 +40,7 @@ public sealed class UiDispatcherTests
             "localgrant.status" => FakeReply.Result(TestJson.LocalGrantStatusJson()),
             "localgrant.get" => FakeReply.Result(TestJson.LocalGrantStatusResultWithGrant()),
             "localgrant.clear" => FakeReply.Result(TestJson.LocalGrantClearJson()),
+            "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
             _ => FakeReply.Error(-32601, "unknown " + method),
         });
 

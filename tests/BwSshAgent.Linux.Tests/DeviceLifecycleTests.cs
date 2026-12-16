@@ -40,6 +40,7 @@ public sealed class DeviceLifecycleTests
                 "localgrant.list" => FakeReply.Result(TestJson.LocalGrantListJson()),
                 "localgrant.status" => FakeReply.Result(TestJson.LocalGrantStatusJson()),
                 "approval.pending" => FakeReply.Result(approvalPending ?? TestJson.ApprovalPendingJson([])),
+                "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
                 _ => FakeReply.Error(-32601, "unknown " + method),
             };
         });

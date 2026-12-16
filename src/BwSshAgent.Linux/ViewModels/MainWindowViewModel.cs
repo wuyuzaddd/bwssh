@@ -64,11 +64,13 @@ public sealed class MainWindowViewModel : ViewModelBase
         Approval = new ApprovalViewModel(client, prompt, notifications, Ui);
         LocalGrants = new LocalGrantViewModel(client, prompt, notifications, _utcNow, Ui);
         DeviceEvents = new DeviceEventsViewModel(client, Ui);
+        BreakGlass = new BreakGlassViewModel(client, prompt, notifications, _utcNow, Ui);
     }
 
     public ApprovalViewModel Approval { get; }
     public LocalGrantViewModel LocalGrants { get; }
     public DeviceEventsViewModel DeviceEvents { get; }
+    public BreakGlassViewModel BreakGlass { get; }
 
     public string SocketPath => _client.SocketPath;
 
@@ -266,7 +268,8 @@ public sealed class MainWindowViewModel : ViewModelBase
                 LoadTrustAsync(cancellationToken),
                 eventsTask,
                 approvalTask,
-                LocalGrants.RefreshAsync(cancellationToken)).ConfigureAwait(false);
+                LocalGrants.RefreshAsync(cancellationToken),
+                BreakGlass.RefreshAsync(cancellationToken)).ConfigureAwait(false);
 
             await Ui.InvokeAsync(() => LastRefreshedText = FormatTimestamp(_utcNow())).ConfigureAwait(false);
             return true;
@@ -295,11 +298,12 @@ public sealed class MainWindowViewModel : ViewModelBase
             return true;
         }
         var grantsOk = await LocalGrants.PollStatusAsync(cancellationToken).ConfigureAwait(false);
-        if (grantsOk)
+        var breakGlassOk = await BreakGlass.PollStatusAsync(cancellationToken).ConfigureAwait(false);
+        if (grantsOk && breakGlassOk)
         {
             await Ui.InvokeAsync(() => LastRefreshedText = FormatTimestamp(_utcNow())).ConfigureAwait(false);
         }
-        return grantsOk;
+        return grantsOk && breakGlassOk;
     }
 
     /// <summary>One background poll tick for the approval inbox.</summary>
@@ -327,6 +331,7 @@ public sealed class MainWindowViewModel : ViewModelBase
         LastRefreshedText = EmptyValue;
         Approval.ResetState();
         LocalGrants.ResetState();
+        BreakGlass.ResetState();
         DeviceEvents.SetUnavailable("Loading");
     }
 
@@ -345,6 +350,7 @@ public sealed class MainWindowViewModel : ViewModelBase
                 ? "Approval entry disabled: daemon unavailable. Start it with: systemctl --user start ssh-ca-daemon.service"
                 : "Approval entry disabled: daemon error.");
         LocalGrants.SetUnavailable(transportDown ? "Unavailable" : "Error", DaemonDetailText);
+        BreakGlass.SetUnavailable(transportDown ? "Unavailable" : "Error", DaemonDetailText);
         DeviceEvents.SetUnavailable(transportDown ? "Unavailable" : "Error", DaemonDetailText);
         if (!transportDown && ex.Kind is not DaemonErrorKind.Configuration)
         {
@@ -381,6 +387,7 @@ public sealed class MainWindowViewModel : ViewModelBase
                 var explanation = BuildApprovalDisabledExplanation(status);
                 Approval.SetDeviceGate(approvalEnabled, explanation);
                 LocalGrants.SetDeviceRevocationHint(status.Revoked, status.ApprovalRevoked, status.RevocationReason);
+                BreakGlass.SetDeviceRevoked(status.Revoked, status.RevocationReason);
                 DeviceLifecycleAlertText = BuildLifecycleAlert(status);
                 PublishLifecycleNotification(status, DeviceLifecycleAlertText);
             }).ConfigureAwait(false);
@@ -398,6 +405,7 @@ public sealed class MainWindowViewModel : ViewModelBase
                     false,
                     "Approval entry disabled: this OS user is not enrolled. Run: ssh-ca enroll --token-file <token-file>");
                 LocalGrants.SetDeviceRevocationHint(false, false, null);
+                BreakGlass.SetDeviceRevoked(false, null);
                 DeviceEvents.SetUnavailable("Unavailable", "Device is not registered.");
             }).ConfigureAwait(false);
             return true;

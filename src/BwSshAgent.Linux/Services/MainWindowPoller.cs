@@ -5,9 +5,10 @@ namespace BwSshAgent.Linux.Services;
 /// <summary>
 /// Owns the open-window polling lifecycle. The CTS is created synchronously
 /// before the first await, owned and disposed by the loop, and a closed flag
-/// prevents late starts / RPCs after the window closes. Status/device and
-/// LocalGrant status poll on a configurable cadence (default 5s); approvals
-/// poll per daemon poll_after_seconds; failures back off 5s -> 30s.
+/// prevents late starts / RPCs after the window closes. Status/device,
+/// LocalGrant and BreakGlass status poll on a configurable cadence (default
+/// 5s); approvals poll per daemon poll_after_seconds; failures back off
+/// 5s -> 30s.
 /// </summary>
 public sealed class MainWindowPoller
 {
@@ -50,6 +51,7 @@ public sealed class MainWindowPoller
         _now = utcNow ?? (() => DateTimeOffset.UtcNow);
         _viewModel.Approval.ActionCompleted += RequestImmediateRefresh;
         _viewModel.LocalGrants.ActionCompleted += RequestImmediateRefresh;
+        _viewModel.BreakGlass.ActionCompleted += RequestImmediateRefresh;
     }
 
     public TimeSpan StatusInterval => _statusInterval;
