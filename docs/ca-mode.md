@@ -271,17 +271,6 @@ CA 模式下，仅 `approval_capable=true` 的 GUI 设备在导航栏显示“�
 - 事件历史：`DEVICE_ENROLLED` / `DEVICE_REVOKED` / `APPROVAL_CAPABILITY_REVOKED`，独立于证书 `AuditEvent`；只读、`next_cursor` 分页（`limit` 1–200，默认 50，newest first）、有明确空状态，只展示安全字段，不展示 token/私钥等敏感材料。
 - 审批/授权审计事件只由 CA 产生；客户端不伪造 `APPROVAL_*`、设备生命周期事件或 LocalGrant 审计，原有 Bitwarden 模式不受影响。
 
-## 7. LocalGrant 与自动签发（Windows）
-
-设置 → CA 面板显示 LocalGrant 区域（有效期 `LocalGrantMinutes` 可在设置页调整并保存到 `settings.json`）。LocalGrant 是客户端本地的免审批授权，不是服务端长期授权，不改变证书 TTL，也不允许离线签发；**永久批准 ≠ 永久证书**。
-
-- 作用域固定且严格：设备 UUID + 进程实例（镜像路径 + PID + 创建时间）+ Target UUID + 单个 Principal + 请求公钥 SHA-256 指纹；任一不匹配都不会复用（命中只发生在五元组完全一致的 scope；新进程、新目标、新 Principal 或新临时公钥都视为不命中并需要新授权/审批）。
-- 有效期 1–1440 分钟（默认 15，最大 24h）；过期授权本地拒绝并从存储中清理。
-- 存储为单个 DPAPI（CurrentUser）保护的 blob（`ca\local-grants.dat`），不含私钥或 bearer token；新进程启动时丢弃旧 blob，授权不跨重启。
-- 锁屏、睡眠/挂起、退出、重启、手动撤销、设备撤权会立即清除授权。解锁/恢复需要重新通过 Windows Hello 再认证；启用自动签发还需显式二次确认勾选 + Windows Hello 再认证；不要求每次签发都再认证。清除或再认证失败后自动签发暂停，不会退回“永久批准”。
-- 启用自动签发且已再认证时，bwssh 使用注册设备的 ECDSA P-256 密钥（SHA-256 上的 ASN.1 DER 签名）对契约规范载荷 `grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at`（UTC RFC3339Nano 时间戳）签名，并在 `POST /v1/certificates` 中携带 `local_grant`。不存在人工 `auto_sign` 响应字段；可观察结果是 `ISSUED` 或 Problem/签发失败原因。
-- CA 审计字段（仅由 CA 写入并可在 CA 审计中观察）：验证通过时写 `APPROVAL_GRANTED`，带 `Approval_Method=LOCAL_GRANT`、`Approval_Device_UUID`/请求 Subject、`ApprovedAt`、`Auto_Sign=true`、`Grant_ID`、`Grant_Type=LOCAL_GRANT`、`Local_Grant_Status=VERIFIED`，并省略仅用于人工审批的 `Approval_Assertion_Verified`/`Approval_Authenticated_At`；验证失败时写 `ISSUANCE_FAILED`，带 `Grant_ID`、`Grant_Type=LOCAL_GRANT`、`Local_Grant_Status=REJECTED:<REASON>`，且 `Auto_Sign` 不能为 `true`。CA 是审批/授权审计的唯一事实源；bwssh 不产生、不上传 `LOCAL_GRANT` / `AUTO_SIGN` 审批审计事件，也不离线签发。
-
 ### 6.4 BreakGlass 应急缓存与离线激活（契约 v1.5.0）
 
 Windows 应用导航栏的“BreakGlass 应急”页提供状态、申请/手动续期、授权刷新、再认证、离线激活和清除操作。BreakGlass 使用**预签发缓存证书**作为 v1 唯一的离线能力；**不得离线签发新证书，也不能绕过证书或 entitlement 过期窗口**。v1.5/v1 不包含 Emergency CA（无任何端点），仅作为 v1.1 可选后续（单独契约/tag，离线 HSM/智能卡 + Shamir k-of-n + 双人物理授权、TTL ≤15 分钟），不在本版本启用。
@@ -295,6 +284,17 @@ Windows 应用导航栏的“BreakGlass 应急”页提供状态、申请/手动
 - **激活审计与时间链**：单个 `EventType=BREAK_GLASS_ACTIVATION` 事件写入现有 `CaAuditPipeline` 发件箱并随批次由注册设备密钥签名上传（无逐事件签名，不产生 approval/grant 事件）。`EventTime` 为激活/失败发生时间（允许历史时间），`RecordedAt` 为本地写入时间，batch `sent_at` 为补传时间，满足 `EventTime <= RecordedAt <= sent_at`；恢复联网后补传，重放由 `event_id`/`batch_id` 幂等处理。字段遵循 v1.5.0 schema：`Request_Origin=BREAK_GLASS`、`Certificate_Purpose=BREAK_GLASS_CACHE`、`Activation_Mode=OFFLINE`、`Break_Glass_Entitlement_ID`、`Cached_Certificate_Serial`、`PublicKey_Fingerprint_SHA256`、`Activation_Reason`、`Failure_Reason`（仅 FAILED）等；`RequestID` 为原缓存请求 ID。客户端不会写入审批/grant 事件。
 
 > **联调边界**：本票自动化测试使用 mock CA 覆盖 BreakGlass 全部客户端行为；真实 CA 联调（T139）属于显式 manual gate，不在本票自动测试中声称完成。Emergency CA 不在 v1/v1.5 提供任何端点。
+
+## 7. LocalGrant 与自动签发（Windows）
+
+设置 → CA 面板显示 LocalGrant 区域（有效期 `LocalGrantMinutes` 可在设置页调整并保存到 `settings.json`）。LocalGrant 是客户端本地的免审批授权，不是服务端长期授权，不改变证书 TTL，也不允许离线签发；**永久批准 ≠ 永久证书**。
+
+- 作用域固定且严格：设备 UUID + 进程实例（镜像路径 + PID + 创建时间）+ Target UUID + 单个 Principal + 请求公钥 SHA-256 指纹；任一不匹配都不会复用（命中只发生在五元组完全一致的 scope；新进程、新目标、新 Principal 或新临时公钥都视为不命中并需要新授权/审批）。
+- 有效期 1–1440 分钟（默认 15，最大 24h）；过期授权本地拒绝并从存储中清理。
+- 存储为单个 DPAPI（CurrentUser）保护的 blob（`ca\local-grants.dat`），不含私钥或 bearer token；新进程启动时丢弃旧 blob，授权不跨重启。
+- 锁屏、睡眠/挂起、退出、重启、手动撤销、设备撤权会立即清除授权。解锁/恢复需要重新通过 Windows Hello 再认证；启用自动签发还需显式二次确认勾选 + Windows Hello 再认证；不要求每次签发都再认证。清除或再认证失败后自动签发暂停，不会退回“永久批准”。
+- 启用自动签发且已再认证时，bwssh 使用注册设备的 ECDSA P-256 密钥（SHA-256 上的 ASN.1 DER 签名）对契约规范载荷 `grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at`（UTC RFC3339Nano 时间戳）签名，并在 `POST /v1/certificates` 中携带 `local_grant`。不存在人工 `auto_sign` 响应字段；可观察结果是 `ISSUED` 或 Problem/签发失败原因。
+- CA 审计字段（仅由 CA 写入并可在 CA 审计中观察）：验证通过时写 `APPROVAL_GRANTED`，带 `Approval_Method=LOCAL_GRANT`、`Approval_Device_UUID`/请求 Subject、`ApprovedAt`、`Auto_Sign=true`、`Grant_ID`、`Grant_Type=LOCAL_GRANT`、`Local_Grant_Status=VERIFIED`，并省略仅用于人工审批的 `Approval_Assertion_Verified`/`Approval_Authenticated_At`；验证失败时写 `ISSUANCE_FAILED`，带 `Grant_ID`、`Grant_Type=LOCAL_GRANT`、`Local_Grant_Status=REJECTED:<REASON>`，且 `Auto_Sign` 不能为 `true`。CA 是审批/授权审计的唯一事实源；bwssh 不产生、不上传 `LOCAL_GRANT` / `AUTO_SIGN` 审批审计事件，也不离线签发。
 
 ## 8. 故障排查
 
@@ -390,7 +390,19 @@ CA 侧吊销、审批与策略由 CA 服务负责；bwssh 不缓存长期证书�
 
 ## 12. BreakGlass 真实 CA 人工验收门禁
 
-自动化 S12 测试覆盖 CA HTTP/Postgres/mTLS 集成测试，以及 Linux/Windows 客户端对 mock CA（按 contract-v1.5.0 schema 校验）的首次签发、6h 续期、24h 再认证、离线激活成功/失败事件与审计批上传；**真实 CA + Linux/Windows 客户端 + mTLS + 离线激活** 的完整联调是人工验收门禁，未在 CI 运行，完成时须在 S12 handoff 记录日期/操作者/commit/tag 与证据：
+自动化 S12 测试覆盖 CA HTTP/Postgres/mTLS 集成测试，以及 Linux/Windows 客户端对 mock CA（按 contract-v1.5.0 schema 校验）的首次签发、6h 续期、24h 再认证、离线激活成功/失败事件与审计批上传；**真实 CA + Linux/Windows 客户端 + mTLS + 离线激活** 的完整联调是人工验收门禁，未在 CI 运行，也不声称已通过。
+
+**当前状态**：**未执行人工门禁（NOT EXECUTED）**；仅 mock CA 自动化测试已在 CI 覆盖。
+
+执行后须在 S12 handoff 记录以下证据字段：
+
+- 日期（UTC）、操作者、客户端 commit/tag、CA 版本/commit/tag；
+- CA base URL、CA bundle SHA-256 指纹与 mTLS 环境说明；
+- 设备 UUID、Subject UUID、entitlement ID、target UUID、principal；
+- 首次签发与续期的 request ID、缓存证书序列号、应急公钥 SHA-256 指纹；
+- 离线激活结果、`BREAK_GLASS_ACTIVATION` 审计 `EventID`、上传 batch ID、CA HTTP 状态与 WORM 导出证据/引用；
+- entitlement 撤销返回的 `revoked_cache_certificates` 计数、下一版 KRL 版本/序列号、设备撤销清理结果；
+- 环境偏差与已知限制（TPM/OS keystore 可选增强、真实目标机 sshd 验收、macOS 延后、无 Emergency CA 端点）。
 
 1. 启动真实 `ssh-cert-authority`（Postgres + mTLS + 文件/KMS signer），准备 CA bundle、admin token。
 2. 在 Windows 客户端完成设备注册（mTLS 证书 + device token）。
@@ -399,7 +411,7 @@ CA 侧吊销、审批与策略由 CA 服务负责；bwssh 不缓存长期证书�
 5. 断开 CA 网络；在 BreakGlass 页输入 reason、显式确认、完成本地再认证后离线激活；确认缓存证书可用于真实 SSH，本地审计缓冲产生单条 schema-valid `BREAK_GLASS_ACTIVATION` SUCCEEDED 事件。
 6. 恢复网络并上传审计批次；确认 CA 返回 202 无拒绝、事件完整导出到 WORM；重复一次失败激活场景确认 FAILED 事件字段/原因正确。
 7. CA 管理员撤销 entitlement，确认 `revoked_cache_certificates` 计数、下一版 KRL 含缓存证书序列号、客户端在线刷新后停止续期并清理可执行缓存；验证设备撤销 `clear_break_glass_cache` 清理本地密钥/缓存/agent。
-8. 记录已知限制（TPM/OS keystore 可选增强、真实目标机 sshd 验收、macOS 延后、无 Emergency CA 端点）到 handoff。
+8. 记录已知限制（TPM/OS keystore 可选增强、真实目标机 sshd 验收、macOS 延后、无 Emergency CA 端点）到 handoff，并填写上述证据字段。
 
 ## 11. 非 CA 模式
 

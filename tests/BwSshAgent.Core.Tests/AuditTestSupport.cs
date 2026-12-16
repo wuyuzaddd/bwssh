@@ -13,6 +13,17 @@ internal static class AuditTestSupport
 {
     public const string RequestId = "6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123";
 
+    // Outbox retention uses the system clock, so fixture events must stay inside the 7-day window
+    // regardless of the calendar date on which the test suite runs.
+    private static readonly DateTimeOffset FixtureStart = CreateFixtureStart();
+
+    private static DateTimeOffset CreateFixtureStart()
+    {
+        var now = DateTimeOffset.UtcNow;
+        return new DateTimeOffset(
+            now.Year, now.Month, now.Day, now.Hour, now.Minute, 0, TimeSpan.Zero).AddMinutes(-30);
+    }
+
     public static CaAuditContext Context(bool viaHop = false)
     {
         var context = CaTestData.Audit();
@@ -29,34 +40,34 @@ internal static class AuditTestSupport
 
     public static CaAuditEvent Event(int minute = 0, bool viaHop = false)
     {
-        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        var now = FixtureStart.AddMinutes(minute);
         return CaAuditEventFactory.RequestReceived(Context(viaHop), RequestId, ["deploy"], 300, now);
     }
 
     public static CaAuditEvent IssuedEvent(int minute = 0)
     {
-        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        var now = FixtureStart.AddMinutes(minute);
         return CaAuditEventFactory.CertificateIssued(
             Context(), RequestId, Certificate(), 300, now);
     }
 
     public static CaAuditEvent FailedEvent(int minute = 0)
     {
-        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        var now = FixtureStart.AddMinutes(minute);
         return CaAuditEventFactory.IssuanceFailed(
             Context(), RequestId, ["deploy"], 300, now, "issuance timed out");
     }
 
     public static CaAuditEvent CancelledEvent(int minute = 0)
     {
-        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        var now = FixtureStart.AddMinutes(minute);
         return CaAuditEventFactory.RequestCancelled(
             Context(), RequestId, ["deploy"], 300, now, "cancelled by subject");
     }
 
     public static CaAuditEvent ExpiredEvent(int minute = 0)
     {
-        var now = new DateTimeOffset(2026, 12, 9, 8, minute, 0, TimeSpan.Zero);
+        var now = FixtureStart.AddMinutes(minute);
         return CaAuditEventFactory.RequestExpired(
             Context(), RequestId, ["deploy"], 300, now);
     }

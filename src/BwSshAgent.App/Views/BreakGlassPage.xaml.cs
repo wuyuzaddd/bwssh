@@ -11,11 +11,9 @@ public sealed partial class BreakGlassPage : Page, IRefreshable
 {
     private MainWindow? _window;
     private BreakGlassService? _service;
+    private BreakGlassPresenter? _presenter;
     private CancellationTokenSource? _cts;
-    private bool _requestBusy;
-    private bool _activateBusy;
-    private bool _refreshBusy;
-    private bool _clearBusy;
+    private long _shownNoticeVersion = -1;
 
     private AppHost Host => _window!.Host;
 
@@ -33,13 +31,10 @@ public sealed partial class BreakGlassPage : Page, IRefreshable
         _window = (MainWindow)e.Parameter;
         _service = Host.BreakGlass;
         _cts = new CancellationTokenSource();
+        _presenter = new BreakGlassPresenter(_service);
+        _presenter.Changed += OnPresenterChanged;
+        _shownNoticeVersion = -1;
         UpdateView();
-        if (_service == null)
-        {
-            ShowMessage(InfoBarSeverity.Warning,
-                L.T("BreakGlass 不可用", "BreakGlass unavailable"),
-                L.T("当前未加载 CA BreakGlass 服务。", "The CA BreakGlass service is not loaded."));
-        }
     }
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
@@ -47,260 +42,177 @@ public sealed partial class BreakGlassPage : Page, IRefreshable
         _cts?.Cancel();
         _cts?.Dispose();
         _cts = null;
+        if (_presenter != null)
+        {
+            _presenter.Changed -= OnPresenterChanged;
+            _presenter.Dispose();
+            _presenter = null;
+        }
+        _service = null;
     }
 
-    public void Refresh() => UpdateView();
+    public void Refresh()
+    {
+        _presenter?.Refresh();
+        UpdateView();
+    }
+
+    private void OnPresenterChanged()
+    {
+        var dispatcher = _window?.Host.Dispatcher;
+        if (dispatcher == null)
+        {
+            UpdateView();
+            return;
+        }
+        if (dispatcher.HasThreadAccess)
+        {
+            UpdateView();
+        }
+        else
+        {
+            dispatcher.TryEnqueue(UpdateView);
+        }
+    }
 
     private void UpdateView()
     {
-        var service = _service;
-        if (service == null)
+        var presenter = _presenter;
+        if (presenter == null)
         {
             StatusText.Text = L.T("BreakGlass 未加载。", "BreakGlass is not loaded.");
             CacheText.Text = "";
             TimesText.Text = "";
             ErrorText.Text = "";
+            ActivationGateText.Text = "";
             RefreshEntitlementButton.IsEnabled = false;
             ReauthButton.IsEnabled = false;
             ClearButton.IsEnabled = false;
             RequestButton.IsEnabled = false;
             ActivateButton.IsEnabled = false;
+            RequestBusy.IsActive = false;
+            ActivateBusy.IsActive = false;
             return;
         }
-        var status = service.Status;
-        var revokedTime = status.EntitlementRevokedAt is { } revokedTimestamp
-            ? FormatTime(revokedTimestamp)
-            : null;
-        StatusText.Text = !status.HasCache
-            ? L.T("尚未签发 BreakGlass 应急缓存证书。", "No BreakGlass emergency cache certificate has been issued.")
-            : L.T(
-                $"Entitlement：{status.EntitlementId} · 状态 {status.EntitlementStatus} · 窗口 " +
-                $"{FormatTime(status.EntitlementNotBefore)} – {FormatTime(status.EntitlementNotAfter)}" +
-                (revokedTime != null ? $" · 撤销于 {revokedTime}" : "") +
-                (string.IsNullOrWhiteSpace(status.EntitlementRevocationReason)
-                    ? ""
-                    : $"（{status.EntitlementRevocationReason}）"),
-                $"Entitlement: {status.EntitlementId} · status {status.EntitlementStatus} · window " +
-                $"{FormatTime(status.EntitlementNotBefore)} - {FormatTime(status.EntitlementNotAfter)}" +
-                (revokedTime != null ? $" · revoked {revokedTime}" : "") +
-                (string.IsNullOrWhiteSpace(status.EntitlementRevocationReason)
-                    ? ""
-                    : $" ({status.EntitlementRevocationReason})"));
-
-        CacheText.Text = !status.HasCache
-            ? ""
-            : L.T(
-                $"目标 {status.TargetHostname}（{status.TargetUuid}）· Principal {string.Join(", ", status.Principals)} · " +
-                $"缓存序列号 {status.CachedCertificateSerial} · 有效期 {FormatTime(status.ValidAfter)} – {FormatTime(status.ValidBefore)} · " +
-                $"指纹 {status.PublicKeyFingerprintSha256}",
-                $"Target {status.TargetHostname} ({status.TargetUuid}) · principals {string.Join(", ", status.Principals)} · " +
-                $"cached serial {status.CachedCertificateSerial} · validity {FormatTime(status.ValidAfter)} - {FormatTime(status.ValidBefore)} · " +
-                $"fingerprint {status.PublicKeyFingerprintSha256}");
-
-        TimesText.Text = status.HasCache
-            ? L.T(
-                $"最近续期 {FormatTime(status.LastRenewalAt)} · 最近再认证 {FormatTime(status.LastReauthenticationAt)} · " +
-                $"可执行缓存 {(status.ExecutableCacheAvailable ? "可用" : "不可用")} · " +
-                $"需要再认证 {(status.RequiresReauth ? "是" : "否")} · 自动续期 {(status.AutoRenewalPaused ? "已暂停" : "运行中")}",
-                $"Last renewal {FormatTime(status.LastRenewalAt)} · last re-authentication {FormatTime(status.LastReauthenticationAt)} · " +
-                $"executable cache {(status.ExecutableCacheAvailable ? "available" : "unavailable")} · " +
-                $"re-auth required {(status.RequiresReauth ? "yes" : "no")} · auto-renewal {(status.AutoRenewalPaused ? "paused" : "running")}")
-            : L.T(
-                $"自动续期 {(status.AutoRenewalPaused ? "已暂停" : "等待缓存")}",
-                $"Auto-renewal {(status.AutoRenewalPaused ? "paused" : "waiting for cache")}");
-
-        ErrorText.Text = string.IsNullOrWhiteSpace(status.LastError)
-            ? ""
-            : L.T("最近错误：", "Last error: ") + status.LastError;
-
-        RefreshEntitlementButton.IsEnabled = status.HasCache && !_refreshBusy;
-        ReauthButton.IsEnabled = status.HasCache && !_refreshBusy;
-        ClearButton.IsEnabled = status.HasCache && !_clearBusy;
-        RequestButton.IsEnabled = !_requestBusy;
-        ActivateButton.IsEnabled = status.HasCache && !_activateBusy;
+        StatusText.Text = presenter.StatusText;
+        CacheText.Text = presenter.CacheText;
+        TimesText.Text = presenter.TimesText;
+        ErrorText.Text = presenter.ErrorText;
+        ActivationGateText.Text = presenter.ActivationGateWarning;
+        ActivationGateText.Visibility = string.IsNullOrWhiteSpace(presenter.ActivationGateWarning)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        RefreshEntitlementButton.IsEnabled = presenter.CanRefreshEntitlement;
+        ReauthButton.IsEnabled = presenter.CanReauth;
+        ClearButton.IsEnabled = presenter.CanClear;
+        RequestButton.IsEnabled = presenter.CanRequest;
+        ActivateButton.IsEnabled = presenter.CanActivate;
+        RequestBusy.IsActive = presenter.IsRequestBusy;
+        ActivateBusy.IsActive = presenter.IsActivateBusy;
+        ConfirmBox.IsChecked = presenter.RequestConfirmed;
+        ActivateConfirmBox.IsChecked = presenter.ActivateConfirmed;
+        if (presenter.NoticeVersion != _shownNoticeVersion)
+        {
+            _shownNoticeVersion = presenter.NoticeVersion;
+            if (presenter.HasNotice)
+            {
+                ShowMessage(
+                    MapSeverity(presenter.NoticeSeverity),
+                    presenter.NoticeTitle ?? "",
+                    presenter.NoticeMessage ?? "");
+            }
+            else
+            {
+                MessageBar.IsOpen = false;
+            }
+        }
     }
 
-    private static string FormatTime(DateTimeOffset? value) =>
-        value is { } timestamp ? timestamp.LocalDateTime.ToString("yyyy-MM-dd HH:mm:ss") : L.T("未知", "unknown");
+    private static InfoBarSeverity MapSeverity(BreakGlassNoticeSeverity severity) => severity switch
+    {
+        BreakGlassNoticeSeverity.Success => InfoBarSeverity.Success,
+        BreakGlassNoticeSeverity.Warning => InfoBarSeverity.Warning,
+        BreakGlassNoticeSeverity.Error => InfoBarSeverity.Error,
+        _ => InfoBarSeverity.Informational,
+    };
 
-    private void OnRefresh(object sender, RoutedEventArgs e) => UpdateView();
+    private void OnRefresh(object sender, RoutedEventArgs e)
+    {
+        _presenter?.Refresh();
+        UpdateView();
+    }
 
     private async void OnRefreshEntitlement(object sender, RoutedEventArgs e)
     {
-        var service = _service;
+        var presenter = _presenter;
         var cts = _cts;
-        if (service == null || cts == null || _refreshBusy)
+        if (presenter == null || cts == null)
         {
             return;
         }
-        _refreshBusy = true;
+        await presenter.RefreshEntitlementAsync(cts.Token);
         UpdateView();
-        try
-        {
-            await service.RefreshEntitlementAsync(cts.Token);
-            ShowMessage(InfoBarSeverity.Success,
-                L.T("已刷新 BreakGlass 授权", "BreakGlass entitlement refreshed"),
-                L.T("已根据 CA 返回更新授权状态。", "Entitlement status updated from the CA."));
-        }
-        catch (OperationCanceledException) when (cts.Token.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            ShowMessage(InfoBarSeverity.Error,
-                L.T("刷新 BreakGlass 授权失败", "Could not refresh BreakGlass entitlement"),
-                SafeError(ex));
-        }
-        finally
-        {
-            _refreshBusy = false;
-            UpdateView();
-        }
     }
 
     private async void OnReauth(object sender, RoutedEventArgs e)
     {
-        var service = _service;
+        var presenter = _presenter;
         var cts = _cts;
-        if (service == null || cts == null || _refreshBusy)
+        if (presenter == null || cts == null)
         {
             return;
         }
-        _refreshBusy = true;
+        await presenter.ReauthenticateAsync(cts.Token);
         UpdateView();
-        try
-        {
-            await service.ReauthenticateAsync(cts.Token);
-            ShowMessage(InfoBarSeverity.Success,
-                L.T("已再认证", "Re-authenticated"),
-                L.T("BreakGlass 自动续期已恢复（授权未过期时每 6 小时续期）。",
-                    "BreakGlass automatic renewal resumed (every 6 hours while the entitlement remains active)."));
-        }
-        catch (OperationCanceledException) when (cts.Token.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            ShowMessage(InfoBarSeverity.Error,
-                L.T("BreakGlass 再认证失败", "BreakGlass re-authentication failed"),
-                SafeError(ex));
-        }
-        finally
-        {
-            _refreshBusy = false;
-            UpdateView();
-        }
     }
 
     private async void OnRequest(object sender, RoutedEventArgs e)
     {
-        var service = _service;
+        var presenter = _presenter;
         var cts = _cts;
-        if (service == null || cts == null || _requestBusy)
+        if (presenter == null || cts == null)
         {
             return;
         }
-        if (ConfirmBox.IsChecked != true)
-        {
-            ShowMessage(InfoBarSeverity.Warning,
-                L.T("需要显式确认", "Explicit confirmation required"),
-                L.T("请先勾选确认后再申请或续期 BreakGlass 缓存证书。",
-                    "Check the confirmation box before requesting or renewing the BreakGlass cache certificate."));
-            return;
-        }
+        var confirmed = ConfirmBox.IsChecked == true;
+        presenter.RequestConfirmed = confirmed;
+        presenter.ActivateConfirmed = ActivateConfirmBox.IsChecked == true;
         var ttl = double.IsNaN(TtlBox.Value) ? CaPolicy.BreakGlassDefaultTtlSeconds : (int)TtlBox.Value;
         var entitlementId = EntitlementBox.Text.Trim();
         var target = TargetBox.Text.Trim();
         var principal = PrincipalBox.Text.Trim();
-        _requestBusy = true;
-        RequestBusy.IsActive = true;
+        await presenter.RequestCacheAsync(
+            new BreakGlassCacheRequest(
+                entitlementId,
+                target,
+                string.IsNullOrEmpty(principal) ? null : principal,
+                ttl),
+            confirmed,
+            cts.Token);
         UpdateView();
-        try
-        {
-            await service.RequestCacheAsync(
-                new BreakGlassCacheRequest(
-                    entitlementId,
-                    target,
-                    string.IsNullOrEmpty(principal) ? null : principal,
-                    ttl),
-                confirmed: true,
-                cts.Token);
-            ShowMessage(InfoBarSeverity.Success,
-                L.T("BreakGlass 缓存已签发", "BreakGlass cache issued"),
-                L.T("缓存证书已校验并原子保存；下一次自动续期在 6 小时后。",
-                    "The cached certificate was verified and saved atomically; the next automatic renewal is in 6 hours."));
-        }
-        catch (OperationCanceledException) when (cts.Token.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex)
-        {
-            ShowMessage(InfoBarSeverity.Error,
-                L.T("BreakGlass 缓存申请失败", "BreakGlass cache request failed"),
-                SafeError(ex));
-        }
-        finally
-        {
-            _requestBusy = false;
-            RequestBusy.IsActive = false;
-            UpdateView();
-        }
     }
 
     private async void OnActivate(object sender, RoutedEventArgs e)
     {
-        var service = _service;
+        var presenter = _presenter;
         var cts = _cts;
-        if (service == null || cts == null || _activateBusy)
+        if (presenter == null || cts == null)
         {
             return;
         }
         var reason = ReasonBox.Text;
-        _activateBusy = true;
-        ActivateBusy.IsActive = true;
+        var confirmed = ActivateConfirmBox.IsChecked == true;
+        presenter.RequestConfirmed = ConfirmBox.IsChecked == true;
+        presenter.ActivateConfirmed = confirmed;
+        await presenter.ActivateOfflineAsync(reason, confirmed, cts.Token);
         UpdateView();
-        try
-        {
-            var result = await service.ActivateOfflineAsync(
-                reason, ActivateConfirmBox.IsChecked == true, cts.Token);
-            if (result.Succeeded)
-            {
-                ShowMessage(InfoBarSeverity.Success,
-                    L.T("离线激活成功", "Offline activation succeeded"),
-                    L.T($"已装入缓存应急证书（序列号 {result.AuditEvent?.CachedCertificateSerial}），并记录审计事件。",
-                        $"Cached emergency certificate installed (serial {result.AuditEvent?.CachedCertificateSerial}) and audit event recorded."));
-            }
-            else
-            {
-                ShowMessage(InfoBarSeverity.Error,
-                    L.T("离线激活失败", "Offline activation failed"),
-                    (result.FailureReason ?? L.T("激活失败。", "Activation failed.")) +
-                    (result.AuditRecorded
-                        ? L.T(" 已记录 FAILED 审计事件。", " A FAILED audit event was recorded.")
-                        : ""));
-            }
-        }
-        catch (Exception ex) when (ex is CaBreakGlassException or CaException)
-        {
-            ShowMessage(InfoBarSeverity.Error,
-                L.T("无法离线激活", "Offline activation refused"),
-                SafeError(ex));
-        }
-        catch (OperationCanceledException) when (cts.Token.IsCancellationRequested)
-        {
-        }
-        finally
-        {
-            _activateBusy = false;
-            ActivateBusy.IsActive = false;
-            UpdateView();
-        }
     }
 
     private async void OnClear(object sender, RoutedEventArgs e)
     {
-        var service = _service;
-        if (service == null || _clearBusy)
+        var presenter = _presenter;
+        var cts = _cts;
+        if (presenter == null || cts == null || !presenter.CanClear)
         {
             return;
         }
@@ -312,34 +224,9 @@ public sealed partial class BreakGlassPage : Page, IRefreshable
         {
             return;
         }
-        _clearBusy = true;
+        await presenter.ClearAsync(cts.Token);
         UpdateView();
-        try
-        {
-            service.Clear();
-            ShowMessage(InfoBarSeverity.Success,
-                L.T("已清除 BreakGlass 缓存", "BreakGlass cache cleared"),
-                L.T("应急密钥、缓存和 agent 条目已清除。", "Emergency key, cache and agent entry were cleared."));
-        }
-        catch (Exception ex)
-        {
-            ShowMessage(InfoBarSeverity.Error,
-                L.T("清除 BreakGlass 缓存失败", "Could not clear BreakGlass cache"),
-                SafeError(ex));
-        }
-        finally
-        {
-            _clearBusy = false;
-            UpdateView();
-        }
     }
-
-    private static string SafeError(Exception ex) => ex switch
-    {
-        CaBreakGlassException breakGlass => breakGlass.Message,
-        CaException ca => ca.Message,
-        _ => L.T("BreakGlass 操作失败。", "The BreakGlass operation failed."),
-    };
 
     private void ShowMessage(InfoBarSeverity severity, string title, string message)
     {

@@ -18,6 +18,16 @@ public class BreakGlassTests
 {
     private const string EntitlementId = "bge-2026-12-15-001";
 
+    private static string RepeatEmoji(int count)
+    {
+        var builder = new StringBuilder();
+        for (var i = 0; i < count; i++)
+        {
+            builder.Append("😀");
+        }
+        return builder.ToString();
+    }
+
     private sealed class FixedBreakGlassGate(MutableTimeProvider time) : IBreakGlassReauthGate
     {
         public int Calls { get; private set; }
@@ -26,20 +36,25 @@ public class BreakGlassTests
         public string Method { get; set; } = CaBreakGlassConstants.ReauthMethodWindowsHello;
         public TimeSpan TimestampOffset { get; set; }
         public Action? OnReauthenticate { get; set; }
+        public Func<string, CancellationToken, Task<BreakGlassReauthProof>>? AsyncHandler { get; set; }
 
-        public Task<BreakGlassReauthProof> ReauthenticateForBreakGlassAsync(
+        public async Task<BreakGlassReauthProof> ReauthenticateForBreakGlassAsync(
             string purpose, CancellationToken ct = default)
         {
             Calls++;
             LastPurpose = purpose;
             ct.ThrowIfCancellationRequested();
             OnReauthenticate?.Invoke();
+            if (AsyncHandler != null)
+            {
+                return await AsyncHandler(purpose, ct).ConfigureAwait(false);
+            }
             if (Failure != null)
             {
-                return Task.FromException<BreakGlassReauthProof>(Failure);
+                throw Failure;
             }
-            return Task.FromResult(new BreakGlassReauthProof(
-                time.GetUtcNow() + TimestampOffset, Method));
+            return new BreakGlassReauthProof(
+                time.GetUtcNow() + TimestampOffset, Method);
         }
     }
 
@@ -509,7 +524,9 @@ public class BreakGlassTests
         Assert.Equal(EntitlementId, evt.BreakGlassEntitlementId);
         Assert.Equal(fixture.BreakGlassStore.Load()!.RequestId, evt.RequestId);
         Assert.Equal(fixture.BreakGlassStore.Load()!.CachedCertificateSerial, evt.CachedCertificateSerial);
-        Assert.Equal(fixture.BreakGlassStore.Load()!.CertificateFingerprintSha256,
+        Assert.Equal(fixture.BreakGlassStore.Load()!.PublicKeyFingerprintSha256,
+            evt.PublicKeyFingerprintSha256);
+        Assert.NotEqual(fixture.BreakGlassStore.Load()!.CertificateFingerprintSha256,
             evt.PublicKeyFingerprintSha256);
         Assert.Equal("Primary CA outage; emergency maintenance access", evt.ActivationReason);
         Assert.True(evt.Reauthenticated);
@@ -592,6 +609,8 @@ public class BreakGlassTests
         Assert.False(declined.AuditEvent.ExplicitConfirmed);
         Assert.Null(declined.AuditEvent.ReauthMethod);
         Assert.Equal(CaBreakGlassConstants.FailureConfirmationDeclined, declined.AuditEvent.FailureReason);
+        Assert.Equal(fixture.BreakGlassStore.Load()!.PublicKeyFingerprintSha256,
+            declined.AuditEvent.PublicKeyFingerprintSha256);
         AuditSchema.ValidateEvent(declined.AuditEvent);
         AuditGolden.AssertClientEventFields(declined.AuditEvent);
         Assert.Equal(
@@ -645,6 +664,8 @@ public class BreakGlassTests
         Assert.Equal("WINDOWS_HELLO", result.AuditEvent.ReauthMethod);
         Assert.Equal(CaBreakGlassConstants.FailureEntitlementRevoked, result.AuditEvent.FailureReason);
         Assert.Equal(CaBreakGlassConstants.ActivationResultFailed, result.AuditEvent.ActivationResult);
+        Assert.Equal(fixture.BreakGlassStore.Load()!.PublicKeyFingerprintSha256,
+            result.AuditEvent.PublicKeyFingerprintSha256);
         Assert.NotNull(result.AuditEvent.CachedCertificateSerial);
         AuditSchema.ValidateEvent(result.AuditEvent);
         AuditGolden.AssertClientEventFields(result.AuditEvent);
@@ -871,6 +892,10 @@ public class BreakGlassTests
         Assert.False(CaBreakGlassValidation.IsSafeReason(new string('x', 1025)));
         Assert.False(CaBreakGlassValidation.IsSafeReason("a\nb"));
         Assert.False(CaBreakGlassValidation.IsSafeReason("a\0b"));
+        Assert.True(CaBreakGlassValidation.IsSafeReason(RepeatEmoji(1024)));
+        Assert.False(CaBreakGlassValidation.IsSafeReason(RepeatEmoji(1025)));
+        Assert.True(CaBreakGlassValidation.IsSafeReason(new string('a', 1023) + "😀"));
+        Assert.False(CaBreakGlassValidation.IsSafeReason(new string('a', 1024) + "😀"));
         Assert.False(CaBreakGlassValidation.IsAllowedReauthMethod("LOCAL_GRANT"));
         Assert.True(CaBreakGlassValidation.IsAllowedReauthMethod("WINDOWS_HELLO"));
 
@@ -921,6 +946,404 @@ public class BreakGlassTests
             IssuedAt = issued.IssuedAt,
         };
         Assert.Throws<CaProtocolException>(() => CaBreakGlassValidation.ValidateIssuedCertificate(invalidStandard));
+    }
+
+    [Fact]
+    public async Task ClearAsync_serializes_with_activation_and_leaves_no_cache_or_agent_resurrection()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        await fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Gate.AsyncHandler = async (_, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            return new BreakGlassReauthProof(fixture.Time.GetUtcNow(), CaBreakGlassConstants.ReauthMethodWindowsHello);
+        };
+
+        var activationTask = fixture.Service.ActivateOfflineAsync("Primary CA outage", confirmed: true, ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var clearTask = fixture.Service.ClearAsync(ct);
+        Assert.False(clearTask.IsCompleted);
+
+        release.TrySetResult();
+        var activation = await activationTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var cleared = await clearTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.True(activation.Succeeded);
+        Assert.False(cleared.HasCache);
+        Assert.False(fixture.Service.Status.HasCache);
+        Assert.False(fixture.BreakGlassStore.Exists);
+        Assert.Null(fixture.Sink.Installed);
+    }
+
+    [Fact]
+    public async Task ClearAsync_waits_for_gate_and_waiting_request_fails_state_changed_without_saving()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Gate.AsyncHandler = async (_, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            return new BreakGlassReauthProof(fixture.Time.GetUtcNow(), CaBreakGlassConstants.ReauthMethodWindowsHello);
+        };
+
+        var first = fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var clearTask = fixture.Service.ClearAsync(ct);
+        await Task.Delay(25, ct);
+        var waiting = fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        Assert.False(clearTask.IsCompleted);
+        Assert.False(waiting.IsCompleted);
+
+        release.TrySetResult();
+        Assert.True((await first.WaitAsync(TimeSpan.FromSeconds(5), ct)).HasCache);
+        var cleared = await clearTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(cleared.HasCache);
+
+        var ex = await Assert.ThrowsAsync<CaBreakGlassException>(async () =>
+            await waiting.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("state_changed", ex.ErrorCode);
+        Assert.False(fixture.BreakGlassStore.Exists);
+        Assert.False(fixture.Service.Status.HasCache);
+        Assert.Null(fixture.Sink.Installed);
+    }
+
+    [Fact]
+    public async Task ClearAsync_can_timeout_and_be_cancelled_while_waiting_for_gate()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Gate.AsyncHandler = async (_, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            return new BreakGlassReauthProof(fixture.Time.GetUtcNow(), CaBreakGlassConstants.ReauthMethodWindowsHello);
+        };
+        var first = fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        fixture.Service.ClearWaitTimeout = TimeSpan.FromMilliseconds(50);
+        var timeout = await Assert.ThrowsAsync<CaBreakGlassException>(() => fixture.Service.ClearAsync(ct));
+        Assert.Equal("clear_timeout", timeout.ErrorCode);
+
+        using var cancelledCts = new CancellationTokenSource();
+        cancelledCts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => fixture.Service.ClearAsync(cancelledCts.Token));
+
+        release.TrySetResult();
+        await first.WaitAsync(TimeSpan.FromSeconds(5), ct);
+    }
+
+    [Fact]
+    public void ClearAsync_does_not_block_ui_synchronization_context_when_waiting_for_gate()
+    {
+        var fixture = Fixture.CreateAsync().GetAwaiter().GetResult();
+        var ct = TestContext.Current.CancellationToken;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Gate.AsyncHandler = async (_, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            return new BreakGlassReauthProof(fixture.Time.GetUtcNow(), CaBreakGlassConstants.ReauthMethodWindowsHello);
+        };
+        var previous = SynchronizationContext.Current;
+        var context = new QueueSynchronizationContext();
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(context);
+            var first = fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+            Assert.True(entered.Task.Wait(TimeSpan.FromSeconds(5), ct));
+
+            var watchdog = Task.Run(async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                release.TrySetResult();
+            });
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            var clearTask = fixture.Service.ClearAsync(ct);
+            Assert.False(clearTask.IsCompleted);
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(1));
+            release.TrySetResult();
+            context.DrainUntil(() => clearTask.IsCompleted, TimeSpan.FromSeconds(5));
+            var cleared = clearTask.GetAwaiter().GetResult();
+            context.DrainUntil(() => first.IsCompleted, TimeSpan.FromSeconds(5));
+            Assert.False(cleared.HasCache);
+            Assert.False(fixture.Service.Status.HasCache);
+            Assert.False(fixture.BreakGlassStore.Exists);
+            _ = watchdog;
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+            fixture.Dispose();
+        }
+    }
+
+    private sealed class QueueSynchronizationContext : SynchronizationContext
+    {
+        private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = new();
+
+        public override void Post(SendOrPostCallback d, object? state) => _queue.Add((d, state));
+
+        public override void Send(SendOrPostCallback d, object? state) => d(state);
+
+        public void DrainUntil(Func<bool> condition, TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            while (!condition() && DateTime.UtcNow < deadline)
+            {
+                if (_queue.TryTake(out var item, 10))
+                {
+                    item.Callback(item.State);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LockDuringRequestKeepsAutoRenewalPausedAndRetainsProtectedCache()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Gate.AsyncHandler = async (_, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            return new BreakGlassReauthProof(fixture.Time.GetUtcNow(), CaBreakGlassConstants.ReauthMethodWindowsHello);
+        };
+
+        var request = fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        fixture.Service.OnLocked();
+        release.TrySetResult();
+        var status = await request.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.True(status.HasCache);
+        Assert.True(fixture.Service.IsSuspended);
+        Assert.True(fixture.Service.Status.AutoRenewalPaused);
+        Assert.True(fixture.BreakGlassStore.Load()!.HasExecutableCache);
+        fixture.Time.Advance(TimeSpan.FromHours(7));
+        var requestsBefore = fixture.Ca.Requests.Count;
+        Assert.Equal("paused", (await fixture.Service.RenewIfDueAsync(ct)).Outcome);
+        Assert.Equal(requestsBefore, fixture.Ca.Requests.Count);
+        fixture.Service.OnUnlocked();
+        Assert.True(fixture.Service.IsSuspended);
+    }
+
+    [Fact]
+    public async Task LockDuringActivationKeepsAutoRenewalPausedAndRetainsCache()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        await fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Gate.AsyncHandler = async (_, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            return new BreakGlassReauthProof(fixture.Time.GetUtcNow(), CaBreakGlassConstants.ReauthMethodWindowsHello);
+        };
+        var activation = fixture.Service.ActivateOfflineAsync("Primary CA outage", confirmed: true, ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        fixture.Service.OnSuspended();
+        release.TrySetResult();
+        var result = await activation.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.True(result.Succeeded);
+        Assert.True(fixture.Service.IsSuspended);
+        Assert.True(fixture.Service.Status.AutoRenewalPaused);
+        Assert.True(fixture.BreakGlassStore.Load()!.HasExecutableCache);
+        fixture.Time.Advance(TimeSpan.FromHours(7));
+        var requestsBefore = fixture.Ca.Requests.Count;
+        Assert.Equal("paused", (await fixture.Service.RenewIfDueAsync(ct)).Outcome);
+        Assert.Equal(requestsBefore, fixture.Ca.Requests.Count);
+
+        fixture.Gate.AsyncHandler = null;
+        await fixture.Service.ReauthenticateAsync(ct);
+        Assert.False(fixture.Service.IsSuspended);
+    }
+
+    [Fact]
+    public async Task LockDuringRenewalKeepsAutoRenewalPaused()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        await fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        fixture.Time.Advance(TimeSpan.FromHours(7));
+        using var entered = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        fixture.Ca.CertificateRequestEntered = entered;
+        fixture.Ca.CertificateRequestGate = release;
+        var renewalTask = fixture.Service.RenewIfDueAsync(ct);
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5), ct));
+        fixture.Service.OnLocked();
+        release.Set();
+        var renewal = await renewalTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.True(renewal.Renewed);
+        Assert.True(fixture.Service.IsSuspended);
+        Assert.True(fixture.Service.Status.AutoRenewalPaused);
+        Assert.True(fixture.BreakGlassStore.Load()!.HasExecutableCache);
+    }
+
+    [Fact]
+    public async Task CallerCancellationDuringActivationRethrowsWithoutFailedAuditEvent()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        await fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var never = new TaskCompletionSource<BreakGlassReauthProof>();
+        fixture.Gate.AsyncHandler = async (_, token) =>
+        {
+            entered.TrySetResult();
+            return await never.Task.WaitAsync(token).ConfigureAwait(false);
+        };
+        using var cts = new CancellationTokenSource();
+        var activationTask = fixture.Service.ActivateOfflineAsync("Primary CA outage", true, cts.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => activationTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Empty(fixture.Buffered());
+        Assert.Null(fixture.Sink.Installed);
+        Assert.True(fixture.BreakGlassStore.Exists);
+    }
+
+    [Fact]
+    public async Task UserCancelledReauthenticationRecordsTruthfulFailedAuditEvent()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        await fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        fixture.Gate.AsyncHandler = (_, _) =>
+            Task.FromException<BreakGlassReauthProof>(new OperationCanceledException("user cancelled"));
+        var result = await fixture.Service.ActivateOfflineAsync("Primary CA outage", true, ct);
+
+        Assert.False(result.Succeeded);
+        Assert.Equal("reauth_cancelled", result.FailureCode);
+        Assert.True(result.AuditRecorded);
+        var evt = Assert.Single(fixture.Buffered());
+        Assert.Equal(CaBreakGlassConstants.ActivationResultFailed, evt.ActivationResult);
+        Assert.False(evt.Reauthenticated);
+        Assert.True(evt.ExplicitConfirmed);
+        Assert.Null(evt.ReauthMethod);
+        Assert.Equal(CaBreakGlassConstants.FailureReauthCancelled, evt.FailureReason);
+        Assert.NotNull(evt.PublicKeyFingerprintSha256);
+        Assert.Equal(fixture.BreakGlassStore.Load()!.PublicKeyFingerprintSha256, evt.PublicKeyFingerprintSha256);
+        AuditSchema.ValidateEvent(evt);
+    }
+
+    [Fact]
+    public void SafeReasonLengthCountsUnicodeCodePointsAndAuditValidatorRejectsControlsAndOverflow()
+    {
+        var emoji = RepeatEmoji(1024);
+        var valid = AuditTestSupport.BreakGlassSucceededEvent() with { ActivationReason = emoji };
+        CaAuditEventValidator.Validate(valid);
+        AuditSchema.ValidateEvent(valid);
+        var tooLong = valid with { ActivationReason = RepeatEmoji(1025) };
+        Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(tooLong));
+        var mixed = valid with { ActivationReason = new string('a', 1023) + "😀" };
+        CaAuditEventValidator.Validate(mixed);
+        var mixedTooLong = valid with { ActivationReason = new string('a', 1024) + "😀" };
+        Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(mixedTooLong));
+        var control = valid with { ActivationReason = "a\u0000b" };
+        Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(control));
+        var failureControl = AuditTestSupport.BreakGlassFailedEvent() with { FailureReason = "a\rb" };
+        Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(failureControl));
+        var failureEmoji = AuditTestSupport.BreakGlassFailedEvent() with { FailureReason = RepeatEmoji(1024) };
+        CaAuditEventValidator.Validate(failureEmoji);
+        var failureMixed = AuditTestSupport.BreakGlassFailedEvent() with
+        {
+            FailureReason = new string('a', 1023) + "😀",
+        };
+        CaAuditEventValidator.Validate(failureMixed);
+        var failureTooLong = AuditTestSupport.BreakGlassFailedEvent() with { FailureReason = RepeatEmoji(1025) };
+        Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(failureTooLong));
+    }
+
+    [Fact]
+    public async Task CredentialProviderPublicKeysAreSerializedWithConcurrentClearAndLock()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        await fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        var record = fixture.BreakGlassStore.Load()!;
+        using var provider = new CaCredentialProvider(
+            fixture.Store,
+            CaTestData.Profile(),
+            CaTestData.Targets(),
+            fixture.Ca.ClientFactory(),
+            timeProvider: fixture.Time,
+            auditProtector: fixture.Protector);
+        provider.InstallBreakGlassIdentity(new BreakGlassInstalledIdentity(
+            Convert.FromBase64String(record.KeySeedBase64!),
+            record.CertificateLine!,
+            record.EntitlementId!));
+
+        var errors = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+        var start = new ManualResetEventSlim(false);
+        var readers = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            start.Wait(TimeSpan.FromSeconds(5), ct);
+            try
+            {
+                for (var i = 0; i < 500; i++)
+                {
+                    _ = provider.PublicKeys.Count;
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
+        })).ToArray();
+        start.Set();
+        provider.ClearBreakGlassIdentity();
+        await Task.WhenAll(readers);
+        Assert.Empty(errors);
+        Assert.DoesNotContain(provider.PublicKeys,
+            key => key.CipherId.StartsWith("breakglass:", StringComparison.Ordinal));
+
+        provider.InstallBreakGlassIdentity(new BreakGlassInstalledIdentity(
+            Convert.FromBase64String(record.KeySeedBase64!),
+            record.CertificateLine!,
+            record.EntitlementId!));
+        var lockStart = new ManualResetEventSlim(false);
+        var lockReaders = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+        {
+            lockStart.Wait(TimeSpan.FromSeconds(5), ct);
+            try
+            {
+                for (var i = 0; i < 500; i++)
+                {
+                    _ = provider.PublicKeys.Count;
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add(ex);
+            }
+        })).ToArray();
+        lockStart.Set();
+        provider.Lock();
+        await Task.WhenAll(lockReaders);
+        Assert.Empty(errors);
+        Assert.Empty(provider.PublicKeys);
     }
 
     private sealed class StaticHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler

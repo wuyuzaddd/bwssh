@@ -15,7 +15,12 @@ public sealed class BreakGlassViewModelTests
     private static (BreakGlassViewModel Vm, FakePasswordPrompt Prompt, RecordingNotificationSink Sink) Create(
         FakeDaemon daemon,
         FakePasswordPrompt? prompt = null,
-        RecordingNotificationSink? sink = null)
+        RecordingNotificationSink? sink = null,
+        Func<DateTimeOffset>? utcNow = null,
+        Func<TimeSpan, CancellationToken, Task>? pollDelay = null,
+        TimeSpan? activationResultTimeout = null,
+        TimeSpan? activationPollInitialDelay = null,
+        TimeSpan? activationPollMaxDelay = null)
     {
         var client = new DaemonRpcClient(new DaemonClientOptions(
             daemon.SocketPath,
@@ -27,9 +32,12 @@ public sealed class BreakGlassViewModelTests
             client,
             passwordPrompt,
             notifications,
-            () => DateTimeOffset.Parse("2026-12-15T08:00:05Z"),
+            utcNow ?? (() => DateTimeOffset.Parse("2026-12-15T08:00:05Z")),
             InlineUiDispatcher.Instance,
-            (_, _) => Task.CompletedTask);
+            pollDelay ?? ((_, _) => Task.CompletedTask),
+            activationResultTimeout,
+            activationPollInitialDelay,
+            activationPollMaxDelay);
         return (vm, passwordPrompt, notifications);
     }
 
@@ -339,6 +347,38 @@ public sealed class BreakGlassViewModelTests
     }
 
     [Fact]
+    public async Task Request_validates_full_field_formats_before_pam_or_rpc_and_resets_confirmations()
+    {
+        await using var daemon = new FakeDaemon((_, _) => FakeReply.Error(-32601, "should not be called"));
+        var (vm, prompt, _) = Create(daemon);
+        var token = TestContext.Current.CancellationToken;
+        var invalidCases = new (string Entitlement, string TargetUuid, string Host, string Ip, string Principal)[]
+        {
+            ("bad/id", TestJson.TargetId, TargetHostname, TargetIp, Principal),
+            (new string('a', 129), TestJson.TargetId, TargetHostname, TargetIp, Principal),
+            (EntitlementId, "not-a-uuid", TargetHostname, TargetIp, Principal),
+            (EntitlementId, TestJson.TargetId, "-bad host", TargetIp, Principal),
+            (EntitlementId, TestJson.TargetId, TargetHostname, "not-an-ip", Principal),
+            (EntitlementId, TestJson.TargetId, TargetHostname, "10.0.30.8/24", Principal),
+            (EntitlementId, TestJson.TargetId, TargetHostname, TargetIp, "bad principal"),
+            (EntitlementId, TestJson.TargetId, TargetHostname, TargetIp, TestJson.TargetId),
+        };
+        foreach (var c in invalidCases)
+        {
+            vm.RequestConfirmed = true;
+            vm.ActivationConfirmed = true;
+            Assert.False(await vm.RequestAsync(
+                c.Entitlement, c.TargetUuid, c.Host, c.Ip, c.Principal,
+                BreakGlassViewModel.DefaultTtlSeconds, confirmed: true, token));
+            Assert.Contains("field is invalid", vm.ErrorText);
+            Assert.False(vm.RequestConfirmed);
+            Assert.False(vm.ActivationConfirmed);
+            Assert.Empty(daemon.Requests);
+            Assert.Empty(prompt.Challenges);
+        }
+    }
+
+    [Fact]
     public async Task Request_uses_pam_then_exact_rpc_params_updates_status_and_never_leaks_secret()
     {
         const string secret = "breakglass-request-secret-123";
@@ -355,11 +395,15 @@ public sealed class BreakGlassViewModelTests
             _ => FakeReply.Error(-32601, "unknown " + method),
         });
         var (vm, _, sink) = Create(daemon, prompt);
+        vm.RequestConfirmed = true;
+        vm.ActivationConfirmed = true;
 
         Assert.True(await vm.RequestAsync(
             EntitlementId, TestJson.TargetId, TargetHostname, TargetIp, Principal,
             3600, confirmed: true,
             TestContext.Current.CancellationToken));
+        Assert.False(vm.RequestConfirmed);
+        Assert.False(vm.ActivationConfirmed);
 
         Assert.Equal(["auth.start", "auth.respond", "breakglass.request"],
             daemon.Requests.Select(r => r.Method).ToArray());
@@ -482,7 +526,11 @@ public sealed class BreakGlassViewModelTests
         Assert.Empty(daemon.Requests);
         Assert.Empty(prompt.Challenges);
 
+        vm.RequestConfirmed = true;
+        vm.ActivationConfirmed = true;
         Assert.True(await vm.RenewAsync(confirmed: true, TestContext.Current.CancellationToken));
+        Assert.False(vm.RequestConfirmed);
+        Assert.False(vm.ActivationConfirmed);
         Assert.Equal(["auth.start", "auth.respond", "breakglass.renew"],
             daemon.Requests.Select(r => r.Method).ToArray());
         var renew = daemon.Requests.Single(r => r.Method == "breakglass.renew");
@@ -543,8 +591,12 @@ public sealed class BreakGlassViewModelTests
     {
         await using var daemon = new FakeDaemon((_, _) => FakeReply.Error(-32601, "should not be called"));
         var (vm, prompt, sink) = Create(daemon);
+        vm.RequestConfirmed = true;
+        vm.ActivationConfirmed = true;
 
         Assert.False(await vm.ActivateAsync(reason, confirmed: true, TestContext.Current.CancellationToken));
+        Assert.False(vm.RequestConfirmed);
+        Assert.False(vm.ActivationConfirmed);
         Assert.Contains("Activation reason", vm.ErrorText);
         Assert.Empty(daemon.Requests);
         Assert.Empty(prompt.Challenges);
@@ -570,12 +622,19 @@ public sealed class BreakGlassViewModelTests
     {
         await using var daemon = new FakeDaemon((method, _) => method switch
         {
+            "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
             "breakglass.activate" => FakeReply.Error(-32032, "BreakGlass activation requires explicit confirmation (confirmed=true)"),
             _ => FakeReply.Error(-32601, "unknown " + method),
         });
         var (vm, prompt, sink) = Create(daemon);
+        Assert.True(await vm.RefreshAsync(TestContext.Current.CancellationToken));
+        Assert.True(vm.ActivateEnabled);
+        vm.RequestConfirmed = true;
+        vm.ActivationConfirmed = true;
 
         Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: false, TestContext.Current.CancellationToken));
+        Assert.False(vm.RequestConfirmed);
+        Assert.False(vm.ActivationConfirmed);
 
         var activate = daemon.Requests.Single(r => r.Method == "breakglass.activate");
         Assert.Equal("Primary CA outage", TestJson.Param(activate, "reason")!.Value.GetString());
@@ -662,8 +721,12 @@ public sealed class BreakGlassViewModelTests
             _ => FakeReply.Error(-32601, "unknown " + method),
         });
         var (vm, _, sink) = Create(daemon, prompt);
+        vm.RequestConfirmed = true;
+        vm.ActivationConfirmed = true;
 
         Assert.True(await vm.ActivateAsync("Primary CA outage; emergency maintenance", confirmed: true, TestContext.Current.CancellationToken));
+        Assert.False(vm.RequestConfirmed);
+        Assert.False(vm.ActivationConfirmed);
 
         Assert.Equal(["breakglass.activate", "auth.respond", "breakglass.activation_result", "breakglass.activation_result", "breakglass.status"],
             daemon.Requests.Select(r => r.Method).ToArray());
@@ -708,8 +771,12 @@ public sealed class BreakGlassViewModelTests
             _ => FakeReply.Error(-32601, "unknown " + method),
         });
         var (vm, _, sink) = Create(daemon, prompt);
+        vm.RequestConfirmed = true;
+        vm.ActivationConfirmed = true;
 
         Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+        Assert.False(vm.RequestConfirmed);
+        Assert.False(vm.ActivationConfirmed);
 
         Assert.Contains(daemon.Requests, r => r.Method == "auth.cancel");
         Assert.DoesNotContain(daemon.Requests, r => r.Method == "auth.respond");
@@ -740,8 +807,12 @@ public sealed class BreakGlassViewModelTests
             _ => FakeReply.Error(-32601, "unknown " + method),
         });
         var (vm, _, sink) = Create(daemon, prompt);
+        vm.RequestConfirmed = true;
+        vm.ActivationConfirmed = true;
 
         Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+        Assert.False(vm.RequestConfirmed);
+        Assert.False(vm.ActivationConfirmed);
         Assert.Contains(daemon.Requests, r => r.Method == "breakglass.activation_result");
         Assert.Contains(daemon.Requests, r => r.Method == "breakglass.status");
         Assert.DoesNotContain(daemon.Requests, r => r.Method.StartsWith("audit.", StringComparison.Ordinal));
@@ -808,6 +879,189 @@ public sealed class BreakGlassViewModelTests
         healthyVm.SetDeviceRevoked(false, null);
         Assert.Equal("", healthyVm.AlertText);
         Assert.True(healthyVm.ActivateEnabled);
+    }
+
+    [Fact]
+    public async Task Activate_disabled_for_expired_or_not_yet_valid_cached_certificate_with_warning()
+    {
+        await using (var expiredCertDaemon = new FakeDaemon((method, _) => method == "breakglass.status"
+            ? FakeReply.Result(TestJson.BreakGlassStatusJson(
+                initialized: true,
+                cached: true,
+                entitlementStatus: "ACTIVE",
+                validBefore: DateTimeOffset.Parse("2026-12-15T07:00:00Z")))
+            : FakeReply.Error(-32601, "unknown")))
+        {
+            var (vm, prompt, _) = Create(expiredCertDaemon);
+            Assert.True(await vm.RefreshAsync(TestContext.Current.CancellationToken));
+            Assert.Equal("Expired", vm.CacheStateText);
+            Assert.Contains("expired", vm.AlertText, StringComparison.OrdinalIgnoreCase);
+            Assert.True(vm.RenewEnabled == false);
+            Assert.False(vm.ActivateEnabled);
+            var before = expiredCertDaemon.Requests.Count;
+            Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+            Assert.Equal(before, expiredCertDaemon.Requests.Count);
+            Assert.Empty(prompt.Challenges);
+        }
+
+        await using (var notYetValidDaemon = new FakeDaemon((method, _) => method == "breakglass.status"
+            ? FakeReply.Result(TestJson.BreakGlassStatusJson(
+                initialized: true,
+                cached: true,
+                entitlementStatus: "ACTIVE",
+                now: DateTimeOffset.Parse("2026-12-15T07:00:00Z")))
+            : FakeReply.Error(-32601, "unknown")))
+        {
+            var (vm, prompt, _) = Create(notYetValidDaemon);
+            Assert.True(await vm.RefreshAsync(TestContext.Current.CancellationToken));
+            Assert.Equal("Not yet valid", vm.CacheStateText);
+            Assert.Contains("not valid yet", vm.AlertText, StringComparison.OrdinalIgnoreCase);
+            Assert.False(vm.ActivateEnabled);
+            var before = notYetValidDaemon.Requests.Count;
+            Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+            Assert.Equal(before, notYetValidDaemon.Requests.Count);
+            Assert.Empty(prompt.Challenges);
+        }
+
+        await using (var scheduledDaemon = new FakeDaemon((method, _) => method == "breakglass.status"
+            ? FakeReply.Result(TestJson.BreakGlassStatusJson(
+                initialized: true,
+                cached: true,
+                entitlementStatus: "SCHEDULED"))
+            : FakeReply.Error(-32601, "unknown")))
+        {
+            var (vm, prompt, _) = Create(scheduledDaemon);
+            Assert.True(await vm.RefreshAsync(TestContext.Current.CancellationToken));
+            Assert.Contains("not active", vm.AlertText, StringComparison.OrdinalIgnoreCase);
+            Assert.False(vm.RenewEnabled);
+            Assert.False(vm.ActivateEnabled);
+            var before = scheduledDaemon.Requests.Count;
+            Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+            Assert.Equal(before, scheduledDaemon.Requests.Count);
+            Assert.Empty(prompt.Challenges);
+        }
+    }
+
+    [Fact]
+    public async Task Activate_poll_waits_through_slow_pending_past_old_limit_and_succeeds()
+    {
+        const string secret = "breakglass-slow-success-secret";
+        var prompt = new FakePasswordPrompt();
+        prompt.Responses.Enqueue(new PasswordPromptResult(false, secret));
+        var now = DateTimeOffset.Parse("2026-12-15T08:00:05Z");
+        var resultCalls = 0;
+        await using var daemon = new FakeDaemon((method, _) => method switch
+        {
+            "breakglass.activate" => ActivationStart(),
+            "auth.respond" => AuthSuccess(),
+            "breakglass.activation_result" => Interlocked.Increment(ref resultCalls) <= 25
+                ? FakeReply.Result(new Dictionary<string, object?>
+                {
+                    ["activation_id"] = "act-1",
+                    ["status"] = "PENDING",
+                })
+                : ActivationSucceeded(),
+            "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
+            _ => FakeReply.Error(-32601, "unknown " + method),
+        });
+        Task Delay(TimeSpan delay, CancellationToken _)
+        {
+            now += delay;
+            return Task.CompletedTask;
+        }
+        var (vm, _, sink) = Create(
+            daemon,
+            prompt,
+            utcNow: () => now,
+            pollDelay: Delay,
+            activationResultTimeout: TimeSpan.FromSeconds(5),
+            activationPollInitialDelay: TimeSpan.FromMilliseconds(1),
+            activationPollMaxDelay: TimeSpan.FromMilliseconds(2));
+
+        Assert.True(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+        Assert.True(resultCalls >= 26);
+        Assert.Equal("SUCCEEDED", vm.ActivationStatusText);
+        Assert.Equal("", vm.ActivationFailureText);
+        Assert.Contains(sink.Notifications, n => n.Title == "BreakGlass activation succeeded");
+        Assert.DoesNotContain(secret, AllVisibleText(vm, sink));
+    }
+
+    [Fact]
+    public async Task Activate_poll_reports_slow_failure_and_explicit_timeout_without_marking_pending_failed()
+    {
+        var now = DateTimeOffset.Parse("2026-12-15T08:00:05Z");
+        var failCalls = 0;
+        await using (var failDaemon = new FakeDaemon((method, _) => method switch
+        {
+            "breakglass.activate" => ActivationStart(),
+            "auth.respond" => AuthSuccess(),
+            "breakglass.activation_result" => Interlocked.Increment(ref failCalls) <= 3
+                ? FakeReply.Result(new Dictionary<string, object?>
+                {
+                    ["activation_id"] = "act-1",
+                    ["status"] = "PENDING",
+                })
+                : ActivationFailed(error: "PAM authentication failed"),
+            "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
+            _ => FakeReply.Error(-32601, "unknown " + method),
+        }))
+        {
+            Task Delay(TimeSpan delay, CancellationToken _)
+            {
+                now += delay;
+                return Task.CompletedTask;
+            }
+            var (vm, _, sink) = Create(
+                failDaemon,
+                utcNow: () => now,
+                pollDelay: Delay,
+                activationResultTimeout: TimeSpan.FromSeconds(5),
+                activationPollInitialDelay: TimeSpan.FromMilliseconds(1),
+                activationPollMaxDelay: TimeSpan.FromMilliseconds(2));
+            Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+            Assert.True(failCalls >= 4);
+            Assert.Equal("FAILED", vm.ActivationStatusText);
+            Assert.Contains("PAM authentication failed", vm.ActivationFailureText);
+            Assert.Contains(sink.Notifications, n => n.Title == "BreakGlass activation failed");
+        }
+
+        var timeoutNow = DateTimeOffset.Parse("2026-12-15T08:00:05Z");
+        var pendingCalls = 0;
+        await using (var pendingDaemon = new FakeDaemon((method, _) => method switch
+        {
+            "breakglass.activate" => ActivationStart(),
+            "auth.respond" => AuthSuccess(),
+            "breakglass.activation_result" => FakeReply.Result(new Dictionary<string, object?>
+            {
+                ["activation_id"] = "act-1",
+                ["status"] = "PENDING",
+            }),
+            "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
+            _ => FakeReply.Error(-32601, "unknown " + method),
+        }))
+        {
+            Task Delay(TimeSpan delay, CancellationToken _)
+            {
+                timeoutNow += delay;
+                return Task.CompletedTask;
+            }
+            var (vm, _, sink) = Create(
+                pendingDaemon,
+                utcNow: () => timeoutNow,
+                pollDelay: Delay,
+                activationResultTimeout: TimeSpan.FromMilliseconds(250),
+                activationPollInitialDelay: TimeSpan.FromMilliseconds(100),
+                activationPollMaxDelay: TimeSpan.FromMilliseconds(100));
+            Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+            pendingCalls = pendingDaemon.Requests.Count(r => r.Method == "breakglass.activation_result");
+            Assert.True(pendingCalls >= 2);
+            Assert.Equal("TIMEOUT", vm.ActivationStatusText);
+            Assert.Contains("Timed out", vm.ActivationFailureText, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("status PENDING", vm.ErrorText, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("status PENDING", vm.ActivationFailureText, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(sink.Notifications, n => n.Title == "BreakGlass activation timed out");
+            Assert.NotEqual("FAILED", vm.ActivationStatusText);
+        }
     }
 
     [Fact]

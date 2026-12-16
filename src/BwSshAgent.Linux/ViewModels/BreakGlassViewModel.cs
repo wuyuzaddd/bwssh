@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using BwSshAgent.Linux.Models;
 using BwSshAgent.Linux.Rpc;
 using BwSshAgent.Linux.Services;
@@ -21,7 +23,20 @@ public sealed class BreakGlassViewModel : ViewModelBase
     public const int MinTtlSeconds = 300;
     public const int MaxTtlSeconds = 604800;
     public const int MaxReasonLength = 1024;
-    public const int MaxActivationResultPolls = 20;
+    public const int MaxEntitlementIdLength = 128;
+    public static readonly TimeSpan DefaultActivationResultTimeout = TimeSpan.FromSeconds(15);
+    public static readonly TimeSpan DefaultActivationPollInitialDelay = TimeSpan.FromMilliseconds(100);
+    public static readonly TimeSpan DefaultActivationPollMaxDelay = TimeSpan.FromSeconds(1);
+    private static readonly Regex EntitlementIdRegex = new(
+        @"^[A-Za-z0-9._:-]{1,128}\z", RegexOptions.CultureInvariant);
+    private static readonly Regex UuidRegex = new(
+        @"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\z",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex HostnameRegex = new(
+        @"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\z",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex PrincipalRegex = new(
+        @"^[A-Za-z_][A-Za-z0-9._-]{0,63}\z", RegexOptions.CultureInvariant);
     private const string EmptyValue = "—";
 
     public const string ScopeNoticeText =
@@ -36,6 +51,9 @@ public sealed class BreakGlassViewModel : ViewModelBase
     private readonly PamReauthService _pam;
     private readonly Func<DateTimeOffset> _utcNow;
     private readonly Func<TimeSpan, CancellationToken, Task> _activationPollDelay;
+    private readonly TimeSpan _activationResultTimeout;
+    private readonly TimeSpan _activationPollInitialDelay;
+    private readonly TimeSpan _activationPollMaxDelay;
     private readonly SemaphoreSlim _actionGate = new(1, 1);
     private readonly object _loadStateGate = new();
 
@@ -54,6 +72,8 @@ public sealed class BreakGlassViewModel : ViewModelBase
     private bool _entitlementExpired;
     private bool _entitlementScheduled;
     private bool _cachedCertExpired;
+    private bool _cachedCertNotYetValid;
+    private bool _cachedExecutable;
     private string _entitlementStatus = "";
     private bool _deviceRevoked;
     private string _deviceRevocationReason = "";
@@ -118,7 +138,10 @@ public sealed class BreakGlassViewModel : ViewModelBase
         INotificationSink? notifications = null,
         Func<DateTimeOffset>? utcNow = null,
         IUiDispatcher? uiDispatcher = null,
-        Func<TimeSpan, CancellationToken, Task>? activationPollDelay = null)
+        Func<TimeSpan, CancellationToken, Task>? activationPollDelay = null,
+        TimeSpan? activationResultTimeout = null,
+        TimeSpan? activationPollInitialDelay = null,
+        TimeSpan? activationPollMaxDelay = null)
         : base(uiDispatcher)
     {
         _client = client;
@@ -127,6 +150,19 @@ public sealed class BreakGlassViewModel : ViewModelBase
         _notifications = notifications;
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         _activationPollDelay = activationPollDelay ?? ((delay, token) => Task.Delay(delay, token));
+        _activationResultTimeout = activationResultTimeout ?? DefaultActivationResultTimeout;
+        _activationPollInitialDelay = activationPollInitialDelay is { } initial && initial > TimeSpan.Zero
+            ? initial
+            : DefaultActivationPollInitialDelay;
+        _activationPollMaxDelay = activationPollMaxDelay is { } max && max >= _activationPollInitialDelay
+            ? max
+            : DefaultActivationPollMaxDelay < _activationPollInitialDelay
+                ? _activationPollInitialDelay
+                : DefaultActivationPollMaxDelay;
+        if (_activationResultTimeout <= TimeSpan.Zero)
+        {
+            _activationResultTimeout = DefaultActivationResultTimeout;
+        }
         _pam = new PamReauthService(client, Ui);
     }
 
@@ -493,6 +529,29 @@ public sealed class BreakGlassViewModel : ViewModelBase
         return count is >= 1 and <= MaxReasonLength;
     }
 
+    public static bool IsValidEntitlementId(string? value) =>
+        value != null && value.Length is >= 1 and <= MaxEntitlementIdLength && EntitlementIdRegex.IsMatch(value);
+
+    public static bool IsValidUuid(string? value) =>
+        value != null && UuidRegex.IsMatch(value);
+
+    public static bool IsValidTargetIp(string? value)
+    {
+        if (value == null || value.Length > 45 || value.Contains('/'))
+        {
+            return false;
+        }
+        return IPAddress.TryParse(value, out var address) &&
+               address.AddressFamily is System.Net.Sockets.AddressFamily.InterNetwork
+                   or System.Net.Sockets.AddressFamily.InterNetworkV6;
+    }
+
+    public static bool IsValidHostname(string? value) =>
+        value != null && value.Length is >= 1 and <= 253 && HostnameRegex.IsMatch(value);
+
+    public static bool IsValidPrincipal(string? value) =>
+        value != null && PrincipalRegex.IsMatch(value) && !IsValidUuid(value);
+
     public void ResetState() => Ui.Invoke(() =>
     {
         InvalidateLoads();
@@ -507,6 +566,8 @@ public sealed class BreakGlassViewModel : ViewModelBase
         _entitlementExpired = false;
         _entitlementScheduled = false;
         _cachedCertExpired = false;
+        _cachedCertNotYetValid = false;
+        _cachedExecutable = false;
         _entitlementStatus = "";
         _deviceRevoked = false;
         _deviceRevocationReason = "";
@@ -521,9 +582,16 @@ public sealed class BreakGlassViewModel : ViewModelBase
         ResetEntitlementFields();
         ResetCacheFields();
         ResetActivationFields();
+        ResetConfirmations();
         TtlSeconds = DefaultTtlSeconds;
         UpdateEnabledStates();
     });
+
+    private void ResetConfirmations()
+    {
+        RequestConfirmed = false;
+        ActivationConfirmed = false;
+    }
 
     public void SetUnavailable(string stateText, string? errorText = null)
     {
@@ -659,6 +727,7 @@ public sealed class BreakGlassViewModel : ViewModelBase
         {
             ErrorText = "";
             LastActionText = "";
+            ResetConfirmations();
         }).ConfigureAwait(false);
 
         if (!confirmed)
@@ -694,6 +763,27 @@ public sealed class BreakGlassViewModel : ViewModelBase
             {
                 ErrorText = "BreakGlass request requires entitlement_id, target_uuid, target_hostname, target_ip and principal.";
                 StatusMessageText = "BreakGlass cache request was not attempted.";
+            }).ConfigureAwait(false);
+            return false;
+        }
+
+        var invalidField = !IsValidEntitlementId(entitlement)
+            ? "entitlement_id must be 1-128 characters matching ^[A-Za-z0-9._:-]+$"
+            : !IsValidUuid(targetUuidValue)
+                ? "target_uuid must be a canonical UUID"
+                : !IsValidHostname(targetHostnameValue)
+                    ? "target_hostname must be a valid hostname (1-253 characters)"
+                    : !IsValidTargetIp(targetIpValue)
+                        ? "target_ip must be a valid IPv4 or IPv6 address"
+                        : !IsValidPrincipal(principalValue)
+                            ? "principal must be a valid SSH principal (1-64 characters, not a UUID)"
+                            : null;
+        if (invalidField != null)
+        {
+            await Ui.InvokeAsync(() =>
+            {
+                ErrorText = "BreakGlass request field is invalid: " + invalidField + ".";
+                StatusMessageText = "BreakGlass cache request was not attempted; no PAM prompt or RPC was sent.";
             }).ConfigureAwait(false);
             return false;
         }
@@ -790,7 +880,11 @@ public sealed class BreakGlassViewModel : ViewModelBase
         }
         finally
         {
-            await Ui.InvokeAsync(() => IsActionBusy = false).ConfigureAwait(false);
+            await Ui.InvokeAsync(() =>
+            {
+                IsActionBusy = false;
+                ResetConfirmations();
+            }).ConfigureAwait(false);
             _actionGate.Release();
             RaiseActionCompleted();
         }
@@ -802,6 +896,7 @@ public sealed class BreakGlassViewModel : ViewModelBase
         {
             ErrorText = "";
             LastActionText = "";
+            ResetConfirmations();
         }).ConfigureAwait(false);
 
         if (!confirmed)
@@ -896,7 +991,11 @@ public sealed class BreakGlassViewModel : ViewModelBase
         }
         finally
         {
-            await Ui.InvokeAsync(() => IsActionBusy = false).ConfigureAwait(false);
+            await Ui.InvokeAsync(() =>
+            {
+                IsActionBusy = false;
+                ResetConfirmations();
+            }).ConfigureAwait(false);
             _actionGate.Release();
             RaiseActionCompleted();
         }
@@ -1002,6 +1101,7 @@ public sealed class BreakGlassViewModel : ViewModelBase
             ErrorText = "";
             LastActionText = "";
             ActivationFailureText = "";
+            ResetConfirmations();
         }).ConfigureAwait(false);
 
         if (!IsValidReason(reason))
@@ -1126,7 +1226,11 @@ public sealed class BreakGlassViewModel : ViewModelBase
         }
         finally
         {
-            await Ui.InvokeAsync(() => IsActionBusy = false).ConfigureAwait(false);
+            await Ui.InvokeAsync(() =>
+            {
+                IsActionBusy = false;
+                ResetConfirmations();
+            }).ConfigureAwait(false);
             _actionGate.Release();
             RaiseActionCompleted();
         }
@@ -1334,25 +1438,35 @@ public sealed class BreakGlassViewModel : ViewModelBase
         string activationId,
         CancellationToken cancellationToken)
     {
-        BreakGlassActivationResult? last = null;
-        for (var attempt = 0; attempt < MaxActivationResultPolls; attempt++)
+        var deadline = _utcNow() + _activationResultTimeout;
+        var delay = _activationPollInitialDelay;
+        while (true)
         {
-            last = await _rpc.ActivationResultAsync(activationId, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var last = await _rpc.ActivationResultAsync(activationId, cancellationToken).ConfigureAwait(false);
             if (!string.Equals(last.Status, "PENDING", StringComparison.OrdinalIgnoreCase))
             {
                 return last;
             }
-            if (attempt < MaxActivationResultPolls - 1)
+            var now = _utcNow();
+            if (now >= deadline)
             {
-                await _activationPollDelay(TimeSpan.FromMilliseconds(25), cancellationToken).ConfigureAwait(false);
+                return new BreakGlassActivationResult
+                {
+                    ActivationId = activationId,
+                    Status = "TIMEOUT",
+                    Error =
+                        $"Timed out waiting {_activationResultTimeout.TotalSeconds:0.#}s for the BreakGlass activation result from the daemon.",
+                };
             }
+            var remaining = deadline - now;
+            var wait = delay < remaining ? delay : remaining;
+            if (wait > TimeSpan.Zero)
+            {
+                await _activationPollDelay(wait, cancellationToken).ConfigureAwait(false);
+            }
+            delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, _activationPollMaxDelay.Ticks));
         }
-        return last ?? new BreakGlassActivationResult
-        {
-            ActivationId = activationId,
-            Status = "FAILED",
-            Error = "BreakGlass activation did not complete.",
-        };
     }
 
     private async Task<bool> CompleteActivationSuccessAsync(
@@ -1383,13 +1497,15 @@ public sealed class BreakGlassViewModel : ViewModelBase
         CancellationToken cancellationToken)
     {
         var display = sanitizeMessage(message);
+        var timedOut = result is not null &&
+            string.Equals(result.Status, "TIMEOUT", StringComparison.OrdinalIgnoreCase);
         BumpMutationVersion();
         await Ui.InvokeAsync(() =>
         {
             if (result is not null)
             {
                 ApplyActivationResult(result);
-                ActivationStatusText = "FAILED";
+                ActivationStatusText = timedOut ? "TIMEOUT" : "FAILED";
                 ActivationFailureText = display;
             }
             else
@@ -1403,15 +1519,20 @@ public sealed class BreakGlassViewModel : ViewModelBase
                 ActivationFingerprintText = EmptyValue;
             }
             ErrorText = display;
-            LastActionText = "Offline BreakGlass activation failed: " + display;
-            StatusMessageText =
-                "BreakGlass activation failed; no cached certificate was installed. " +
-                "The daemon records activation outcomes; the GUI does not write audit events.";
+            LastActionText = timedOut
+                ? "Offline BreakGlass activation timed out: " + display
+                : "Offline BreakGlass activation failed: " + display;
+            StatusMessageText = timedOut
+                ? "BreakGlass activation result did not arrive before the client deadline; the daemon still owns the activation outcome and audit event."
+                : "BreakGlass activation failed; no cached certificate was installed. " +
+                  "The daemon records activation outcomes; the GUI does not write audit events.";
         }).ConfigureAwait(false);
         Notify(
-            canceled ? "BreakGlass activation cancelled" : "BreakGlass activation failed",
+            timedOut
+                ? "BreakGlass activation timed out"
+                : canceled ? "BreakGlass activation cancelled" : "BreakGlass activation failed",
             display,
-            canceled ? NotificationSeverity.Warning : NotificationSeverity.Error);
+            canceled && !timedOut ? NotificationSeverity.Warning : NotificationSeverity.Error);
         await RefreshStatusQuietlyAsync(cancellationToken).ConfigureAwait(false);
         return false;
     }
@@ -1493,7 +1614,7 @@ public sealed class BreakGlassViewModel : ViewModelBase
 
     private async Task<bool> IsDisabledForRenewOrActivateAsync() =>
         await Ui.InvokeAsync(() => _deviceRevoked || (!string.IsNullOrEmpty(_entitlementStatus) &&
-            (!_entitlementActive || _entitlementInactive || _cachedCertExpired))).ConfigureAwait(false);
+            (!_entitlementActive || _entitlementInactive || _cachedCertExpired || _cachedCertNotYetValid))).ConfigureAwait(false);
 
     private async Task RefreshStatusQuietlyAsync(CancellationToken cancellationToken)
     {
@@ -1580,6 +1701,14 @@ public sealed class BreakGlassViewModel : ViewModelBase
         _cachedCertExpired = status.Cached &&
             status.ValidBefore is { } validBefore &&
             validBefore <= now;
+        _cachedCertNotYetValid = status.Cached &&
+            status.ValidBefore is not null &&
+            status.ValidAfter is { } validAfter &&
+            validAfter > now;
+        _cachedExecutable = status.Cached &&
+            status.ValidBefore is { } executableValidBefore &&
+            executableValidBefore > now &&
+            !(_cachedCertNotYetValid);
 
         InitializedText = status.Initialized ? "Yes" : "No";
         CachedText = status.Cached ? "Yes" : "No";
@@ -1662,6 +1791,10 @@ public sealed class BreakGlassViewModel : ViewModelBase
         {
             return "Scheduled (not active)";
         }
+        if (_cachedCertNotYetValid)
+        {
+            return "Not yet valid";
+        }
         if (!status.Cached)
         {
             return "Unavailable";
@@ -1692,6 +1825,10 @@ public sealed class BreakGlassViewModel : ViewModelBase
         {
             StateText = "Expired";
         }
+        else if (_cachedCertNotYetValid)
+        {
+            StateText = "Not active";
+        }
         else if (_entitlementScheduled)
         {
             StateText = "Not active";
@@ -1711,7 +1848,8 @@ public sealed class BreakGlassViewModel : ViewModelBase
         ReauthEnabled = !IsActionBusy && !_deviceRevoked && _daemonAvailable && _statusOk &&
             _initialized;
         ActivateEnabled = !IsActionBusy && !_deviceRevoked && _daemonAvailable && _statusOk &&
-            _initialized && _cached && _entitlementActive && !_entitlementInactive && !_cachedCertExpired;
+            _initialized && _cachedExecutable && _entitlementActive && !_entitlementInactive &&
+            !_cachedCertExpired && !_cachedCertNotYetValid;
         ClearEnabled = !IsActionBusy && _daemonAvailable;
     }
 
@@ -1746,6 +1884,10 @@ public sealed class BreakGlassViewModel : ViewModelBase
         if (_cachedCertExpired)
         {
             return "Cached BreakGlass certificate expired. Offline activation is disabled; renew or request a new cache while the CA is online.";
+        }
+        if (_cachedCertNotYetValid)
+        {
+            return "Cached BreakGlass certificate is not valid yet. Offline activation is disabled until its validity window starts.";
         }
         return "";
     }

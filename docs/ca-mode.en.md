@@ -271,17 +271,6 @@ In CA mode, a device with `approval_capable=true` shows an Approvals page in the
 - Event history: `DEVICE_ENROLLED` / `DEVICE_REVOKED` / `APPROVAL_CAPABILITY_REVOKED`, a separate stream from certificate `AuditEvent`; read-only, `next_cursor` pagination (`limit` 1–200, default 50, newest first), explicit empty state, and only safe fields are displayed (never tokens/private keys or other sensitive material).
 - Approval/grant audit events are produced only by the CA; the client never fabricates `APPROVAL_*`, device lifecycle events or LocalGrant audit, and Bitwarden mode is unchanged.
 
-## 7. LocalGrant and auto-sign (Windows)
-
-Settings → CA shows the LocalGrant section (the lifetime `LocalGrantMinutes` is adjustable in Settings and saved in `settings.json`). LocalGrant is a client-local remembered authorization; it is not a server-side long-lived grant and never changes certificate TTL or permits offline issuance. **Permanent approval ≠ permanent certificate.**
-
-- Scope is exact and fixed: device UUID + process instance (image path + PID + creation time) + Target UUID + single Principal + requested public-key SHA-256 fingerprint. A hit requires all five components to match exactly; a new process, target, principal or ephemeral key fingerprint is a miss and needs a new grant/approval.
-- TTL is 1–1440 minutes (default 15, maximum 24h); expired grants are rejected locally and prune from the store.
-- The store is one DPAPI (CurrentUser) protected blob (`ca\local-grants.dat`) with no private key or bearer token. A fresh process discards any prior blob, so grants never cross a restart.
-- Lock, screen lock, suspend, logout, reboot, manual revoke and device revocation clear grants immediately. Unlock and resume require a fresh Windows Hello re-authentication; enabling auto-sign additionally requires an explicit secondary confirmation checkbox and Windows Hello re-authentication. Re-authentication is not required for every issuance. After a clear or a failed re-authentication auto-sign stays paused; it never falls back to “permanent approval”.
-- When auto-sign is enabled and re-authenticated, bwssh signs a `local_grant` with the enrolled ECDSA P-256 device key (ASN.1 DER over SHA-256) over the contract canonical payload `grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at` with UTC RFC3339Nano timestamps, and attaches it to `POST /v1/certificates`. There is no artificial `auto_sign` response field: the observable result is `ISSUED` or a Problem/issuance failure.
-- CA audit fields (written only by the CA and observable in CA audit): a verified grant records `APPROVAL_GRANTED` with `Approval_Method=LOCAL_GRANT`, `Approver_Device_UUID`/request Subject, `ApprovedAt`, `Auto_Sign=true`, `Grant_ID`, `Grant_Type=LOCAL_GRANT` and `Local_Grant_Status=VERIFIED`, omitting human-only `Approval_Assertion_Verified`/`Approval_Authenticated_At`; a rejected grant records `ISSUANCE_FAILED` with `Grant_ID`, `Grant_Type=LOCAL_GRANT` and `Local_Grant_Status=REJECTED:<REASON>`, with `Auto_Sign` not true. The CA is the sole approval/grant audit source. bwssh never emits or uploads `LOCAL_GRANT` / `AUTO_SIGN` approval audit events or offline issuance.
-
 ### 6.4 BreakGlass emergency cache and offline activation (contract v1.5.0)
 
 The Windows app's “BreakGlass” navigation page provides status, request/manual renewal, entitlement refresh, re-authentication, offline activation and clear actions. BreakGlass uses a **pre-issued cached certificate** as the only v1 offline capability; **it never issues a new certificate offline and never bypasses certificate or entitlement expiry**. v1.5/v1 has no Emergency CA endpoints; Emergency CA is deferred to an optional v1.1 follow-up (separate contract/tag, offline HSM/smart card + Shamir k-of-n + two-person physical authorization, TTL ≤ 15 minutes).
@@ -295,6 +284,17 @@ The Windows app's “BreakGlass” navigation page provides status, request/manu
 - **Activation audit and time chain**: a single `EventType=BREAK_GLASS_ACTIVATION` event enters the existing `CaAuditPipeline` outbox and is uploaded in batches signed by the registered device key (no per-event signatures, no approval/grant events). `EventTime` is activation/failure time (historical times allowed), `RecordedAt` is local write time and batch `sent_at` is upload time, satisfying `EventTime <= RecordedAt <= sent_at`; upload resumes when online and replay is idempotent by `event_id`/`batch_id`. Fields follow the v1.5.0 schema (`Request_Origin=BREAK_GLASS`, `Certificate_Purpose=BREAK_GLASS_CACHE`, `Activation_Mode=OFFLINE`, `Break_Glass_Entitlement_ID`, `Cached_Certificate_Serial`, `PublicKey_Fingerprint_SHA256`, `Activation_Reason`, `Failure_Reason` only for FAILED, etc.) with `RequestID` set to the original cache request ID. The client never emits approval/grant events.
 
 > **Integration boundary**: automated tests for this ticket use a mock CA to cover all BreakGlass client behavior; real CA integration (T139) is an explicit manual gate and is not claimed in automated tests. Emergency CA provides no endpoints in v1/v1.5.
+
+## 7. LocalGrant and auto-sign (Windows)
+
+Settings → CA shows the LocalGrant section (the lifetime `LocalGrantMinutes` is adjustable in Settings and saved in `settings.json`). LocalGrant is a client-local remembered authorization; it is not a server-side long-lived grant and never changes certificate TTL or permits offline issuance. **Permanent approval ≠ permanent certificate.**
+
+- Scope is exact and fixed: device UUID + process instance (image path + PID + creation time) + Target UUID + single Principal + requested public-key SHA-256 fingerprint. A hit requires all five components to match exactly; a new process, target, principal or ephemeral key fingerprint is a miss and needs a new grant/approval.
+- TTL is 1–1440 minutes (default 15, maximum 24h); expired grants are rejected locally and prune from the store.
+- The store is one DPAPI (CurrentUser) protected blob (`ca\local-grants.dat`) with no private key or bearer token. A fresh process discards any prior blob, so grants never cross a restart.
+- Lock, screen lock, suspend, logout, reboot, manual revoke and device revocation clear grants immediately. Unlock and resume require a fresh Windows Hello re-authentication; enabling auto-sign additionally requires an explicit secondary confirmation checkbox and Windows Hello re-authentication. Re-authentication is not required for every issuance. After a clear or a failed re-authentication auto-sign stays paused; it never falls back to “permanent approval”.
+- When auto-sign is enabled and re-authenticated, bwssh signs a `local_grant` with the enrolled ECDSA P-256 device key (ASN.1 DER over SHA-256) over the contract canonical payload `grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at` with UTC RFC3339Nano timestamps, and attaches it to `POST /v1/certificates`. There is no artificial `auto_sign` response field: the observable result is `ISSUED` or a Problem/issuance failure.
+- CA audit fields (written only by the CA and observable in CA audit): a verified grant records `APPROVAL_GRANTED` with `Approval_Method=LOCAL_GRANT`, `Approver_Device_UUID`/request Subject, `ApprovedAt`, `Auto_Sign=true`, `Grant_ID`, `Grant_Type=LOCAL_GRANT` and `Local_Grant_Status=VERIFIED`, omitting human-only `Approval_Assertion_Verified`/`Approval_Authenticated_At`; a rejected grant records `ISSUANCE_FAILED` with `Grant_ID`, `Grant_Type=LOCAL_GRANT` and `Local_Grant_Status=REJECTED:<REASON>`, with `Auto_Sign` not true. The CA is the sole approval/grant audit source. bwssh never emits or uploads `LOCAL_GRANT` / `AUTO_SIGN` approval audit events or offline issuance.
 
 ## 8. Troubleshooting
 
@@ -390,7 +390,19 @@ Revocation, approval and policy live on the CA. bwssh does not cache long-lived 
 
 ## 12. BreakGlass real-CA manual acceptance gate
 
-Automated S12 tests cover CA HTTP/Postgres/mTLS integration tests and the Linux/Windows clients against a mock CA validating the frozen contract-v1.5.0 schemas; the full **real CA + Linux/Windows client + mTLS + offline activation** run is a manual acceptance gate (not run in CI and not claimed green). Record date/operator/commit/tag and evidence in the S12 handoff when executed:
+Automated S12 tests cover CA HTTP/Postgres/mTLS integration tests and the Linux/Windows clients against a mock CA validating the frozen contract-v1.5.0 schemas; the full **real CA + Linux/Windows client + mTLS + offline activation** run is a manual acceptance gate (not run in CI and not claimed green).
+
+**Current status**: **NOT EXECUTED**; only the mock-CA automated tests are covered by CI.
+
+When executed, record these evidence fields in the S12 handoff:
+
+- date (UTC), operator, client commit/tag, CA version/commit/tag;
+- CA base URL, CA bundle SHA-256 digest and mTLS environment notes;
+- device UUID, Subject UUID, entitlement ID, target UUID, principal;
+- first-issuance and renewal request IDs, cached certificate serial, emergency public-key SHA-256 fingerprint;
+- offline activation outcome, `BREAK_GLASS_ACTIVATION` audit `EventID`, upload batch ID, CA HTTP status and WORM export evidence/reference;
+- entitlement revocation `revoked_cache_certificates` count, next KRL version/serial, device-revocation cleanup result;
+- environment deviations and known limitations (optional TPM/OS-keystore enhancement, real target-host sshd acceptance, macOS deferred, no Emergency CA endpoints).
 
 1. Start the real `ssh-cert-authority` (Postgres + mTLS + file/KMS signer); prepare CA bundle and admin token.
 2. Enroll the Windows device (mTLS certificate + device token).
@@ -399,7 +411,7 @@ Automated S12 tests cover CA HTTP/Postgres/mTLS integration tests and the Linux/
 5. Disconnect the CA network; enter reason, explicit confirmation and local re-auth to activate offline; confirm the cached certificate works for real SSH and exactly one schema-valid `BREAK_GLASS_ACTIVATION` SUCCEEDED event is buffered.
 6. Restore connectivity and upload audit batches; confirm CA returns 202 with no rejection and WORM export retains the activation event; exercise a failed activation and confirm the FAILED event fields/reason.
 7. Revoke the entitlement as CA admin; confirm `revoked_cache_certificates` count, the next KRL contains the cached serial, client online refresh stops renewal and clears executable cache; verify device revocation `clear_break_glass_cache` clears local key/cache/agent.
-8. Record known limitations (optional TPM/OS-keystore enhancement, real target-host sshd acceptance, macOS deferred, no Emergency CA endpoints) in the handoff.
+8. Record known limitations (optional TPM/OS-keystore enhancement, real target-host sshd acceptance, macOS deferred, no Emergency CA endpoints) and the evidence fields above in the handoff.
 
 ## 11. Non-CA mode
 

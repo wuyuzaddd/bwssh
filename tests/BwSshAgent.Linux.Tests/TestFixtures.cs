@@ -386,7 +386,7 @@ internal static class TestJson
       "pid": 1234,
       "uid": {{uid}},
       "version": "0.1.0-dev",
-      "contract_version": "v1.4.0",
+      "contract_version": "v1.5.0",
       "socket": "/run/user/1000/ssh-ca/daemon.sock",
       "config_path": "/home/bob/.config/ssh-ca/config.json",
       "state_dir": "/home/bob/.local/state/ssh-ca",
