@@ -84,7 +84,7 @@ public sealed class ConcurrencyTests
         Assert.True(vm.CanDecide);
 
         var pollTask = vm.PollOnceAsync(TestContext.Current.CancellationToken);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         Assert.True(vm.IsLoading);
         Assert.False(vm.IsActionBusy);
         Assert.True(vm.CanDecide);
@@ -153,12 +153,12 @@ public sealed class ConcurrencyTests
         vm.SetDeviceGate(true, "");
 
         var approveTask = vm.ApproveAsync(TestJson.RequestId, 3, null, null, TestContext.Current.CancellationToken);
-        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         var pollTask = vm.PollOnceAsync(TestContext.Current.CancellationToken);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
 
         releaseAuth.Set();
-        Assert.True(decideEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(decideEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         releasePoll.Set();
         Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         Assert.Empty(vm.Approvals);
@@ -210,9 +210,9 @@ public sealed class ConcurrencyTests
         vm.SetDeviceGate(true, "");
 
         var approveTask = vm.ApproveAsync(TestJson.RequestId, 3, null, null, TestContext.Current.CancellationToken);
-        Assert.True(decideEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(decideEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         var pollTask = vm.PollOnceAsync(TestContext.Current.CancellationToken);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
 
         releaseDecide.Set();
         Assert.True(await approveTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
@@ -265,9 +265,9 @@ public sealed class ConcurrencyTests
         vm.SetDeviceGate(true, "");
 
         var pollTask = vm.PollOnceAsync(TestContext.Current.CancellationToken);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         var approveTask = vm.ApproveAsync(TestJson.RequestId, 3, null, null, TestContext.Current.CancellationToken);
-        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
 
         releasePoll.Set();
         Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
@@ -304,7 +304,7 @@ public sealed class ConcurrencyTests
         vm.SetDeviceGate(true, "");
 
         var first = vm.ApproveAsync(TestJson.RequestId, 3, null, null, TestContext.Current.CancellationToken);
-        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         Assert.True(vm.IsActionBusy);
         Assert.False(vm.CanDecide);
 
@@ -369,13 +369,13 @@ public sealed class ConcurrencyTests
             ui);
 
         var pollTask = vm.PollStatusAsync(TestContext.Current.CancellationToken);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         Assert.True(vm.IsLoading);
         Assert.False(vm.IsActionBusy);
         Assert.True(vm.ActionButtonsEnabled);
 
         var enableTask = vm.EnableAutoSignAsync(15, confirmed: true, reenable: false, TestContext.Current.CancellationToken);
-        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         Assert.True(vm.IsActionBusy);
         Assert.False(vm.ActionButtonsEnabled);
         Assert.False(await vm.ClearAsync(disableAutoSign: false, TestContext.Current.CancellationToken));

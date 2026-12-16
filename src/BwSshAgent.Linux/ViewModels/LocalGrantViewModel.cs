@@ -381,18 +381,16 @@ public sealed class LocalGrantViewModel : ViewModelBase
         catch (DaemonRpcException ex)
         {
             var message = DescribeLocalGrantError("LocalGrant refresh", ex);
-            var stale = false;
             await Ui.InvokeAsync(() =>
             {
                 if (!IsCurrent(token))
                 {
-                    stale = true;
                     return;
                 }
                 StateText = "Error";
                 ErrorText = message;
             }).ConfigureAwait(false);
-            return stale;
+            return false;
         }
         finally
         {
@@ -448,18 +446,16 @@ public sealed class LocalGrantViewModel : ViewModelBase
         catch (DaemonRpcException ex)
         {
             var message = DescribeLocalGrantError("LocalGrant status poll", ex);
-            var stale = false;
             await Ui.InvokeAsync(() =>
             {
                 if (!IsCurrent(token))
                 {
-                    stale = true;
                     return;
                 }
                 StateText = "Error";
                 ErrorText = message;
             }).ConfigureAwait(false);
-            return stale;
+            return false;
         }
         finally
         {
