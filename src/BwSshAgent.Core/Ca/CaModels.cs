@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace BwSshAgent.Core.Ca;
 
-/// <summary>Wire models for the SSH short-lived certificate contract v1.3.0 (CA mode).</summary>
+/// <summary>Wire models for the SSH short-lived certificate contract v1.5.0 (CA mode).</summary>
 /// <remarks>
 /// Device UUIDs are audit/API metadata only. They must never be copied into certificate principals,
 /// the certificate KeyID or the identity comment (see <see cref="CaCredentialProvider"/>).
@@ -87,6 +87,12 @@ public sealed class CaCertificateRequestBody
     [JsonPropertyName("public_key_fingerprint_sha256")]
     public string? PublicKeyFingerprintSha256 { get; init; }
 
+    [JsonPropertyName("certificate_purpose")]
+    public string? CertificatePurpose { get; init; }
+
+    [JsonPropertyName("break_glass_entitlement_id")]
+    public string? BreakGlassEntitlementId { get; init; }
+
     [JsonPropertyName("ttl_seconds")]
     public int TtlSeconds { get; init; } = CaPolicy.DefaultTtlSeconds;
 
@@ -96,11 +102,36 @@ public sealed class CaCertificateRequestBody
     [JsonPropertyName("audit")]
     public required CaAuditContext Audit { get; init; }
 
+    [JsonPropertyName("certificate_options")]
+    public CaCertificateOptions? CertificateOptions { get; init; }
+
     [JsonPropertyName("local_grant")]
     public CaLocalGrant? LocalGrant { get; init; }
 
     [JsonPropertyName("client")]
     public CaClientInfo? Client { get; init; }
+}
+
+/// <summary>Optional OpenSSH certificate extensions requested by the client.</summary>
+public sealed class CaCertificateOptions
+{
+    [JsonPropertyName("force_command")]
+    public string? ForceCommand { get; init; }
+
+    [JsonPropertyName("source_address")]
+    public IReadOnlyList<string>? SourceAddress { get; init; }
+
+    [JsonPropertyName("permit_pty")]
+    public bool? PermitPty { get; init; }
+
+    [JsonPropertyName("permit_port_forwarding")]
+    public bool? PermitPortForwarding { get; init; }
+
+    [JsonPropertyName("permit_agent_forwarding")]
+    public bool? PermitAgentForwarding { get; init; }
+
+    [JsonPropertyName("permit_x11_forwarding")]
+    public bool? PermitX11Forwarding { get; init; }
 }
 
 public sealed class CaClientInfo
@@ -301,6 +332,9 @@ public sealed class CaIssuedCertificate
     [JsonPropertyName("certificate_purpose")]
     public string? CertificatePurpose { get; init; }
 
+    [JsonPropertyName("break_glass_entitlement_id")]
+    public string? BreakGlassEntitlementId { get; init; }
+
     [JsonPropertyName("issued_at")]
     public required DateTimeOffset IssuedAt { get; init; }
 }
@@ -338,8 +372,16 @@ public static class CaPolicy
     public const int MaxPrincipals = 16;
     public const int MaxPollWaitSeconds = 25;
     public const string UserCertificateType = "user";
+    public const string StandardPurpose = "STANDARD";
+    public const string BreakGlassCachePurpose = "BREAK_GLASS_CACHE";
+    public const int BreakGlassDefaultTtlSeconds = 86400;
+    public const int BreakGlassMinTtlSeconds = 300;
+    public const int BreakGlassMaxTtlSeconds = 604800;
 
     /// <summary>TTL defaults to 300s and is clamped to the STANDARD contract window (60-3600s).</summary>
     public static int ClampTtl(int? requested) =>
         Math.Clamp(requested ?? DefaultTtlSeconds, MinTtlSeconds, MaxTtlSeconds);
+
+    public static int ClampBreakGlassTtl(int? requested) =>
+        Math.Clamp(requested ?? BreakGlassDefaultTtlSeconds, BreakGlassMinTtlSeconds, BreakGlassMaxTtlSeconds);
 }

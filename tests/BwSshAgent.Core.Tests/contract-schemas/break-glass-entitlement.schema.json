@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BreakGlassEntitlementCreateRequest",
+  "description": "Request body for POST /v1/break-glass/entitlements. Creates a time-bounded human-approved emergency entitlement bound to a Subject and 1-5 Targets. The window must satisfy not_before < not_after with a span of at most 15 days (1296000 seconds); ttl_seconds caps a single cached certificate, not the entitlement window.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "subject_uuid",
+    "target_uuids",
+    "ttl_seconds",
+    "not_before",
+    "not_after",
+    "approved_by",
+    "reason"
+  ],
+  "properties": {
+    "subject_uuid": {
+      "description": "The Subject authorized to use the cached BreakGlass certificate. Device UUIDs are not accepted here.",
+      "$ref": "./common.schema.json#/$defs/Uuid"
+    },
+    "target_uuids": { "$ref": "#/$defs/BreakGlassTargetUUIDs" },
+    "ttl_seconds": { "$ref": "#/$defs/BreakGlassTTLSeconds" },
+    "not_before": {
+      "description": "Start of the entitlement window (inclusive).",
+      "$ref": "./common.schema.json#/$defs/Timestamp"
+    },
+    "not_after": {
+      "description": "End of the entitlement window (exclusive). Must be after not_before and no more than 15 days (1296000 seconds) later.",
+      "$ref": "./common.schema.json#/$defs/Timestamp"
+    },
+    "approved_by": { "$ref": "#/$defs/BreakGlassApprovedBy" },
+    "reason": { "$ref": "#/$defs/BreakGlassReason" }
+  },
+  "$defs": {
+    "BreakGlassTargetUUIDs": {
+      "description": "Targets covered by this entitlement. Must contain 1-5 unique device UUIDs.",
+      "type": "array",
+      "items": { "$ref": "./common.schema.json#/$defs/Uuid" },
+      "minItems": 1,
+      "maxItems": 5,
+      "uniqueItems": true
+    },
+    "BreakGlassTTLSeconds": {
+      "description": "Maximum TTL for a single cached certificate issued or renewed under this entitlement. The CA also clamps to policy break_glass_ttl_cap_seconds and the entitlement's remaining window.",
+      "type": "integer",
+      "minimum": 300,
+      "maximum": 604800
+    },
+    "BreakGlassApprovedBy": {
+      "description": "Human administrator who approved the entitlement.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\x00\\r\\n]+$"
+    },
+    "BreakGlassReason": {
+      "description": "Reason for granting or revoking the emergency entitlement.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\x00\\r\\n]+$"
+    },
+    "BreakGlassRevocationReason": {
+      "description": "Reason recorded when the entitlement was revoked.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^[^\\x00\\r\\n]+$"
+    },
+    "BreakGlassEntitlement": {
+      "type": "object",
+      "title": "BreakGlassEntitlement",
+      "description": "Server-managed BreakGlass emergency entitlement. status is derived from revoked_at and the current time on every read, create response and idempotent replay: revoked_at != null => REVOKED (even after not_after); else now < not_before => SCHEDULED; else not_before <= now < not_after => ACTIVE; else now >= not_after => EXPIRED. revoked_at and revocation_reason are always present and are null unless status is REVOKED.",
+      "additionalProperties": false,
+      "required": [
+        "entitlement_id",
+        "subject_uuid",
+        "target_uuids",
+        "ttl_seconds",
+        "not_before",
+        "not_after",
+        "approved_by",
+        "reason",
+        "status",
+        "created_at",
+        "revoked_at",
+        "revocation_reason"
+      ],
+      "properties": {
+        "entitlement_id": {
+          "description": "Server-generated opaque entitlement identifier (typically a UUID string).",
+          "$ref": "./common.schema.json#/$defs/EntitlementId"
+        },
+        "subject_uuid": { "$ref": "./common.schema.json#/$defs/Uuid" },
+        "target_uuids": { "$ref": "#/$defs/BreakGlassTargetUUIDs" },
+        "ttl_seconds": { "$ref": "#/$defs/BreakGlassTTLSeconds" },
+        "not_before": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "not_after": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "approved_by": { "$ref": "#/$defs/BreakGlassApprovedBy" },
+        "reason": { "$ref": "#/$defs/BreakGlassReason" },
+        "status": {
+          "type": "string",
+          "enum": ["SCHEDULED", "ACTIVE", "EXPIRED", "REVOKED"]
+        },
+        "created_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+        "revoked_at": {
+          "description": "Revocation time; required and nullable. Non-null only when status=REVOKED.",
+          "anyOf": [
+            { "$ref": "./common.schema.json#/$defs/Timestamp" },
+            { "type": "null" }
+          ]
+        },
+        "revocation_reason": {
+          "description": "Reason recorded when the entitlement was revoked; required and nullable. Non-null only when status=REVOKED.",
+          "anyOf": [
+            { "$ref": "#/$defs/BreakGlassRevocationReason" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["status"],
+            "properties": { "status": { "const": "REVOKED" } }
+          },
+          "then": {
+            "required": ["revoked_at", "revocation_reason"],
+            "properties": {
+              "revoked_at": { "$ref": "./common.schema.json#/$defs/Timestamp" },
+              "revocation_reason": { "type": "string" }
+            }
+          },
+          "else": {
+            "properties": {
+              "revoked_at": { "type": "null" },
+              "revocation_reason": { "type": "null" }
+            }
+          }
+        }
+      ]
+    },
+    "BreakGlassEntitlementRevokeRequest": {
+      "type": "object",
+      "title": "BreakGlassEntitlementRevokeRequest",
+      "description": "Request body for POST /v1/break-glass/entitlements/{entitlement_id}/revoke. A new Idempotency-Key on an already-revoked entitlement returns 409 BREAK_GLASS_ENTITLEMENT_ALREADY_REVOKED; the same key and body replay the stored revocation result.",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": { "$ref": "#/$defs/BreakGlassReason" }
+      }
+    },
+    "BreakGlassEntitlementRevocationResponse": {
+      "type": "object",
+      "title": "BreakGlassEntitlementRevocationResponse",
+      "description": "Response for a successful entitlement revocation. Un-expired cached certificates issued under the entitlement are counted and queued for the next KRL.",
+      "additionalProperties": false,
+      "required": ["entitlement", "revoked_cache_certificates"],
+      "properties": {
+        "entitlement": { "$ref": "#/$defs/BreakGlassEntitlement" },
+        "revoked_cache_certificates": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

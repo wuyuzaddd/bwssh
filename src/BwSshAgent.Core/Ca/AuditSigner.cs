@@ -91,11 +91,17 @@ public sealed class CaAuditSigner : IDisposable
                 throw new CaConfigurationException(
                     $"An audit batch needs 1-{CaAuditUploader.MaxBatchEvents} events.");
             }
+            var utc = sentAt.ToUniversalTime();
             foreach (var e in events)
             {
                 CaAuditEventValidator.Validate(e);
+                if (e.EventType == CaAuditEventTypes.BreakGlassActivation &&
+                    e.RecordedAt.ToUniversalTime() > utc)
+                {
+                    throw new CaValidationException(
+                        "BREAK_GLASS_ACTIVATION RecordedAt must be <= batch sent_at.");
+                }
             }
-            var utc = sentAt.ToUniversalTime();
             var canonical = CanonicalBatchPayload(batchId, DeviceUuid, utc, events);
             var hash = SHA256.HashData(canonical);
             var signature = SignDeterministic(hash);

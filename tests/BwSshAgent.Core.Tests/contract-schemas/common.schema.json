@@ -9,6 +9,14 @@
       "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
       "examples": ["6f9619ff-8b86-4c8f-a3f5-2b7c1e9d0123"]
     },
+    "EntitlementId": {
+      "type": "string",
+      "description": "BreakGlass entitlement identifier. Opaque server-generated string (typically a UUID); 1-128 characters from [A-Za-z0-9._:-].",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "examples": ["bge-2026-12-15-001"]
+    },
     "Hostname": {
       "type": "string",
       "description": "Short hostname or FQDN. Length 1-253, RFC 1123 labels.",

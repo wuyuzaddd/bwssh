@@ -121,13 +121,15 @@ public sealed class CaRuntime : IDisposable
     public CaDeviceLifecycleService CreateDeviceLifecycleService(
         Action<string>? diagnostics = null,
         TimeProvider? timeProvider = null,
-        LocalGrantService? localGrants = null) =>
+        LocalGrantService? localGrants = null,
+        BreakGlassService? breakGlass = null) =>
         new(
             Store,
             CaClients.CreateDeviceFactory(ClientOptions(diagnostics)),
             timeProvider,
             diagnostics,
-            localGrants);
+            localGrants,
+            breakGlass);
 
     /// <summary>Builds the credential provider over this runtime's store, targets and MDM profile.</summary>
     public CaCredentialProvider CreateProvider(

@@ -9,6 +9,19 @@ public static class CaProblemCodes
     public const string Unauthenticated = "UNAUTHENTICATED";
     public const string Forbidden = "FORBIDDEN";
     public const string DeviceMismatch = "DEVICE_MISMATCH";
+    public const string ValidationFailed = "VALIDATION_FAILED";
+    public const string TtlOutOfPolicy = "TTL_OUT_OF_POLICY";
+    public const string IdempotencyConflict = "IDEMPOTENCY_CONFLICT";
+    public const string RequestNotFound = "REQUEST_NOT_FOUND";
+    public const string RequestExpired = "REQUEST_EXPIRED";
+    public const string RateLimited = "RATE_LIMITED";
+    public const string ServiceUnavailable = "SERVICE_UNAVAILABLE";
+    public const string BreakGlassEntitlementNotFound = "BREAK_GLASS_ENTITLEMENT_NOT_FOUND";
+    public const string BreakGlassEntitlementAlreadyRevoked = "BREAK_GLASS_ENTITLEMENT_ALREADY_REVOKED";
+    public const string BreakGlassEntitlementInvalid = "BREAK_GLASS_ENTITLEMENT_INVALID";
+    public const string BreakGlassEntitlementExpired = "BREAK_GLASS_ENTITLEMENT_EXPIRED";
+    public const string BreakGlassEntitlementRevoked = "BREAK_GLASS_ENTITLEMENT_REVOKED";
+    public const string BreakGlassTargetNotAllowed = "BREAK_GLASS_TARGET_NOT_ALLOWED";
 }
 
 /// <summary>RFC 9457 <c>application/problem+json</c> envelope (contract <c>schemas/problem.schema.json</c>).</summary>
