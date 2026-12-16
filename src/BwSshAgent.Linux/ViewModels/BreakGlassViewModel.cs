@@ -54,6 +54,7 @@ public sealed class BreakGlassViewModel : ViewModelBase
     private bool _entitlementExpired;
     private bool _entitlementScheduled;
     private bool _cachedCertExpired;
+    private string _entitlementStatus = "";
     private bool _deviceRevoked;
     private string _deviceRevocationReason = "";
     private BreakGlassStatusResult? _lastStatus;
@@ -506,6 +507,7 @@ public sealed class BreakGlassViewModel : ViewModelBase
         _entitlementExpired = false;
         _entitlementScheduled = false;
         _cachedCertExpired = false;
+        _entitlementStatus = "";
         _deviceRevoked = false;
         _deviceRevocationReason = "";
         ErrorText = "";
