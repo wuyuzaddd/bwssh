@@ -195,10 +195,7 @@ public class BreakGlassUiPresenterTests
             Task.FromException<BreakGlassStatus>(new CaBreakGlassException("line1\r\nline2\u0000end", "test"));
         Assert.False(await presenter.RefreshEntitlementAsync(ct));
         Assert.Equal(BreakGlassNoticeSeverity.Error, presenter.NoticeSeverity);
-        Assert.Contains("line1 line2 end", presenter.NoticeMessage!);
-        Assert.DoesNotContain("\r", presenter.NoticeMessage!);
-        Assert.DoesNotContain("\n", presenter.NoticeMessage!);
-        Assert.DoesNotContain("\u0000", presenter.NoticeMessage!);
+        Assert.Equal("line1 line2 end", presenter.NoticeMessage);
     }
 
     [Fact]
@@ -249,7 +246,7 @@ public class BreakGlassUiPresenterTests
         Assert.Equal(1, fake.ActivateCalls);
         Assert.False(presenter.CanRequest);
         Assert.False(await presenter.RequestCacheAsync(Request(), confirmed: true, ct));
-        Assert.Equal(1, fake.RequestCalls);
+        Assert.Equal(0, fake.RequestCalls);
 
         clearGate.SetResult(MakeStatus(hasCache: false));
         Assert.True(await clear.WaitAsync(TimeSpan.FromSeconds(5), ct));

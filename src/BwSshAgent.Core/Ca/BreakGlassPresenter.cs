@@ -722,7 +722,8 @@ public sealed class BreakGlassPresenter : IDisposable
             {
                 break;
             }
-            if (rune.Value is '\x00' or '\r' or '\n' or '\t' || Rune.IsControl(rune))
+            if (rune.Value == 0 || rune.Value == '\r' || rune.Value == '\n' ||
+                rune.Value == '\t' || Rune.IsControl(rune))
             {
                 if (!lastSpace)
                 {
