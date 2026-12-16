@@ -76,6 +76,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Checkout contract for sync check
+        uses: actions/checkout@v7
+        with:
+          repository: wuyuzaddd/ssh-ca-center
+          ref: contract-v1.5.0
+          path: sshCA-center
+
+      - name: Check contract copies and golden fields
+        run: python3 scripts/check_contract_sync.py --contract-dir sshCA-center
+
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
