@@ -18,6 +18,16 @@ public class BreakGlassTests
 {
     private const string EntitlementId = "bge-2026-12-15-001";
 
+    private static string RepeatEmoji(int count)
+    {
+        var builder = new StringBuilder();
+        for (var i = 0; i < count; i++)
+        {
+            builder.Append("😀");
+        }
+        return builder.ToString();
+    }
+
     private sealed class FixedBreakGlassGate(MutableTimeProvider time) : IBreakGlassReauthGate
     {
         public int Calls { get; private set; }
@@ -882,8 +892,8 @@ public class BreakGlassTests
         Assert.False(CaBreakGlassValidation.IsSafeReason(new string('x', 1025)));
         Assert.False(CaBreakGlassValidation.IsSafeReason("a\nb"));
         Assert.False(CaBreakGlassValidation.IsSafeReason("a\0b"));
-        Assert.True(CaBreakGlassValidation.IsSafeReason(new string('😀', 1024)));
-        Assert.False(CaBreakGlassValidation.IsSafeReason(new string('😀', 1025)));
+        Assert.True(CaBreakGlassValidation.IsSafeReason(RepeatEmoji(1024)));
+        Assert.False(CaBreakGlassValidation.IsSafeReason(RepeatEmoji(1025)));
         Assert.True(CaBreakGlassValidation.IsSafeReason(new string('a', 1023) + "😀"));
         Assert.False(CaBreakGlassValidation.IsSafeReason(new string('a', 1024) + "😀"));
         Assert.False(CaBreakGlassValidation.IsAllowedReauthMethod("LOCAL_GRANT"));
@@ -1241,11 +1251,11 @@ public class BreakGlassTests
     [Fact]
     public void SafeReasonLengthCountsUnicodeCodePointsAndAuditValidatorRejectsControlsAndOverflow()
     {
-        var emoji = new string('😀', 1024);
+        var emoji = RepeatEmoji(1024);
         var valid = AuditTestSupport.BreakGlassSucceededEvent() with { ActivationReason = emoji };
         CaAuditEventValidator.Validate(valid);
         AuditSchema.ValidateEvent(valid);
-        var tooLong = valid with { ActivationReason = new string('😀', 1025) };
+        var tooLong = valid with { ActivationReason = RepeatEmoji(1025) };
         Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(tooLong));
         var mixed = valid with { ActivationReason = new string('a', 1023) + "😀" };
         CaAuditEventValidator.Validate(mixed);
@@ -1255,14 +1265,14 @@ public class BreakGlassTests
         Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(control));
         var failureControl = AuditTestSupport.BreakGlassFailedEvent() with { FailureReason = "a\rb" };
         Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(failureControl));
-        var failureEmoji = AuditTestSupport.BreakGlassFailedEvent() with { FailureReason = new string('😀', 1024) };
+        var failureEmoji = AuditTestSupport.BreakGlassFailedEvent() with { FailureReason = RepeatEmoji(1024) };
         CaAuditEventValidator.Validate(failureEmoji);
         var failureMixed = AuditTestSupport.BreakGlassFailedEvent() with
         {
             FailureReason = new string('a', 1023) + "😀",
         };
         CaAuditEventValidator.Validate(failureMixed);
-        var failureTooLong = AuditTestSupport.BreakGlassFailedEvent() with { FailureReason = new string('😀', 1025) };
+        var failureTooLong = AuditTestSupport.BreakGlassFailedEvent() with { FailureReason = RepeatEmoji(1025) };
         Assert.ThrowsAny<CaException>(() => CaAuditEventValidator.Validate(failureTooLong));
     }
 
