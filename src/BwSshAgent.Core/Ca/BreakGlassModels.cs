@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using BwSshAgent.Core.Security;
 using BwSshAgent.Core.Ssh;
 using Org.BouncyCastle.Crypto.Parameters;
 
@@ -236,7 +237,7 @@ public static partial class CaBreakGlassValidation
         return CaBreakGlassConstants.StatusActive;
     }
 
-    public static string EffectiveStatus(BreakGlassCacheRecord record, DateTimeOffset now)
+    internal static string EffectiveStatus(BreakGlassCacheRecord record, DateTimeOffset now)
     {
         if (record.EntitlementRevokedAt is not null ||
             record.EntitlementStatus == CaBreakGlassConstants.StatusRevoked)
