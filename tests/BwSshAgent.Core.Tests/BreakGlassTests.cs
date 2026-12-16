@@ -64,6 +64,7 @@ public class BreakGlassTests
         public int InstallCalls { get; private set; }
         public int ClearCalls { get; private set; }
         public Exception? InstallFailure { get; set; }
+        public Exception? ClearFailure { get; set; }
 
         public void InstallBreakGlassIdentity(BreakGlassInstalledIdentity identity)
         {
@@ -79,6 +80,10 @@ public class BreakGlassTests
 
         public void ClearBreakGlassIdentity()
         {
+            if (ClearFailure != null)
+            {
+                throw ClearFailure;
+            }
             Installed?.Dispose();
             Installed = null;
             ClearCalls++;
@@ -1034,6 +1039,8 @@ public class BreakGlassTests
         fixture.Service.ClearWaitTimeout = TimeSpan.FromMilliseconds(50);
         var timeout = await Assert.ThrowsAsync<CaBreakGlassException>(() => fixture.Service.ClearAsync(ct));
         Assert.Equal("clear_timeout", timeout.ErrorCode);
+        Assert.True(fixture.BreakGlassStore.ClearPendingMarkerExists);
+        Assert.False(fixture.Service.Status.HasCache);
 
         using var cancelledCts = new CancellationTokenSource();
         cancelledCts.Cancel();
@@ -1041,7 +1048,120 @@ public class BreakGlassTests
             () => fixture.Service.ClearAsync(cancelledCts.Token));
 
         release.TrySetResult();
-        await first.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        var firstFailure = await Assert.ThrowsAsync<CaBreakGlassException>(
+            () => first.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("state_changed", firstFailure.ErrorCode);
+        Assert.False(fixture.BreakGlassStore.Exists);
+        Assert.Null(fixture.Sink.Installed);
+    }
+
+    [Fact]
+    public async Task ClearAsync_timeout_quarantines_cache_and_agent_and_blocks_until_final_cleanup()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        await fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        await fixture.Service.ActivateOfflineAsync("Emergency access", confirmed: true, ct);
+        Assert.NotNull(fixture.Sink.Installed);
+        var oldRecord = fixture.BreakGlassStore.Load()!;
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Gate.AsyncHandler = async (_, _) =>
+        {
+            entered.TrySetResult();
+            await release.Task.ConfigureAwait(false);
+            return new BreakGlassReauthProof(fixture.Time.GetUtcNow(), CaBreakGlassConstants.ReauthMethodWindowsHello);
+        };
+        var inFlight = fixture.Service.ActivateOfflineAsync("Second activation", confirmed: true, ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        fixture.Service.ClearWaitTimeout = TimeSpan.FromMilliseconds(50);
+        var timeout = await Assert.ThrowsAsync<CaBreakGlassException>(() => fixture.Service.ClearAsync(ct));
+        Assert.Equal("clear_timeout", timeout.ErrorCode);
+        Assert.True(fixture.BreakGlassStore.ClearPendingMarkerExists);
+        Assert.False(fixture.BreakGlassStore.Exists);
+        Assert.Null(fixture.Sink.Installed);
+        Assert.False(fixture.Service.Status.HasCache);
+        Assert.Equal("manual_clear", fixture.Service.LastClearReason);
+        Assert.Contains(fixture.Diagnostics, line => line.Contains("timed out", StringComparison.OrdinalIgnoreCase));
+
+        // Simulate a crash/restart where a protected cache blob survived the timeout.
+        fixture.BreakGlassStore.Save(oldRecord);
+        Assert.True(fixture.BreakGlassStore.Exists);
+        Assert.Null(fixture.BreakGlassStore.Load());
+
+        fixture.Sink.ClearFailure = new InvalidOperationException("simulated agent clear failure");
+        using var restarted = new BreakGlassService(
+            fixture.BreakGlassStore,
+            () => fixture.Store.LoadIdentity(),
+            CaTestData.Profile(),
+            CaTestData.Targets(),
+            fixture.Ca.ClientFactory(),
+            fixture.Gate,
+            fixture.Sink,
+            fixture.Pipeline.Record,
+            null,
+            fixture.Time,
+            fixture.Diagnostics.Add);
+        Assert.True(fixture.BreakGlassStore.ClearPendingMarkerExists);
+        Assert.False(restarted.Status.HasCache);
+
+        var blocked = await Assert.ThrowsAsync<CaBreakGlassException>(() =>
+            restarted.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct));
+        Assert.Equal("clear_failed", blocked.ErrorCode);
+        Assert.True(fixture.BreakGlassStore.ClearPendingMarkerExists);
+        Assert.False(restarted.Status.HasCache);
+
+        fixture.Sink.ClearFailure = null;
+        var cleared = await restarted.ClearAsync(ct);
+        Assert.False(cleared.HasCache);
+        Assert.False(fixture.BreakGlassStore.Exists);
+        Assert.False(fixture.BreakGlassStore.ClearPendingMarkerExists);
+        Assert.Null(fixture.Sink.Installed);
+
+        release.TrySetResult();
+        var activationFailure = await Assert.ThrowsAsync<CaBreakGlassException>(
+            () => inFlight.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("state_changed", activationFailure.ErrorCode);
+        Assert.Null(fixture.Sink.Installed);
+    }
+
+    [Fact]
+    public async Task BreakGlassService_startup_completes_pending_clear_and_removes_marker()
+    {
+        using var fixture = await Fixture.CreateAsync();
+        var ct = TestContext.Current.CancellationToken;
+        await fixture.Service.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        await fixture.Service.ActivateOfflineAsync("Emergency access", confirmed: true, ct);
+        Assert.NotNull(fixture.Sink.Installed);
+        Assert.True(fixture.BreakGlassStore.Exists);
+        fixture.BreakGlassStore.SaveClearPendingMarker("device_revoked");
+        Assert.True(fixture.BreakGlassStore.ClearPendingMarkerExists);
+
+        using var restarted = new BreakGlassService(
+            fixture.BreakGlassStore,
+            () => fixture.Store.LoadIdentity(),
+            CaTestData.Profile(),
+            CaTestData.Targets(),
+            fixture.Ca.ClientFactory(),
+            fixture.Gate,
+            fixture.Sink,
+            fixture.Pipeline.Record,
+            null,
+            fixture.Time,
+            fixture.Diagnostics.Add);
+
+        Assert.False(fixture.BreakGlassStore.ClearPendingMarkerExists);
+        Assert.False(fixture.BreakGlassStore.Exists);
+        Assert.Null(fixture.BreakGlassStore.Load());
+        Assert.Null(fixture.Sink.Installed);
+        Assert.False(restarted.Status.HasCache);
+
+        fixture.Gate.AsyncHandler = null;
+        var requested = await restarted.RequestCacheAsync(fixture.DefaultRequest(), confirmed: true, ct);
+        Assert.True(requested.HasCache);
+        Assert.True(fixture.BreakGlassStore.Exists);
     }
 
     [Fact]

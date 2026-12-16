@@ -27,13 +27,23 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
     private readonly Action<string>? _diagnostics;
     private readonly SemaphoreSlim _operationGate = new(1, 1);
     private readonly Lock _stateLock = new();
+    private readonly Lock _pendingClearLock = new();
+    private readonly CancellationTokenSource _disposeCts = new();
     private BreakGlassCacheRecord? _record;
     private int _clearEpoch;
     private int _pauseGeneration;
     private bool _suspended;
     private bool _disposed;
+    private bool _quarantinePending;
+    private bool _pendingClearWorkerRunning;
     private string? _lastError;
     private string? _lastClearReason;
+    private const string ClearPendingMessage =
+        "BreakGlass cache access is quarantined pending clear cleanup.";
+    private const string ClearTimeoutMessage =
+        "Timed out waiting to clear the BreakGlass cache; cache access is quarantined until cleanup completes.";
+    private const string ClearBlockedMessage =
+        "The BreakGlass cache is quarantined pending clear cleanup and could not be cleared completely.";
 
     /// <summary>Bounded wait for ClearAsync to acquire the operation gate; testable.</summary>
     internal TimeSpan ClearWaitTimeout { get; set; } = TimeSpan.FromSeconds(15);
@@ -62,7 +72,21 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
         _auditFlusher = auditFlusher;
         _time = timeProvider ?? TimeProvider.System;
         _diagnostics = diagnostics;
-        _record = _store.Load();
+        if (_store.ClearPendingMarkerExists)
+        {
+            _quarantinePending = true;
+            _record = null;
+            _suspended = true;
+            _lastError = ClearPendingMessage;
+            if (!TryCompletePendingClear(out _))
+            {
+                _diagnostics?.Invoke("BreakGlass pending clear cleanup failed during startup.");
+            }
+        }
+        else
+        {
+            _record = _store.Load();
+        }
     }
 
     public event Action? Changed;
@@ -85,6 +109,17 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
             lock (_stateLock)
             {
                 return _suspended;
+            }
+        }
+    }
+
+    public bool IsQuarantined
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _quarantinePending;
             }
         }
     }
@@ -163,6 +198,7 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        await EnsurePendingClearCompletedAsync(ct).ConfigureAwait(false);
         if (!CaBreakGlassValidation.IsEntitlementId(request.EntitlementId))
         {
             throw CaBreakGlassErrors.Invalid(
@@ -266,6 +302,7 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
     /// <summary>Re-authenticates locally and refreshes last_reauth_at, resuming auto-renewal.</summary>
     public async Task<DateTimeOffset> ReauthenticateAsync(CancellationToken ct = default)
     {
+        await EnsurePendingClearCompletedAsync(ct).ConfigureAwait(false);
         var waitEpoch = CaptureEpochBeforeWait();
         await _operationGate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -324,6 +361,7 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
     /// </summary>
     public async Task<BreakGlassRenewalResult> RenewIfDueAsync(CancellationToken ct = default)
     {
+        await EnsurePendingClearCompletedAsync(ct).ConfigureAwait(false);
         var waitEpoch = CaptureEpochBeforeWait();
         if (!_operationGate.Wait(0, ct))
         {
@@ -545,6 +583,7 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
     /// </summary>
     public async Task<BreakGlassStatus> RefreshEntitlementAsync(CancellationToken ct = default)
     {
+        await EnsurePendingClearCompletedAsync(ct).ConfigureAwait(false);
         var waitEpoch = CaptureEpochBeforeWait();
         await _operationGate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -624,6 +663,7 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
         bool confirmed,
         CancellationToken ct = default)
     {
+        await EnsurePendingClearCompletedAsync(ct).ConfigureAwait(false);
         if (!CaBreakGlassValidation.IsSafeReason(reason))
         {
             throw CaBreakGlassErrors.Invalid(
@@ -716,14 +756,29 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
                         key!.Seed, record!.CertificateLine!, record.EntitlementId!);
                     if (_agentSink != null)
                     {
-                        _agentSink.InstallBreakGlassIdentity(installed);
-                        installed = null; // ownership transferred to the sink
+                        lock (_stateLock)
+                        {
+                            ThrowIfDisposedLocked();
+                            if (_clearEpoch != epoch || _quarantinePending)
+                            {
+                                throw new CaBreakGlassException(
+                                    "BreakGlass state changed while the operation was in progress.",
+                                    "state_changed");
+                            }
+                            _agentSink.InstallBreakGlassIdentity(installed);
+                            installed = null; // ownership transferred to the sink
+                        }
                     }
                     else
                     {
                         installed.Dispose();
                         installed = null;
                     }
+                }
+                catch (CaBreakGlassException)
+                {
+                    installed?.Dispose();
+                    throw;
                 }
                 catch (Exception ex) when (ex is CaException or InvalidOperationException or
                                                ObjectDisposedException or CryptographicException)
@@ -872,8 +927,9 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw CaBreakGlassErrors.Invalid(
-                "Timed out waiting to clear the BreakGlass cache.", "clear_timeout");
+            QuarantineAfterClearTimeout(reason);
+            SchedulePendingClearRetry();
+            throw CaBreakGlassErrors.Invalid(ClearTimeoutMessage, "clear_timeout");
         }
         try
         {
@@ -887,6 +943,134 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
                 _suspended = false;
                 _lastClearReason = reason;
             }
+            lock (_pendingClearLock)
+            {
+                try
+                {
+                    _store.Clear();
+                }
+                catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
+                {
+                    failure = ex;
+                    _diagnostics?.Invoke("BreakGlass cache clear failed (" + ex.GetType().Name + ").");
+                }
+                try
+                {
+                    _agentSink?.ClearBreakGlassIdentity();
+                }
+                catch (Exception ex) when (ex is CaException or InvalidOperationException or ObjectDisposedException)
+                {
+                    failure ??= ex;
+                    _diagnostics?.Invoke("BreakGlass agent clear failed (" + ex.GetType().Name + ").");
+                }
+                if (failure == null)
+                {
+                    try
+                    {
+                        _store.ClearPendingMarker();
+                    }
+                    catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
+                    {
+                        failure = ex;
+                        _diagnostics?.Invoke(
+                            "BreakGlass clear-pending marker clear failed (" + ex.GetType().Name + ").");
+                    }
+                }
+            }
+            if (failure == null)
+            {
+                lock (_stateLock)
+                {
+                    _quarantinePending = false;
+                    _suspended = false;
+                    _lastError = null;
+                    _lastClearReason = reason;
+                }
+                RaiseChanged();
+                return BuildStatus();
+            }
+            lock (_stateLock)
+            {
+                _quarantinePending = true;
+                _suspended = true;
+                _lastError = ClearBlockedMessage;
+            }
+            try
+            {
+                _store.SaveClearPendingMarker(reason);
+            }
+            catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
+            {
+                _diagnostics?.Invoke(
+                    "BreakGlass clear-pending marker could not be saved (" + ex.GetType().Name + ").");
+            }
+            RaiseChanged();
+            throw CaBreakGlassErrors.Invalid(
+                "The BreakGlass cache could not be cleared completely.", "clear_failed");
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    private bool IsPendingClearPending()
+    {
+        lock (_stateLock)
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+            if (_quarantinePending)
+            {
+                return true;
+            }
+        }
+        return _store.ClearPendingMarkerExists;
+    }
+
+    private async Task EnsurePendingClearCompletedAsync(CancellationToken ct)
+    {
+        if (!IsPendingClearPending())
+        {
+            return;
+        }
+        await _operationGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            if (!IsPendingClearPending())
+            {
+                return;
+            }
+            lock (_stateLock)
+            {
+                _clearEpoch++;
+                _record = null;
+                _suspended = true;
+                _quarantinePending = true;
+                _lastError = ClearPendingMessage;
+            }
+            if (!TryCompletePendingClear(out _))
+            {
+                _diagnostics?.Invoke("BreakGlass pending clear cleanup failed; operations remain blocked.");
+                RaiseChanged();
+                throw CaBreakGlassErrors.Invalid(ClearBlockedMessage, "clear_failed");
+            }
+            RaiseChanged();
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    private bool TryCompletePendingClear(out Exception? failure)
+    {
+        lock (_pendingClearLock)
+        {
+            failure = null;
             try
             {
                 _store.Clear();
@@ -894,7 +1078,7 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
             catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
             {
                 failure = ex;
-                _diagnostics?.Invoke("BreakGlass cache clear failed (" + ex.GetType().Name + ").");
+                _diagnostics?.Invoke("BreakGlass pending cache clear failed (" + ex.GetType().Name + ").");
             }
             try
             {
@@ -903,20 +1087,157 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
             catch (Exception ex) when (ex is CaException or InvalidOperationException or ObjectDisposedException)
             {
                 failure ??= ex;
-                _diagnostics?.Invoke("BreakGlass agent clear failed (" + ex.GetType().Name + ").");
+                _diagnostics?.Invoke("BreakGlass pending agent clear failed (" + ex.GetType().Name + ").");
             }
-            RaiseChanged();
-            if (failure != null)
+            if (failure == null)
             {
-                throw CaBreakGlassErrors.Invalid(
-                    "The BreakGlass cache could not be cleared completely.", "clear_failed");
+                try
+                {
+                    _store.ClearPendingMarker();
+                }
+                catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
+                {
+                    failure = ex;
+                    _diagnostics?.Invoke(
+                        "BreakGlass clear-pending marker clear failed (" + ex.GetType().Name + ").");
+                }
             }
-            return BuildStatus();
+            var cleared = failure == null;
+            lock (_stateLock)
+            {
+                _record = null;
+                _quarantinePending = !cleared;
+                _suspended = !cleared;
+                _lastError = cleared ? null : ClearBlockedMessage;
+            }
+            return cleared;
         }
-        finally
+    }
+
+    private void QuarantineAfterClearTimeout(string reason)
+    {
+        lock (_stateLock)
         {
-            _operationGate.Release();
+            _clearEpoch++;
+            _record = null;
+            _suspended = true;
+            _quarantinePending = true;
+            _lastError = ClearPendingMessage;
+            _lastClearReason = reason;
         }
+        try
+        {
+            _store.SaveClearPendingMarker(reason);
+        }
+        catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
+        {
+            _diagnostics?.Invoke(
+                "BreakGlass clear-pending marker could not be saved (" + ex.GetType().Name + ").");
+        }
+        lock (_pendingClearLock)
+        {
+            try
+            {
+                _store.Clear();
+            }
+            catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
+            {
+                _diagnostics?.Invoke("BreakGlass quarantine cache clear failed (" + ex.GetType().Name + ").");
+            }
+            try
+            {
+                _agentSink?.ClearBreakGlassIdentity();
+            }
+            catch (Exception ex) when (ex is CaException or InvalidOperationException or ObjectDisposedException)
+            {
+                _diagnostics?.Invoke("BreakGlass quarantine agent clear failed (" + ex.GetType().Name + ").");
+            }
+        }
+        _diagnostics?.Invoke("BreakGlass clear timed out: " + ClearTimeoutMessage);
+        RaiseChanged();
+    }
+
+    private void SchedulePendingClearRetry()
+    {
+        lock (_stateLock)
+        {
+            if (_disposed || _pendingClearWorkerRunning)
+            {
+                return;
+            }
+            _pendingClearWorkerRunning = true;
+        }
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var delay = TimeSpan.FromMilliseconds(50);
+                while (true)
+                {
+                    await Task.Delay(delay, _disposeCts.Token).ConfigureAwait(false);
+                    delay = TimeSpan.FromSeconds(1);
+                    lock (_stateLock)
+                    {
+                        if (_disposed)
+                        {
+                            return;
+                        }
+                    }
+                    if (!_store.ClearPendingMarkerExists)
+                    {
+                        return;
+                    }
+                    var entered = false;
+                    try
+                    {
+                        await _operationGate.WaitAsync(_disposeCts.Token).ConfigureAwait(false);
+                        entered = true;
+                        lock (_stateLock)
+                        {
+                            if (_disposed)
+                            {
+                                return;
+                            }
+                            if (!_quarantinePending && !_store.ClearPendingMarkerExists)
+                            {
+                                return;
+                            }
+                            _clearEpoch++;
+                            _record = null;
+                            _suspended = true;
+                            _quarantinePending = true;
+                            _lastError = ClearPendingMessage;
+                        }
+                        var cleared = TryCompletePendingClear(out _);
+                        RaiseChanged();
+                        if (cleared)
+                        {
+                            return;
+                        }
+                    }
+                    finally
+                    {
+                        if (entered)
+                        {
+                            _operationGate.Release();
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    _pendingClearWorkerRunning = false;
+                }
+            }
+        });
     }
 
     private int CaptureEpochBeforeWait()
@@ -1734,19 +2055,11 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
                 throw new CaBreakGlassException(
                     "BreakGlass state changed while the operation was in progress.", "state_changed");
             }
-        }
-        _store.Save(record);
-        lock (_stateLock)
-        {
-            if (_disposed)
+            if (_quarantinePending)
             {
-                throw new CaBreakGlassException("The BreakGlass service was disposed.", "disposed");
+                throw CaBreakGlassErrors.Invalid(ClearBlockedMessage, "state_changed");
             }
-            if (_clearEpoch != epoch)
-            {
-                throw new CaBreakGlassException(
-                    "BreakGlass state changed while the operation was in progress.", "state_changed");
-            }
+            _store.Save(record);
             _record = record;
         }
     }
@@ -1870,6 +2183,13 @@ public sealed class BreakGlassService : IBreakGlassService, IDisposable
             }
             _disposed = true;
             _clearEpoch++;
+        }
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 

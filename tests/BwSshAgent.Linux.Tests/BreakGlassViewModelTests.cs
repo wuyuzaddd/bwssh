@@ -916,8 +916,10 @@ public sealed class BreakGlassViewModelTests
             Assert.True(await vm.RefreshAsync(TestContext.Current.CancellationToken));
             Assert.Equal("Not yet valid", vm.CacheStateText);
             Assert.Contains("not valid yet", vm.AlertText, StringComparison.OrdinalIgnoreCase);
+            Assert.False(vm.RenewEnabled);
             Assert.False(vm.ActivateEnabled);
             var before = notYetValidDaemon.Requests.Count;
+            Assert.False(await vm.RenewAsync(confirmed: true, TestContext.Current.CancellationToken));
             Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
             Assert.Equal(before, notYetValidDaemon.Requests.Count);
             Assert.Empty(prompt.Challenges);
@@ -940,6 +942,30 @@ public sealed class BreakGlassViewModelTests
             Assert.Equal(before, scheduledDaemon.Requests.Count);
             Assert.Empty(prompt.Challenges);
         }
+    }
+
+    [Fact]
+    public async Task Renew_disabled_for_non_executable_cache_before_pam_or_rpc()
+    {
+        await using var daemon = new FakeDaemon((method, _) => method switch
+        {
+            "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson(
+                initialized: true,
+                cached: true,
+                entitlementStatus: "ACTIVE",
+                omitValidBefore: true)),
+            _ => FakeReply.Error(-32601, "unknown " + method),
+        });
+        var (vm, prompt, _) = Create(daemon);
+        Assert.True(await vm.RefreshAsync(TestContext.Current.CancellationToken));
+        Assert.False(vm.RenewEnabled);
+        Assert.False(vm.ActivateEnabled);
+        var before = daemon.Requests.Count;
+        Assert.False(await vm.RenewAsync(confirmed: true, TestContext.Current.CancellationToken));
+        Assert.False(await vm.ActivateAsync("Primary CA outage", confirmed: true, TestContext.Current.CancellationToken));
+        Assert.Equal(before, daemon.Requests.Count);
+        Assert.Empty(prompt.Challenges);
+        Assert.Contains("disabled", vm.ErrorText, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
