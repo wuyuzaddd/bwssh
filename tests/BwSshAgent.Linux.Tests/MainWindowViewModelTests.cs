@@ -110,6 +110,7 @@ public sealed class MainWindowViewModelTests
                 "daemon.status" => FakeReply.Result(DaemonStatusJson),
                 "device.status" => FakeReply.Result(DeviceStatusJson),
                 "trust.status" => FakeReply.Result(TrustStatusJson),
+                "breakglass.status" => FakeReply.Result(TestJson.BreakGlassStatusJson()),
                 _ => FakeReply.Error(-32601, "unknown method " + method),
             };
         });

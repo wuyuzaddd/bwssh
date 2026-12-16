@@ -276,6 +276,115 @@ public partial class MainWindow : Window
         await _viewModel.LocalGrants.ClearAsync(disableAutoSign);
     }
 
+    private async void OnBreakGlassRefreshClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _viewModel.BreakGlass.RefreshAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private async void OnBreakGlassReauthClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _viewModel.BreakGlass.ReauthenticateAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private async void OnBreakGlassClearClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dialog = new ConfirmDialog(
+                "Clear the BreakGlass emergency key, encrypted cache and agent entry? A new cache must be requested while the CA is online.");
+            if (!await dialog.ShowDialog<bool>(this))
+            {
+                return;
+            }
+            await _viewModel.BreakGlass.ClearAsync();
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private async void OnBreakGlassRequestClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var ttlText = BreakGlassTtlBox.Text ?? "";
+            var ttl = int.TryParse(ttlText, out var parsedTtl)
+                ? parsedTtl
+                : -1;
+            await _viewModel.BreakGlass.RequestAsync(
+                BreakGlassEntitlementBox.Text,
+                BreakGlassTargetUuidBox.Text,
+                BreakGlassTargetHostnameBox.Text,
+                BreakGlassTargetIpBox.Text,
+                BreakGlassPrincipalBox.Text,
+                ttl,
+                BreakGlassConfirmBox.IsChecked == true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private async void OnBreakGlassRenewClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dialog = new ConfirmDialog(
+                "Renew the cached BreakGlass certificate now? This requires fresh PAM re-authentication; a failed renewal keeps the previous cache.");
+            if (!await dialog.ShowDialog<bool>(this))
+            {
+                return;
+            }
+            await _viewModel.BreakGlass.RenewAsync(confirmed: true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private async void OnBreakGlassActivateClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await _viewModel.BreakGlass.ActivateAsync(
+                BreakGlassReasonBox.Text,
+                BreakGlassActivateConfirmBox.IsChecked == true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception)
+        {
+        }
+    }
+
     private async void OnLoadMoreEventsClick(object? sender, RoutedEventArgs e)
     {
         try

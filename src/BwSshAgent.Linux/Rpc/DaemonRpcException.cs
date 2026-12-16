@@ -34,6 +34,10 @@ public enum DaemonRpcErrorKind
     ApprovalConflict,
     ApprovalTimeout,
     LocalGrantReauthRequired,
+    BreakGlassReauthRequired,
+    BreakGlassInvalidRequest,
+    BreakGlassUnavailable,
+    BreakGlassNoCache,
 }
 
 /// <summary>Sanitized client-side classification of a daemon RPC/protocol failure.</summary>
