@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace BwSshAgent.Core.Ca;
 
 /// <summary>
-/// Wire models for contract v1.3.0 <c>AuditEvent</c>, <c>AuditEventBatch</c> and the batch receipt.
+/// Wire models for contract v1.5.0 <c>AuditEvent</c>, <c>AuditEventBatch</c> and the batch receipt.
 /// The schema is strict (<c>additionalProperties=false</c>); nullable fields are omitted rather than
 /// serialized as null. No certificate blob, private key or bearer token is ever part of these models.
 /// </summary>
@@ -118,6 +118,15 @@ public sealed record CaAuditEvent
     [JsonPropertyName("PublicKey_Algorithm")] public string? PublicKeyAlgorithm { get; init; }
     [JsonPropertyName("PublicKey_Fingerprint_SHA256")] public string? PublicKeyFingerprintSha256 { get; init; }
     [JsonPropertyName("Certificate_Serial")] public string? CertificateSerial { get; init; }
+    [JsonPropertyName("Break_Glass_Entitlement_ID")] public string? BreakGlassEntitlementId { get; init; }
+    [JsonPropertyName("Cached_Certificate_Serial")] public string? CachedCertificateSerial { get; init; }
+    [JsonPropertyName("Activation_Result")] public string? ActivationResult { get; init; }
+    [JsonPropertyName("Activation_Mode")] public string? ActivationMode { get; init; }
+    [JsonPropertyName("Activation_Reason")] public string? ActivationReason { get; init; }
+    [JsonPropertyName("Failure_Reason")] public string? FailureReason { get; init; }
+    [JsonPropertyName("Reauthenticated")] public bool? Reauthenticated { get; init; }
+    [JsonPropertyName("Explicit_Confirmed")] public bool? ExplicitConfirmed { get; init; }
+    [JsonPropertyName("Reauth_Method")] public string? ReauthMethod { get; init; }
     [JsonPropertyName("Certificate_Key_ID")] public string? CertificateKeyId { get; init; }
     [JsonPropertyName("CA_Key_ID")] public string? CaKeyId { get; init; }
     [JsonPropertyName("Certificate_Valid_After")] public DateTimeOffset? CertificateValidAfter { get; init; }
@@ -190,10 +199,11 @@ public static class CaAuditEventTypes
     public const string RequestExpired = "REQUEST_EXPIRED";
     public const string RequestCancelled = "REQUEST_CANCELLED";
     public const string CertificateRevoked = "CERTIFICATE_REVOKED";
+    public const string BreakGlassActivation = "BREAK_GLASS_ACTIVATION";
 
     public static readonly IReadOnlySet<string> All = new HashSet<string>(StringComparer.Ordinal)
     {
         RequestReceived, ApprovalGranted, ApprovalDenied, ApprovalRoutingDenied, CertificateIssued,
-        IssuanceFailed, RequestExpired, RequestCancelled, CertificateRevoked,
+        IssuanceFailed, RequestExpired, RequestCancelled, CertificateRevoked, BreakGlassActivation,
     };
 }

@@ -212,13 +212,15 @@ internal sealed class SshCertificateAuthority : IDisposable
         string publicKeyLine,
         string[] principals,
         string keyId,
-        string validity = "-1m:+5m")
+        string validity = "-1m:+5m",
+        ulong? serial = null)
     {
         var pub = System.IO.Path.Combine(_directory, "user-" + Guid.NewGuid().ToString("N") + ".pub");
         File.WriteAllText(pub, publicKeyLine + "\n");
+        var serialArg = serial is { } serialValue ? $"-z {serialValue} " : "";
         var (code, output) = TestEnv.Run(
             TestEnv.SshKeygenPath,
-            $"-q -s \"{_keyPath}\" -I \"{keyId}\" -n {string.Join(',', principals)} -V {validity} \"{pub}\"");
+            $"-q -s \"{_keyPath}\" {serialArg}-I \"{keyId}\" -n {string.Join(',', principals)} -V {validity} \"{pub}\"");
         Assert.True(code == 0, output);
         var line = File.ReadAllText(pub.Replace(".pub", "-cert.pub")).Trim();
         return (line, OpenSshCertificate.Parse(line));
@@ -238,8 +240,11 @@ internal sealed class FakeCaServer : IDisposable
     private readonly string _directory;
     private readonly X509Certificate2 _root;
     private readonly SshCertificateAuthority _sshCa;
-    private readonly string _requestId = Guid.NewGuid().ToString("D");
+    private string _requestId = Guid.NewGuid().ToString("D");
+    private ulong _nextSerial = 1000;
     private string? _issuedLine;
+    private string? _issuedPurpose;
+    private string? _issuedEntitlementId;
     private Queue<string> _statuses = new();
     private ECParameters? _devicePublicKey;
 
@@ -277,6 +282,8 @@ internal sealed class FakeCaServer : IDisposable
     public ManualResetEventSlim? AuditRequestEntered { get; set; }
     public ManualResetEventSlim? AuditRequestGate { get; set; }
     public (HttpStatusCode Status, string Code)? CertificateRequestProblem { get; set; }
+    public CaBreakGlassEntitlement? BreakGlassEntitlement { get; set; }
+    public (HttpStatusCode Status, string Code)? BreakGlassEntitlementProblem { get; set; }
     public int TransientCertificateFailures { get; set; }
     public (HttpStatusCode Status, string Code)? AuditProblem { get; set; }
     public int AuditTransientFailures { get; set; }
@@ -385,6 +392,11 @@ internal sealed class FakeCaServer : IDisposable
         {
             return Enroll(body);
         }
+        if (path.StartsWith("/v1/break-glass/entitlements/", StringComparison.Ordinal) &&
+            request.Method == HttpMethod.Get)
+        {
+            return GetBreakGlassEntitlement(path);
+        }
         if (path == "/v1/certificates")
         {
             CertificateRequestEntered?.Set();
@@ -491,6 +503,26 @@ internal sealed class FakeCaServer : IDisposable
         });
     }
 
+    private HttpResponseMessage GetBreakGlassEntitlement(string path)
+    {
+        if (BreakGlassEntitlementProblem is { } problem)
+        {
+            return Problem(problem.Status, problem.Code, "entitlement rejected");
+        }
+        var entitlement = BreakGlassEntitlement;
+        var expectedId = path["/v1/break-glass/entitlements/".Length..];
+        if (entitlement == null ||
+            !string.Equals(entitlement.EntitlementId, expectedId, StringComparison.Ordinal))
+        {
+            return Problem(HttpStatusCode.NotFound, "BREAK_GLASS_ENTITLEMENT_NOT_FOUND", "not found");
+        }
+        var options = new JsonSerializerOptions(CaAuditJson.Options)
+        {
+            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never,
+        };
+        return Json(HttpStatusCode.OK, JsonSerializer.SerializeToNode(entitlement, options)!);
+    }
+
     private HttpResponseMessage RequestCertificate(string body)
     {
         CertificateRequestCount++;
@@ -506,9 +538,30 @@ internal sealed class FakeCaServer : IDisposable
         var node = JsonNode.Parse(body)!;
         var publicKey = node["public_key"]!.GetValue<string>();
         var principals = node["principals"]!.AsArray().Select(p => p!.GetValue<string>()).ToArray();
+        var purpose = node["certificate_purpose"]?.GetValue<string>() ?? CaPolicy.StandardPurpose;
+        var entitlementId = node["break_glass_entitlement_id"]?.GetValue<string>();
+        var ttl = node["ttl_seconds"]?.GetValue<int>() ?? CaPolicy.DefaultTtlSeconds;
+        if (purpose == CaPolicy.BreakGlassCachePurpose)
+        {
+            if (BreakGlassEntitlement == null ||
+                !string.Equals(entitlementId, BreakGlassEntitlement.EntitlementId, StringComparison.Ordinal))
+            {
+                return Problem(HttpStatusCode.UnprocessableEntity, "BREAK_GLASS_ENTITLEMENT_INVALID",
+                    "entitlement invalid");
+            }
+            if (principals.Length != 1 || ttl is < CaPolicy.BreakGlassMinTtlSeconds or > CaPolicy.BreakGlassMaxTtlSeconds)
+            {
+                return Problem(HttpStatusCode.BadRequest, "VALIDATION_FAILED", "invalid break-glass request");
+            }
+        }
+        var validity = purpose == CaPolicy.BreakGlassCachePurpose ? $"-1m:+{ttl}s" : "-1m:+5m";
+        var newRequestId = Guid.NewGuid().ToString("D");
         var (line, _) = _sshCa.Sign(
-            publicKey, principals, "sshca:" + Guid.NewGuid().ToString("D"), "-1m:+5m");
+            publicKey, principals, "sshca:" + newRequestId, validity, _nextSerial++);
+        _requestId = newRequestId;
         _issuedLine = line;
+        _issuedPurpose = purpose == CaPolicy.BreakGlassCachePurpose ? purpose : null;
+        _issuedEntitlementId = purpose == CaPolicy.BreakGlassCachePurpose ? entitlementId : null;
         if (_statuses.Count == 0)
         {
             _statuses.Enqueue(CaRequestStatus.Issued);
@@ -553,7 +606,7 @@ internal sealed class FakeCaServer : IDisposable
         {
             Assert.NotNull(_issuedLine);
             var parsed = OpenSshCertificate.Parse(_issuedLine);
-            node["certificate"] = new JsonObject
+            var certificateNode = new JsonObject
             {
                 ["certificate"] = _issuedLine,
                 ["ca_key_id"] = "ca-test",
@@ -566,6 +619,12 @@ internal sealed class FakeCaServer : IDisposable
                 ["certificate_type"] = "user",
                 ["issued_at"] = DateTimeOffset.UtcNow,
             };
+            if (_issuedPurpose != null)
+            {
+                certificateNode["certificate_purpose"] = _issuedPurpose;
+                certificateNode["break_glass_entitlement_id"] = _issuedEntitlementId;
+            }
+            node["certificate"] = certificateNode;
         }
         else if (status == CaRequestStatus.Failed)
         {

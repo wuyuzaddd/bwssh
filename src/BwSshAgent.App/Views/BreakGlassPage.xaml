@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="BwSshAgent.App.Views.BreakGlassPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:l="using:BwSshAgent.App">
+    <Grid Margin="32,24,32,24" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Spacing="2">
+                <TextBlock Text="{l:T Zh='BreakGlass 应急缓存', En='BreakGlass emergency cache'}" Style="{StaticResource TitleTextBlockStyle}" />
+                <TextBlock x:Name="SubtitleText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+            </StackPanel>
+            <Button Grid.Column="1" VerticalAlignment="Bottom" Click="OnRefresh"
+                    ToolTipService.ToolTip="{l:T Zh='刷新状态', En='Refresh status'}">
+                <FontIcon Glyph="&#xE72C;" FontSize="14" />
+            </Button>
+        </Grid>
+        <InfoBar x:Name="MessageBar" Grid.Row="1" IsOpen="False" IsClosable="True" />
+        <ScrollViewer Grid.Row="2">
+            <StackPanel Spacing="12" MaxWidth="900" HorizontalAlignment="Stretch">
+                <Border Style="{StaticResource CardStyle}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="{l:T Zh='状态', En='Status'}" Style="{StaticResource SubtitleTextBlockStyle}" />
+                        <TextBlock x:Name="StatusText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="CacheText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="TimesText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="ErrorText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="{l:T Zh='BreakGlass 使用预签发的缓存证书和专用应急 Ed25519 密钥，仅在 CA 不可达时离线激活；不会离线签发新证书，也不能越过证书/授权过期窗口。Emergency CA 不在 v1.5/v1 范围内，没有独立续期端点。', En='BreakGlass uses a pre-issued cached certificate and a dedicated emergency Ed25519 key, activated offline only when the CA is unreachable. It never issues a new certificate offline and never bypasses certificate or entitlement expiry; Emergency CA is not part of v1.5/v1 and there is no separate renewal endpoint.'}" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="RefreshEntitlementButton" Content="{l:T Zh='刷新授权状态', En='Refresh entitlement'}" Click="OnRefreshEntitlement" />
+                            <Button x:Name="ReauthButton" Content="{l:T Zh='Windows Hello 再认证', En='Re-authenticate with Windows Hello'}" Click="OnReauth" />
+                            <Button x:Name="ClearButton" Content="{l:T Zh='清除应急缓存', En='Clear BreakGlass cache'}" Click="OnClear" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource CardStyle}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="{l:T Zh='申请 / 手动续期缓存证书', En='Request / manually renew cached certificate'}" Style="{StaticResource SubtitleTextBlockStyle}" />
+                        <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="{l:T Zh='需要显式确认和新鲜的本地再认证（Windows Hello）。提交 POST /v1/certificates（certificate_purpose=BREAK_GLASS_CACHE）并轮询签发结果；替换失败会保留旧缓存。自动续期每 6 小时运行，24 小时内未再认证会暂停。', En='Requires explicit confirmation and fresh local re-authentication (Windows Hello). Submits POST /v1/certificates (certificate_purpose=BREAK_GLASS_CACHE) and polls for issuance; a failed replace keeps the old cache. Automatic renewal runs every 6 hours and pauses when local re-authentication is older than 24 hours.'}" />
+                        <TextBox x:Name="EntitlementBox" Header="{l:T Zh='Entitlement ID', En='Entitlement ID'}" MaxLength="128" />
+                        <TextBox x:Name="TargetBox" Header="{l:T Zh='目标主机（targets.json）', En='Target host (targets.json)'}" MaxLength="253" />
+                        <TextBox x:Name="PrincipalBox" Header="{l:T Zh='Principal（可选，默认目标/配置 Principal）', En='Principal (optional; defaults to target/profile principal)'}" MaxLength="64" />
+                        <NumberBox x:Name="TtlBox" Header="{l:T Zh='TTL 秒（300–604800，默认 86400）', En='TTL seconds (300-604800, default 86400)'}"
+                                   Minimum="300" Maximum="604800" Value="86400" SpinButtonPlacementMode="Compact" MinWidth="240" />
+                        <CheckBox x:Name="ConfirmBox"
+                                  Content="{l:T Zh='我确认为该目标申请/续期 BreakGlass 应急缓存证书', En='I explicitly confirm requesting/renewing a BreakGlass emergency cache certificate for this target'}" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="RequestButton" Style="{StaticResource AccentButtonStyle}"
+                                    Content="{l:T Zh='确认并申请 / 续期', En='Confirm and request / renew'}" Click="OnRequest" />
+                            <ProgressRing x:Name="RequestBusy" IsActive="False" Width="20" Height="20" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource CardStyle}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="{l:T Zh='离线激活', En='Offline activation'}" Style="{StaticResource SubtitleTextBlockStyle}" />
+                        <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="{l:T Zh='离线激活不访问 CA，仅使用缓存证书；必须填写 1–1024 字符的原因（不能含 NUL/CR/LF）、勾选显式确认并通过 Windows Hello 再认证。成功/失败都会写入单个 BREAK_GLASS_ACTIVATION 审计事件并等待联网批量上传。', En='Offline activation does not contact the CA and uses only the cached certificate. It requires a 1-1024 character reason (no NUL/CR/LF), explicit confirmation and Windows Hello re-authentication. Success and failure each record a single BREAK_GLASS_ACTIVATION audit event for batch upload when online.'}" />
+                        <TextBox x:Name="ReasonBox" Header="{l:T Zh='激活原因（1–1024，禁止换行）', En='Activation reason (1-1024, no newlines)'}" MaxLength="1024" />
+                        <CheckBox x:Name="ActivateConfirmBox"
+                                  Content="{l:T Zh='我显式确认离线激活该缓存证书', En='I explicitly confirm offline activation of this cached certificate'}" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="ActivateButton" Style="{StaticResource AccentButtonStyle}"
+                                    Content="{l:T Zh='Windows Hello 激活', En='Activate with Windows Hello'}" Click="OnActivate" />
+                            <ProgressRing x:Name="ActivateBusy" IsActive="False" Width="20" Height="20" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</Page>

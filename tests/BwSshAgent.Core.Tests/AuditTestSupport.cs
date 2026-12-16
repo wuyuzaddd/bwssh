@@ -61,6 +61,27 @@ internal static class AuditTestSupport
             Context(), RequestId, ["deploy"], 300, now);
     }
 
+    public static CaAuditEvent BreakGlassSucceededEvent(int minute = 0)
+    {
+        var now = new DateTimeOffset(2026, 12, 15, 6, minute, 0, TimeSpan.Zero);
+        return CaAuditEventFactory.BreakGlassActivationSucceeded(
+            Context(), RequestId, ["deploy"], 86400, "bge-2026-12-15-001",
+            "1844674407370955162", "SHA256:" + new string('A', 43),
+            "Primary CA outage; emergency maintenance access", "WINDOWS_HELLO",
+            now, now.AddSeconds(5));
+    }
+
+    public static CaAuditEvent BreakGlassFailedEvent(int minute = 0, bool reauthenticated = false, string? method = null)
+    {
+        var now = new DateTimeOffset(2026, 12, 15, 6, minute, 0, TimeSpan.Zero);
+        return CaAuditEventFactory.BreakGlassActivationFailed(
+            Context(), RequestId, ["deploy"], 86400, "bge-2026-12-15-001",
+            "1844674407370955162", "SHA256:" + new string('A', 43),
+            "Primary CA outage; emergency maintenance access",
+            reauthenticated, reauthenticated, reauthenticated ? method ?? "WINDOWS_HELLO" : null,
+            "Local re-authentication failed", now, now.AddSeconds(2));
+    }
+
     public static CaIssuedCertificate Certificate() => new()
     {
         Certificate = "ssh-ed25519-cert-v01@openssh.com AAAA",
@@ -205,11 +226,22 @@ internal static class AuditSchema
 
     public static void ValidateNamed(string schemaFile, string rawJson)
     {
-        if (!Schemas.TryGetValue(schemaFile, out var schema))
+        var hash = schemaFile.IndexOf('#');
+        var file = hash < 0 ? schemaFile : schemaFile[..hash];
+        var fragment = hash < 0 ? null : schemaFile[hash..];
+        if (!Schemas.ContainsKey(file))
         {
             throw new InvalidOperationException($"Unknown contract schema {schemaFile}");
         }
-        Validate(schema, JsonNode.Parse(rawJson)!, schemaFile);
+        if (fragment != null)
+        {
+            var wrapper = JsonSchema.FromText(
+                "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$ref\":\"" +
+                BaseUri + file + fragment + "\"}");
+            Validate(wrapper, JsonNode.Parse(rawJson)!, schemaFile);
+            return;
+        }
+        Validate(Schemas[file], JsonNode.Parse(rawJson)!, schemaFile);
     }
 
     public static string Serialize<T>(T value) =>
@@ -228,6 +260,8 @@ internal static class AuditGolden
     private static readonly IReadOnlyList<string> IssuanceFailedFields;
     private static readonly IReadOnlyList<string> RequestCancelledFields;
     private static readonly IReadOnlyList<string> RequestExpiredFields;
+    private static readonly IReadOnlyList<string> BreakGlassSucceededFields;
+    private static readonly IReadOnlyList<string> BreakGlassFailedFields;
 
     static AuditGolden()
     {
@@ -238,6 +272,8 @@ internal static class AuditGolden
         IssuanceFailedFields = ReadFields(doc, "issuance_failed_fields");
         RequestCancelledFields = ReadFields(doc, "request_cancelled_fields");
         RequestExpiredFields = ReadFields(doc, "request_expired_fields");
+        BreakGlassSucceededFields = ReadFields(doc, "break_glass_activation_succeeded_fields");
+        BreakGlassFailedFields = ReadFields(doc, "break_glass_activation_failed_fields");
     }
 
     private static IReadOnlyList<string> ReadFields(JsonDocument doc, string property) =>
@@ -254,14 +290,36 @@ internal static class AuditGolden
         CaAuditEventTypes.IssuanceFailed => IssuanceFailedFields,
         CaAuditEventTypes.RequestCancelled => RequestCancelledFields,
         CaAuditEventTypes.RequestExpired => RequestExpiredFields,
+        CaAuditEventTypes.BreakGlassActivation => BreakGlassFailedFields,
         _ => throw new InvalidOperationException($"No golden field list for client event {eventType}"),
     };
+
+    public static IReadOnlyList<string> BreakGlassSucceededExpected => BreakGlassSucceededFields;
+
+    public static IReadOnlyList<string> BreakGlassFailedExpected => BreakGlassFailedFields;
 
     public static void AssertClientEventFields(CaAuditEvent e)
     {
         var node = JsonNode.Parse(AuditSchema.Serialize(e))!.AsObject();
         var actual = Sorted(node.Select(p => p.Key));
-        var expected = FieldsFor(e.EventType);
+        IReadOnlyList<string> expected;
+        if (e.EventType == CaAuditEventTypes.BreakGlassActivation)
+        {
+            if (e.ActivationResult == CaBreakGlassConstants.ActivationResultSucceeded)
+            {
+                expected = BreakGlassSucceededFields;
+            }
+            else
+            {
+                expected = e.Reauthenticated == true && !string.IsNullOrEmpty(e.ReauthMethod)
+                    ? Sorted(BreakGlassFailedFields.Concat(new[] { "Reauth_Method" }))
+                    : BreakGlassFailedFields;
+            }
+        }
+        else
+        {
+            expected = FieldsFor(e.EventType);
+        }
         Assert.Equal(expected, actual);
         foreach (var forbidden in new[]
                  {

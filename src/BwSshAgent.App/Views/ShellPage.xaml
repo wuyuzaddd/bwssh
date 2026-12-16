@@ -18,6 +18,11 @@
                     <FontIcon Glyph="&#xE7F8;" />
                 </NavigationViewItem.Icon>
             </NavigationViewItem>
+            <NavigationViewItem x:Name="BreakGlassNav" Content="{l:T Zh='BreakGlass 应急', En='BreakGlass'}" Tag="breakglass" Visibility="Collapsed">
+                <NavigationViewItem.Icon>
+                    <FontIcon Glyph="&#xE7BA;" />
+                </NavigationViewItem.Icon>
+            </NavigationViewItem>
             <NavigationViewItem Content="{l:T Zh='审计日志', En='Audit log'}" Tag="audit">
                 <NavigationViewItem.Icon>
                     <FontIcon Glyph="&#xE81C;" />

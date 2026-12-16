@@ -10,7 +10,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 4. 由 SSH agent 把证书交给 `ssh`，并用临时私钥完成认证签名；
 5. 把签发/拒绝/超时等事件写入本地审计发件箱，签名后批量上传 CA。
 
-契约版本：CA API / 审计事件 / 设备生命周期 **v1.4.0**（`ssh-ca-center`）。当前 CA 模式由 Windows 桌面应用提供；macOS 版仍走 Bitwarden。
+契约版本：CA API / 审计事件 / 设备生命周期 **v1.5.0**（`ssh-ca-center`，包含 BreakGlass）。当前 CA 模式由 Windows 桌面应用提供；macOS 版仍走 Bitwarden。
 
 > 范围说明：S9/S10 的自动化端到端测试到 **agent 完成签名** 为止（CI 不启动真实 `sshd`），真实 SSH 登录请按文末的[手动验收](#手动-ssh-验收)执行。
 
@@ -23,6 +23,7 @@ CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
 | `targets.json`（MDM 下发） | SSH 目标 → `Target_UUID` / IP / Principal / 跳板机映射 |
 | `%LOCALAPPDATA%\BwSshAgent\ca\ca-identity.dat` | DPAPI（CurrentUser）保护的身份 blob：mTLS PFX、device token、设备 UUID |
 | `%LOCALAPPDATA%\BwSshAgent\ca\local-grants.dat` | DPAPI（CurrentUser）保护的 LocalGrant 密文（不跨进程保存，锁屏/退出/撤销立即清除） |
+| `%LOCALAPPDATA%\BwSshAgent\ca\break-glass.dat` | DPAPI（CurrentUser）保护的 BreakGlass 专用应急 Ed25519 密钥、缓存证书和元数据（跨重启保留；显式清除/撤销时删除） |
 | `%LOCALAPPDATA%\BwSshAgent\ca\audit-outbox\` | CA 审计发件箱（Windows 上 DPAPI 保护的 JSONL/JSON） |
 | `%LOCALAPPDATA%\BwSshAgent\audit\` | 桌面本地审批/签名审计 JSONL（默认保留 30 天；与 CA 发件箱分开，不上传） |
 
@@ -151,7 +152,7 @@ S10 的审批收件箱/路由、LocalGrant 自动签发与设备生命周期都�
    - 两种格式都是一次性的：读取后立即删除文件/清空环境变量，不落日志、不写入设置。
    - 客户端不支持 token 刷新、撤销或重复使用；401/403 或过期后只能由 MDM 重新下发。
 
-> **客户端 token 字符集约束（契约 v1.4.0 已补充说明）**：注册 token 和 CA 下发的 device token 都会原样放进 HTTP `Authorization: Bearer` 请求头，因此客户端只接受 **可打印 ASCII 可见字符（`0x21`–`0x7E`、32–8192 个码点）**。CA 返回的 `device_token` 若含非 ASCII、空白或控制字符，客户端会在写入身份前拒绝注册（`device_token is malformed`）；`ca-identity.dat` 中已有的畸形 token 也会被当作不支持的记录忽略并要求重新注册。契约已通过 description-only follow-up（wuyuzaddd/ssh-ca-center#107，无版本语义变更）写明该限制。
+> **客户端 token 字符集约束（契约 v1.5.0 沿用 v1.4.0 的说明）**：注册 token 和 CA 下发的 device token 都会原样放进 HTTP `Authorization: Bearer` 请求头，因此客户端只接受 **可打印 ASCII 可见字符（`0x21`–`0x7E`、32–8192 个码点）**。CA 返回的 `device_token` 若含非 ASCII、空白或控制字符，客户端会在写入身份前拒绝注册（`device_token is malformed`）；`ca-identity.dat` 中已有的畸形 token 也会被当作不支持的记录忽略并要求重新注册。契约已通过 description-only follow-up（wuyuzaddd/ssh-ca-center#107，无版本语义变更）写明该限制。
 
 ### 注册 token 生命周期
 
@@ -259,10 +260,10 @@ CA 模式下，仅 `approval_capable=true` 的 GUI 设备在导航栏显示“�
 
 - 路由展示：界面展示 `approver_device_uuid` 与 `approval_fallback_at`。未指定 Approver Device 时显示“默认自己批自己 / 待路由”；指定本机或其他 Approver Device 时显示对应 UUID，不显示“广播”措辞。
 - **15 秒 fallback 窗口**：服务端默认在指定 Approver Device 15 秒未响应后，按策略向同一 Subject 的其他 GUI Client 开放 Approval Fallback（以 `server_time` 校准，按 `approval_fallback_at` 倒计时）。窗口内决定被 CA 以 403 拒绝并显示路由/fallback 明确错误；窗口开放后刷新显示“Approval Fallback 已开放”，同 Subject 的其他 GUI Client 方可审批。是否允许 fallback 及实际窗口由 CA 策略决定，客户端不自行放行。
-- **Single-Device Mode 与双人审批**：强制完全由 CA 执行；客户端不发送也不解析 v1.4.0 不存在的 `required_approvals`/`single_device_mode` 字段，只展示服务端状态与错误。403（路由、fallback 未开放/禁用、跨 Subject、无权限、单设备/双人规则拒绝）和 409（revision 冲突/已被处理/重复审批/单设备或双人冲突）都会显示明确提示；409 会刷新列表/详情后让用户按最新 revision 重新操作。
+- **Single-Device Mode 与双人审批**：强制完全由 CA 执行；客户端不发送也不解析 v1.5.0 不存在的 `required_approvals`/`single_device_mode` 字段，只展示服务端状态与错误。403（路由、fallback 未开放/禁用、跨 Subject、无权限、单设备/双人规则拒绝）和 409（revision 冲突/已被处理/重复审批/单设备或双人冲突）都会显示明确提示；409 会刷新列表/详情后让用户按最新 revision 重新操作。
 - **非 GUI / 无审批能力**：`client_type` 不是 GUI Client 或 `approval_capable=false` 的设备的拉取与决策在发起网络请求前即被拒绝，并显示明确原因；只有 CA 注册结果能赋予审批能力。
 
-### 6.3 设备生命周期、60/30 天提示与事件流（契约 v1.4.0）
+### 6.3 设备生命周期、60/30 天提示与事件流（契约 v1.5.0）
 
 - 设备页通过设备令牌 + mTLS 读取 `GET /v1/devices/{device_uuid}` 与 `GET /v1/devices/{device_uuid}/events`；设备令牌只能查询自身，查询其他设备返回 404。
 - 状态展示：`approval_capable`、`last_seen_at`、`last_approval_at`、`approval_revoked_at`、`revoked_at`/原因、`revision`，以及服务端下发的无审批闲置阈值（默认 **60 天** / 5184000 秒）和无认证活动闲置阈值（默认 **30 天** / 2592000 秒）。v1 没有 heartbeat 写入端点，客户端不能伪造心跳或事件。
@@ -280,6 +281,20 @@ CA 模式下，仅 `approval_capable=true` 的 GUI 设备在导航栏显示“�
 - 锁屏、睡眠/挂起、退出、重启、手动撤销、设备撤权会立即清除授权。解锁/恢复需要重新通过 Windows Hello 再认证；启用自动签发还需显式二次确认勾选 + Windows Hello 再认证；不要求每次签发都再认证。清除或再认证失败后自动签发暂停，不会退回“永久批准”。
 - 启用自动签发且已再认证时，bwssh 使用注册设备的 ECDSA P-256 密钥（SHA-256 上的 ASN.1 DER 签名）对契约规范载荷 `grant_id|device_uuid|process_identity|target_uuid|principal|public_key_fingerprint_sha256|issued_at|expires_at`（UTC RFC3339Nano 时间戳）签名，并在 `POST /v1/certificates` 中携带 `local_grant`。不存在人工 `auto_sign` 响应字段；可观察结果是 `ISSUED` 或 Problem/签发失败原因。
 - CA 审计字段（仅由 CA 写入并可在 CA 审计中观察）：验证通过时写 `APPROVAL_GRANTED`，带 `Approval_Method=LOCAL_GRANT`、`Approval_Device_UUID`/请求 Subject、`ApprovedAt`、`Auto_Sign=true`、`Grant_ID`、`Grant_Type=LOCAL_GRANT`、`Local_Grant_Status=VERIFIED`，并省略仅用于人工审批的 `Approval_Assertion_Verified`/`Approval_Authenticated_At`；验证失败时写 `ISSUANCE_FAILED`，带 `Grant_ID`、`Grant_Type=LOCAL_GRANT`、`Local_Grant_Status=REJECTED:<REASON>`，且 `Auto_Sign` 不能为 `true`。CA 是审批/授权审计的唯一事实源；bwssh 不产生、不上传 `LOCAL_GRANT` / `AUTO_SIGN` 审批审计事件，也不离线签发。
+
+### 6.4 BreakGlass 应急缓存与离线激活（契约 v1.5.0）
+
+Windows 应用导航栏的“BreakGlass 应急”页提供状态、申请/手动续期、授权刷新、再认证、离线激活和清除操作。BreakGlass 使用**预签发缓存证书**作为 v1 唯一的离线能力；**不得离线签发新证书，也不能绕过证书或 entitlement 过期窗口**。v1.5/v1 不包含 Emergency CA（无任何端点），仅作为 v1.1 可选后续（单独契约/tag，离线 HSM/智能卡 + Shamir k-of-n + 双人物理授权、TTL ≤15 分钟），不在本版本启用。
+
+- **专用应急密钥与受保护缓存**：使用独立的 Ed25519 应急密钥（不复用设备 mTLS 密钥、每日临时密钥或 LocalGrant 密钥），与缓存证书/元数据一起存放在 `ca\break-glass.dat` 单个 DPAPI（CurrentUser）保护的密文中；文件/目录采用仅当前用户权限，不写明文私钥/证书，不进入日志、模型或 UI（UI 仅展示状态/序列号/有效期/指纹等元数据）。元数据包含 entitlement snapshot/status/窗口、target/principal、原 `request_id`、serial、certificate、fingerprint、`valid_after`/`valid_before`、`last_renewal_at`、`last_reauth_at`。写入使用临时文件 + 加密/权限校验后原子替换；替换失败保留旧缓存。
+- **首次签发 / 手动续期**：必须显式确认并通过新鲜的本地再认证（Windows Hello，证明时间 ≤5 分钟）；对 `GET /v1/break-glass/entitlements/{id}`（deviceToken + mTLS）刷新状态后，调用 `POST /v1/certificates`，请求体携带 `certificate_purpose=BREAK_GLASS_CACHE`、`break_glass_entitlement_id`、专用应急公钥、`ttl_seconds`（客户端默认 86400，300–604800）、真实设备/Subject/Initiator/Target/App_Context 审计上下文和 `client.component=bwssh`（不使用 LocalGrant）。轮询 `GET /v1/certificates/{request_id}` 至 `ISSUED`，校验响应 `break_glass_entitlement_id`、serial、有效期、指纹、公钥、Principal 和 entitlement 窗口后原子保存。失败保留旧缓存；成功更新 `last_reauth_at`/`last_renewal_at`。
+- **6 小时自动续期**：缓存存在且 CA 可达、应用未锁定/挂起、`last_reauth_at` 小于 24 小时且 entitlement 仍为 `ACTIVE` 时，每 6 小时用新的 `POST /v1/certificates` 请求续期；自动续期不需要用户确认或再次弹出 Windows Hello。失败保留旧缓存并采用有界退避（5 分钟起、指数增长、上限 1 小时），不崩溃、不删除旧缓存。没有独立续期端点，也不发送 `replaces_request_id`。
+- **24 小时再认证门槛**：`last_reauth_at` 与缓存元数据一起受保护持久化跨重启；达到/超过 24 小时时自动续期暂停并要求再认证（`RequiresReauth`）。锁屏/注销/挂起清除内存认证状态并暂停自动续期，但保留受保护缓存元数据；解锁/恢复后仍需重新认证或成功执行一次需再认证的操作才会恢复自动续期。`Reauth_Method` 使用真实本地认证方法（`WINDOWS_HELLO` 等），绝不使用 `LOCAL_GRANT`。
+- **Entitlement / 设备撤销**：在线刷新 `GET /v1/break-glass/entitlements/{id}` 发现 `REVOKED`/`EXPIRED` 时停止续期；`REVOKED` 还会立即清除可执行缓存（删除应急私钥/缓存证书并清除 agent 条目，保留必要的非可执行元数据以便如实记录离线激活失败事件）；`EXPIRED` 停止续期，已有证书按 `not_after` 自然失效。设备撤销（设备状态刷新中 `revoked_at` 非空，沿用 `clear_break_glass_cache` 语义）和手动“清除”都会彻底删除应急密钥、缓存文件和 agent 条目。entitlement 撤销后的未过期缓存证书序列号由 CA 加入 KRL。
+- **离线激活（服务级编排）**：UI 只提交原因、显式确认和请求，不能伪造 `Reauthenticated=true`；Core `BreakGlassService` 负责校验原因（1–1024 字符，禁止 NUL/CR/LF；非法只返回稳定错误，不产生非法事件）、检查缓存元数据是否存在（不存在/已清除返回稳定错误且不写事件）、校验显式确认并在服务内执行 Windows Hello 本地再认证（新鲜 ≤5 分钟）。失败路径（确认拒绝、再认证失败/取消、缓存元数据存在但缓存过期/未生效、最后已知 entitlement 过期/撤销/未生效、安装/持久化失败）也记录单个 `FAILED` 事件，如实填写 `Reauthenticated`/`Explicit_Confirmed`，`Reauthenticated=true` 时必须携带非 `LOCAL_GRANT` 的 `Reauth_Method`，不携带 `Certificate_Serial`，并填写安全可读的 `Failure_Reason`（不泄漏 token/私钥）。成功时校验证书有效期/entitlement 窗口/最后已知状态，将缓存应急密钥与证书装入 agent（可用于 SSH 签名）并记录单个 `SUCCEEDED` 事件。离线激活不访问 CA，不签发新证书。
+- **激活审计与时间链**：单个 `EventType=BREAK_GLASS_ACTIVATION` 事件写入现有 `CaAuditPipeline` 发件箱并随批次由注册设备密钥签名上传（无逐事件签名，不产生 approval/grant 事件）。`EventTime` 为激活/失败发生时间（允许历史时间），`RecordedAt` 为本地写入时间，batch `sent_at` 为补传时间，满足 `EventTime <= RecordedAt <= sent_at`；恢复联网后补传，重放由 `event_id`/`batch_id` 幂等处理。字段遵循 v1.5.0 schema：`Request_Origin=BREAK_GLASS`、`Certificate_Purpose=BREAK_GLASS_CACHE`、`Activation_Mode=OFFLINE`、`Break_Glass_Entitlement_ID`、`Cached_Certificate_Serial`、`PublicKey_Fingerprint_SHA256`、`Activation_Reason`、`Failure_Reason`（仅 FAILED）等；`RequestID` 为原缓存请求 ID。客户端不会写入审批/grant 事件。
+
+> **联调边界**：本票自动化测试使用 mock CA 覆盖 BreakGlass 全部客户端行为；真实 CA 联调（T139）属于显式 manual gate，不在本票自动测试中声称完成。Emergency CA 不在 v1/v1.5 提供任何端点。
 
 ## 8. 故障排查
 
@@ -301,6 +316,8 @@ CA 模式下，仅 `approval_capable=true` 的 GUI 设备在导航栏显示“�
 | 设备页显示撤销/接近闲置阈值 | 服务端 60 天无审批或 30 天无认证活动阈值、管理员撤销 `approval_capable` 或设备 | 重新指定审批设备并刷新状态；事件流只读，不能由客户端写入心跳 |
 | LocalGrant 被 CA 拒绝（`REJECTED:<REASON>`） | CA 验签/scope/有效期/策略拒绝；本地仍失败关闭且不安装证书 | 查看 CA 审计 `ISSUANCE_FAILED` 的 `Local_Grant_Status` 与原因；修正时钟/授权或让 CA 管理员处理 |
 | 证书被拒绝/过期 | CA 审批未通过、策略拒绝、超过申请截止 | 查看应用状态与 CA 审计；`DENIED` / `EXPIRED` 不会安装证书，重试会重新申请 |
+| BreakGlass 自动续期暂停/失败 | 超过 24 小时未再认证、锁定/挂起、entitlement `EXPIRED`/`REVOKED`、CA 暂时不可用或续期失败退避 | 在 BreakGlass 页重新 Windows Hello 再认证或刷新授权状态；失败会保留旧缓存，撤销/过期时按提示处理 |
+| 离线激活失败 | 原因为空/非法、未勾选确认、Windows Hello 失败或取消、缓存/证书/授权已过期或撤销、无缓存元数据 | 查看 BreakGlass 页状态和错误；有效原因 + 缓存元数据存在时会记录 FAILED 审计事件，非法原因/无元数据不写事件 |
 | 锁屏后签名失败 | 主动锁定销毁临时密钥 | 解锁后重新连接；CA 模式不会缓存私钥 |
 
 诊断建议：
@@ -315,6 +332,7 @@ CA 模式下，仅 `approval_capable=true` 的 GUI 设备在导航栏显示“�
 - **没有 TOFU**：TLS 只信任 MDM 固定的 bundle，且 bundle 由 SHA-256 固定；主机名不匹配立即失败。
 - **临时私钥不落盘**：Ed25519 私钥只在进程内存中；锁定、过期、退出时清零/销毁；不会写入日志、审计、证书或缓存。
 - **设备私钥受 DPAPI 保护**：mTLS PFX、device token、设备 UUID 一起存放在 `ca-identity.dat`，只有当前 Windows 用户可解密；文件本身是密文，不包含 PEM/JSON 明文。approver JWT、临时私钥、LocalGrant token/私钥不会以明文落盘或写入日志。
+- **BreakGlass 应急密钥/缓存受 DPAPI 保护**：`ca\break-glass.dat` 为单个密文 blob，只有当前 Windows 用户可解密；专用 Ed25519 应急私钥和缓存证书绝不明文落盘、不写入日志/UI/模型，不与会话 mTLS、每日临时密钥或 LocalGrant 复用。清除、设备撤销或 entitlement 撤销会清除可执行密钥/缓存/agent 条目；离线激活必须本地再认证与显式确认，不能离线签发或绕过过期窗口。
 - **LocalGrant 存储受 DPAPI 保护并绑定进程**：`ca\local-grants.dat` 为密文，锁屏/退出/撤销即清除，重启后丢弃；授权绑定到精确的设备/进程/目标/Principal/公钥指纹。永久批准 ≠ 永久证书。
 - **审批与授权审计只来自 CA**：客户端不产生重复或伪造的 `APPROVAL_*` / LocalGrant / auto-sign 事件；仅上传自身请求/签发/终态事件，并保留在本地 7 天/5000 条/4 MiB 发件箱中（与本地桌面 30 天审计日志分开）。
 - **证书最小化**：短时（默认 5 分钟）、仅目标 Principal；不含设备 UUID；不能用于其他目标（CA 侧策略 + TTL）。
@@ -333,8 +351,9 @@ CA 模式下，仅 `approval_capable=true` 的 GUI 设备在导航栏显示“�
 - 路由/15 秒 Approval Fallback、Single-Device 403/409 错误、非 GUI 与 `approval_capable=false` 拒绝；
 - LocalGrant 命中/不命中（scope/新公钥指纹）、锁屏清除、解锁后再认证、CA 审计字段 `Grant_*`/`Auto_Sign`/`Local_Grant_Status`（含 `REJECTED:<REASON>`）由 mock CA 独立产生并校验；客户端上传的审计无审批/grant 事件、无重复事件 ID、无伪造字段；
 - 设备状态/事件分页、60/30 天阈值与接近/到期/撤销提示；
+- BreakGlass 专用应急密钥与受保护缓存（权限/无明文/替换失败保留旧缓存/清除彻底）、首次签发与手动续期请求体/轮询校验、6 小时自动续期失败退避、24 小时再认证门槛与跨重启持久化、entitlement/设备撤销清理、离线激活成功/失败单事件与完整字段 golden、`EventTime <= RecordedAt <= sent_at` 批次签名上传、重放幂等与无逐事件签名；
 - 审计保留：断言本地桌面审计日志 30 天，同时断言 CA outbox 默认 7 天 / 5000 事件 / 4 MiB 上限和丢弃最旧行为；
-- mock CA 用**注册时的公钥**独立验证审计签名与 RFC 8785 规范字节，并校验 JSON Schema（契约 v1.4.0 全套 schema 副本）；实际客户端发出的 `AuditEvent` 还须通过共享的 Windows/Linux `golden/client-audit-fields.json` 字段夹具与 golden 审计样例校验，且不得含 `APPROVAL_*` 或 `Grant_*`/`Auto_Sign` 审批/grant 审计字段（CA 为唯一事实源）；
+- mock CA 用**注册时的公钥**独立验证审计签名与 RFC 8785 规范字节，并校验 JSON Schema（契约 v1.5.0 全套 schema 副本）；实际客户端发出的 `AuditEvent` 还须通过共享的 Windows/Linux `golden/client-audit-fields.json` 字段夹具与 golden 审计样例校验，且不得含 `APPROVAL_*` 或 `Grant_*`/`Auto_Sign` 审批/grant 审计字段（CA 为唯一事实源）；
 - 用真实 `ssh-keygen -s` 签发证书、`ssh-keygen -L` 检查类型/Principal/有效期/Key ID；
 - 断言证书与 agent identity 的 Principal/Key ID/Comment 不含设备 UUID；
 - 扫描客户端数据目录、LocalGrant 存储与日志：无临时私钥、无证书 blob、无 device token/token 明文、无私有材料，身份/授权文件为 DPAPI/不透明密文；
