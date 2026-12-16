@@ -131,12 +131,12 @@ public sealed class T130LocalGrantRegressionTests
         var token = TestContext.Current.CancellationToken;
 
         var enableTask = vm.EnableAutoSignAsync(20, confirmed: true, reenable: false, token);
-        Assert.True(enableEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(enableEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         var pollTask = vm.PollStatusAsync(token);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
 
         releaseEnable.Set();
-        Assert.True(sink.Entered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(sink.Entered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         releasePoll.Set();
         Assert.True(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), token));
 
@@ -160,4 +160,49 @@ public sealed class T130LocalGrantRegressionTests
         release.Wait(TimeSpan.FromSeconds(5));
         return response();
     }
+
+    [Fact]
+    public async Task Fresh_localgrant_rpc_failure_returns_false()
+    {
+        await using var daemon = new FakeDaemon((method, _) => FakeReply.Error(-32601, "daemon down: " + method));
+        var vm = new LocalGrantViewModel(
+            Client(daemon),
+            new FakePasswordPrompt(),
+            new RecordingNotificationSink(),
+            () => DateTimeOffset.Parse("2026-12-15T08:00:05Z"),
+            InlineUiDispatcher.Instance);
+        var token = TestContext.Current.CancellationToken;
+
+        Assert.False(await vm.RefreshAsync(token));
+        Assert.False(await vm.PollStatusAsync(token));
+        Assert.Equal("Error", vm.StateText);
+        Assert.NotEqual("", vm.ErrorText);
+    }
+
+    [Fact]
+    public async Task Stale_localgrant_status_failure_returns_false_without_error_state()
+    {
+        using var pollEntered = new ManualResetEventSlim(false);
+        using var releasePoll = new ManualResetEventSlim(false);
+        await using var daemon = new FakeDaemon((method, _) => method switch
+        {
+            "localgrant.status" => RunBlocked(pollEntered, releasePoll, () => FakeReply.Error(-32601, "daemon down")),
+            _ => FakeReply.Error(-32601, "unknown " + method),
+        });
+        var vm = new LocalGrantViewModel(
+            Client(daemon),
+            new FakePasswordPrompt(),
+            new RecordingNotificationSink(),
+            () => DateTimeOffset.Parse("2026-12-15T08:00:05Z"),
+            InlineUiDispatcher.Instance);
+        var token = TestContext.Current.CancellationToken;
+
+        var pollTask = vm.PollStatusAsync(token);
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), token));
+        vm.SetDeviceRevocationHint(revoked: true, approvalRevoked: false, reason: "lost device");
+        releasePoll.Set();
+        Assert.False(await pollTask.WaitAsync(TimeSpan.FromSeconds(3), token));
+        Assert.DoesNotContain("daemon down", vm.ErrorText);
+    }
+
 }

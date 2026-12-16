@@ -363,9 +363,9 @@ public sealed class LocalGrantViewModelTests
         var token = TestContext.Current.CancellationToken;
 
         var enableTask = vm.EnableAutoSignAsync(20, confirmed: true, reenable: false, token);
-        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         var pollTask = vm.PollStatusAsync(token);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
 
         releaseAuth.Set();
         Assert.True(await enableTask.WaitAsync(TimeSpan.FromSeconds(3), token));
@@ -434,9 +434,9 @@ public sealed class LocalGrantViewModelTests
         var token = TestContext.Current.CancellationToken;
 
         var reauthTask = vm.ReauthenticateAsync("unlock", token);
-        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(authEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         var pollTask = vm.PollStatusAsync(token);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
 
         releaseAuth.Set();
         Assert.True(await reauthTask.WaitAsync(TimeSpan.FromSeconds(3), token));
@@ -497,9 +497,9 @@ public sealed class LocalGrantViewModelTests
         Assert.Single(vm.Grants);
 
         var clearTask = vm.ClearAsync(disableAutoSign: true, token);
-        Assert.True(clearEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(clearEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         var pollTask = vm.PollStatusAsync(token);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
 
         releaseClear.Set();
         Assert.True(await clearTask.WaitAsync(TimeSpan.FromSeconds(3), token));
@@ -556,7 +556,7 @@ public sealed class LocalGrantViewModelTests
         var token = TestContext.Current.CancellationToken;
 
         var pollTask = vm.PollStatusAsync(token);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         Assert.True(await vm.RefreshAsync(token));
         Assert.False(vm.AutoSignEnabled);
         Assert.Contains("Device or approval-capability revocation", vm.ClearReasonHintText);
@@ -609,10 +609,10 @@ public sealed class LocalGrantViewModelTests
         var token = TestContext.Current.CancellationToken;
 
         var pollTask = vm.PollStatusAsync(token);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         Assert.True(vm.IsLoading);
         var refreshTask = vm.RefreshAsync(token);
-        Assert.True(refreshEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(refreshEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         Assert.True(vm.IsLoading);
 
         releasePoll.Set();
@@ -646,7 +646,7 @@ public sealed class LocalGrantViewModelTests
         var token = TestContext.Current.CancellationToken;
 
         var pollTask = vm.PollStatusAsync(token);
-        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3)));
+        Assert.True(pollEntered.Wait(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken));
         vm.SetDeviceRevocationHint(revoked: true, approvalRevoked: false, reason: "lost device");
         Assert.Contains("Device revoked", vm.DeviceInvalidationHintText);
         Assert.Contains("lost device", vm.DeviceInvalidationHintText);

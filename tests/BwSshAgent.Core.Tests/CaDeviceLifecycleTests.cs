@@ -301,7 +301,8 @@ public class CaDeviceLifecycleTests
         Assert.False(revoked.ApprovalEnabled);
         Assert.True(revoked.DeviceRevoked);
         var revokedReason = CaDeviceLifecycleCopy.ApprovalDisabledReason(revoked, deviceRevoked);
-        Assert.Contains("lost laptop", revokedReason!);
+        Assert.NotNull(revokedReason);
+        Assert.Contains("lost laptop", revokedReason);
         Assert.True(revokedReason.Contains("重新指定审批设备", StringComparison.Ordinal) ||
                     revokedReason.Contains("re-designate", StringComparison.OrdinalIgnoreCase), revokedReason);
     }
@@ -401,10 +402,10 @@ public class CaDeviceLifecycleTests
         Assert.Equal("page-2", page.NextCursor);
         Assert.True(fixture.Service.HasMoreEvents);
         var requests = fixture.Handler.Requests;
-        Assert.Equal(1, requests.Count);
-        Assert.Contains($"/v1/devices/{fixture.Identity.DeviceUuid}/events", requests[0].PathAndQuery);
-        Assert.Contains("limit=50", requests[0].PathAndQuery);
-        Assert.Equal($"Bearer {fixture.Identity.DeviceToken}", requests[0].Headers["Authorization"]);
+        var request = Assert.Single(requests);
+        Assert.Contains($"/v1/devices/{fixture.Identity.DeviceUuid}/events", request.PathAndQuery);
+        Assert.Contains("limit=50", request.PathAndQuery);
+        Assert.Equal($"Bearer {fixture.Identity.DeviceToken}", request.Headers["Authorization"]);
 
         var more = await fixture.Service.LoadMoreEventsAsync(TestContext.Current.CancellationToken);
         Assert.NotNull(more);
@@ -637,7 +638,7 @@ public class CaDeviceLifecycleTests
         {
             using var fixture = CreateFixture(withLocalGrants: true);
             var grants = fixture.LocalGrants!;
-            await grants.EnableAutoSignAsync(confirmed: true, 15);
+            await grants.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
             var scope = new LocalGrantScope(
                 fixture.Identity.DeviceUuid,
                 @"C:\Program Files\App\app.exe|7|133800000000000000",
@@ -698,7 +699,7 @@ public class CaDeviceLifecycleTests
     {
         using var fixture = CreateFixture(withLocalGrants: true);
         var grants = fixture.LocalGrants!;
-        await grants.EnableAutoSignAsync(confirmed: true, 15);
+        await grants.EnableAutoSignAsync(confirmed: true, 15, TestContext.Current.CancellationToken);
         var scope = new LocalGrantScope(
             fixture.Identity.DeviceUuid,
             @"C:\Program Files\App\app.exe|7|133800000000000000",

@@ -303,7 +303,7 @@ public class CaApprovalTests
         Assert.Equal(fixture.Identity.Hostname, body["approver"]!["hostname"]!.GetValue<string>());
         Assert.Equal("10.10.20.15", body["approver"]!["ip"]!.GetValue<string>());
         Assert.Equal(Now, body["approver"]!["authenticated_at"]!.GetValue<DateTimeOffset>());
-        Assert.Equal(true, body["remembered_authorization"]!["enabled"]!.GetValue<bool>());
+        Assert.True(body["remembered_authorization"]!["enabled"]!.GetValue<bool>());
         Assert.Equal("APP_AND_TARGET", body["remembered_authorization"]!["scope"]!.GetValue<string>());
         Assert.NotEqual("LOCAL_GRANT", body["approver"]!["auth_method"]!.GetValue<string>());
 

@@ -1,8 +1,10 @@
+using System.Runtime.Versioning;
 using System.Text.Json;
 using BwSshAgent.Linux.Rpc;
 
 namespace BwSshAgent.Linux.Tests;
 
+[SupportedOSPlatform("linux")]
 public sealed class XdgVectorsTests
 {
     [Fact]

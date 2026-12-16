@@ -112,7 +112,7 @@ public sealed class MainWindowPollerTests
         await WaitUntilAsync(() => daemon.Requests.Count(r => r.Method == "device.status") >= 2);
         Assert.True(poller.IsActive);
 
-        await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         var countAtClose = daemon.Requests.Count;
         await Task.Delay(120, TestContext.Current.CancellationToken);
 
@@ -130,7 +130,7 @@ public sealed class MainWindowPollerTests
 
         poller.Start();
         await WaitUntilAsync(() => daemon.Requests.Count >= 1);
-        await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(3));
+        await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(3), TestContext.Current.CancellationToken);
         var countAtClose = daemon.Requests.Count;
         await Task.Delay(100, TestContext.Current.CancellationToken);
 
@@ -193,7 +193,7 @@ public sealed class MainWindowPollerTests
             utcNow: () => clock);
 
         poller.Start();
-        await poller.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        await poller.Completion.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
         Assert.Equal(6, statusCalls);
         Assert.Equal(6, statusTimes.Count);
@@ -260,7 +260,7 @@ public sealed class MainWindowPollerTests
         }
         finally
         {
-            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         }
     }
 
@@ -297,7 +297,7 @@ public sealed class MainWindowPollerTests
         }
         finally
         {
-            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         }
     }
 
@@ -338,7 +338,7 @@ public sealed class MainWindowPollerTests
             utcNow: () => clock);
 
         poller.Start();
-        await poller.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        await poller.Completion.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
         Assert.Single(vm.Approval.Approvals);
         Assert.True(pendingCalls >= 2);
@@ -383,7 +383,7 @@ public sealed class MainWindowPollerTests
         }
         finally
         {
-            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         }
     }
     [Fact]
@@ -421,7 +421,7 @@ public sealed class MainWindowPollerTests
             utcNow: () => clock);
 
         poller.Start();
-        await poller.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        await poller.Completion.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
 
         Assert.Equal(1, daemonStatusCalls);
         Assert.Contains(daemon.Requests, r => r.Method == "device.status");
@@ -459,7 +459,7 @@ public sealed class MainWindowPollerTests
         }
         finally
         {
-            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            await poller.CloseAsync().WaitAsync(TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
         }
     }
 
