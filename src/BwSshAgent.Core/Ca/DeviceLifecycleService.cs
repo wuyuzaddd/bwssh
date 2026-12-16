@@ -1,7 +1,7 @@
 namespace BwSshAgent.Core.Ca;
 
 /// <summary>
-/// Reads the enrolled device's v1.4.0 lifecycle status and immutable event stream with its device
+/// Reads the enrolled device's contract v1.5.0 lifecycle status and immutable event stream with its device
 /// token + mTLS. It never writes heartbeat/status/events: v1 has no heartbeat endpoint and the
 /// lifecycle stream is read-only for the client.
 /// </summary>
@@ -91,7 +91,10 @@ public sealed class CaDeviceLifecycleService
                 {
                     try
                     {
-                        _breakGlass?.OnDeviceRevoked();
+                        if (_breakGlass != null)
+                        {
+                            await _breakGlass.OnDeviceRevokedAsync(ct).ConfigureAwait(false);
+                        }
                     }
                     catch (Exception ex)
                     {

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using BwSshAgent.Core.Ssh;
 using Org.BouncyCastle.Crypto.Parameters;
 
@@ -11,7 +12,7 @@ namespace BwSshAgent.Core.Ca;
 /// the offline activation orchestration with single BREAK_GLASS_ACTIVATION audit events.
 /// Offline activation never contacts the CA; only the existing protected cache is used.
 /// </summary>
-public sealed class BreakGlassService : IDisposable
+public sealed class BreakGlassService : IBreakGlassService, IDisposable
 {
     private readonly BreakGlassStore _store;
     private readonly Func<CaDeviceIdentity?> _identityLoader;
@@ -28,10 +29,14 @@ public sealed class BreakGlassService : IDisposable
     private readonly Lock _stateLock = new();
     private BreakGlassCacheRecord? _record;
     private int _clearEpoch;
+    private int _pauseGeneration;
     private bool _suspended;
     private bool _disposed;
     private string? _lastError;
     private string? _lastClearReason;
+
+    /// <summary>Bounded wait for ClearAsync to acquire the operation gate; testable.</summary>
+    internal TimeSpan ClearWaitTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
     public BreakGlassService(
         BreakGlassStore store,
@@ -180,14 +185,15 @@ public sealed class BreakGlassService : IDisposable
                 "confirmation_required");
         }
 
+        var waitEpoch = CaptureEpochBeforeWait();
         await _operationGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ThrowIfDisposed();
-            int epoch;
+            var epoch = VerifyWaitEpoch(waitEpoch);
+            int pauseGeneration;
             lock (_stateLock)
             {
-                epoch = _clearEpoch;
+                pauseGeneration = _pauseGeneration;
             }
             var identity = RequireIdentity();
             var target = ResolveTarget(request.TargetHost);
@@ -196,8 +202,10 @@ public sealed class BreakGlassService : IDisposable
 
             var proof = await ReauthenticateOrThrowAsync(BreakGlassReauthPurposes.RequestCache, ct)
                 .ConfigureAwait(false);
+            EnsureEpochCurrent(epoch);
             var entitlement = await FetchEntitlementAsync(identity, request.EntitlementId, ct)
                 .ConfigureAwait(false);
+            EnsureEpochCurrent(epoch);
             ValidateEntitlementForRequest(entitlement, identity, target);
 
             using var key = LoadOrCreateEmergencyKey();
@@ -209,6 +217,7 @@ public sealed class BreakGlassService : IDisposable
                 request.TtlSeconds,
                 audit,
                 ct).ConfigureAwait(false);
+            EnsureEpochCurrent(epoch);
             var now = _time.GetUtcNow().ToUniversalTime();
             var parsed = ValidateIssuedCache(issued.Issued, key, request.EntitlementId, [principal], entitlement, now);
             var record = BuildRecord(
@@ -227,7 +236,10 @@ public sealed class BreakGlassService : IDisposable
             SaveAndSwap(record, epoch);
             lock (_stateLock)
             {
-                _suspended = false;
+                if (_pauseGeneration == pauseGeneration)
+                {
+                    _suspended = false;
+                }
                 _lastError = null;
             }
             RaiseChanged();
@@ -254,16 +266,17 @@ public sealed class BreakGlassService : IDisposable
     /// <summary>Re-authenticates locally and refreshes last_reauth_at, resuming auto-renewal.</summary>
     public async Task<DateTimeOffset> ReauthenticateAsync(CancellationToken ct = default)
     {
+        var waitEpoch = CaptureEpochBeforeWait();
         await _operationGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ThrowIfDisposed();
-            int epoch;
+            var epoch = VerifyWaitEpoch(waitEpoch);
             BreakGlassCacheRecord? record;
+            int pauseGeneration;
             lock (_stateLock)
             {
-                epoch = _clearEpoch;
                 record = _record;
+                pauseGeneration = _pauseGeneration;
             }
             if (record == null || !record.HasMetadata)
             {
@@ -272,17 +285,25 @@ public sealed class BreakGlassService : IDisposable
             }
             var proof = await ReauthenticateOrThrowAsync(BreakGlassReauthPurposes.Reauthenticate, ct)
                 .ConfigureAwait(false);
+            EnsureEpochCurrent(epoch);
             var updated = record with { LastReauthAt = proof.AuthenticatedAt };
             SaveAndSwap(updated, epoch);
             lock (_stateLock)
             {
-                _suspended = false;
+                if (_pauseGeneration == pauseGeneration)
+                {
+                    _suspended = false;
+                }
                 _lastError = null;
             }
             RaiseChanged();
             return proof.AuthenticatedAt;
         }
         catch (CaBreakGlassException)
+        {
+            throw;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
         }
@@ -303,19 +324,18 @@ public sealed class BreakGlassService : IDisposable
     /// </summary>
     public async Task<BreakGlassRenewalResult> RenewIfDueAsync(CancellationToken ct = default)
     {
+        var waitEpoch = CaptureEpochBeforeWait();
         if (!_operationGate.Wait(0, ct))
         {
             return new BreakGlassRenewalResult(false, false, "busy", null);
         }
         try
         {
-            ThrowIfDisposed();
-            int epoch;
+            var epoch = VerifyWaitEpoch(waitEpoch);
             BreakGlassCacheRecord? record;
             bool suspended;
             lock (_stateLock)
             {
-                epoch = _clearEpoch;
                 record = _record;
                 suspended = _suspended;
             }
@@ -377,6 +397,7 @@ public sealed class BreakGlassService : IDisposable
             {
                 entitlement = await FetchEntitlementAsync(identity, record.EntitlementId!, ct)
                     .ConfigureAwait(false);
+                EnsureEpochCurrent(epoch);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -466,6 +487,7 @@ public sealed class BreakGlassService : IDisposable
                     record.TtlSeconds,
                     audit,
                     ct).ConfigureAwait(false);
+                EnsureEpochCurrent(epoch);
                 var nowAfter = _time.GetUtcNow().ToUniversalTime();
                 var parsed = ValidateIssuedCache(
                     issued.Issued, key, record.EntitlementId!, principals, entitlement, nowAfter);
@@ -523,15 +545,14 @@ public sealed class BreakGlassService : IDisposable
     /// </summary>
     public async Task<BreakGlassStatus> RefreshEntitlementAsync(CancellationToken ct = default)
     {
+        var waitEpoch = CaptureEpochBeforeWait();
         await _operationGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ThrowIfDisposed();
-            int epoch;
+            var epoch = VerifyWaitEpoch(waitEpoch);
             BreakGlassCacheRecord? record;
             lock (_stateLock)
             {
-                epoch = _clearEpoch;
                 record = _record;
             }
             if (record == null || !record.HasMetadata)
@@ -542,6 +563,7 @@ public sealed class BreakGlassService : IDisposable
             var identity = RequireIdentity();
             var entitlement = await FetchEntitlementAsync(identity, record.EntitlementId!, ct)
                 .ConfigureAwait(false);
+            EnsureEpochCurrent(epoch);
             if (!string.Equals(entitlement.SubjectUuid, identity.SubjectUuid, StringComparison.OrdinalIgnoreCase))
             {
                 throw new CaBreakGlassException(
@@ -576,6 +598,10 @@ public sealed class BreakGlassService : IDisposable
         {
             throw;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (CaException ex)
         {
             throw CaBreakGlassErrors.FromCaException(ex);
@@ -604,18 +630,19 @@ public sealed class BreakGlassService : IDisposable
                 "Activation reason must be 1-1024 characters without NUL/CR/LF.",
                 "invalid_reason");
         }
+        var waitEpoch = CaptureEpochBeforeWait();
         await _operationGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            ThrowIfDisposed();
-            int epoch;
+            var epoch = VerifyWaitEpoch(waitEpoch);
             BreakGlassCacheRecord? record;
             DateTimeOffset eventTime;
+            int pauseGeneration;
             lock (_stateLock)
             {
-                epoch = _clearEpoch;
                 record = _record;
                 eventTime = _time.GetUtcNow().ToUniversalTime();
+                pauseGeneration = _pauseGeneration;
             }
             if (!HasActivationMetadata(record))
             {
@@ -633,6 +660,7 @@ public sealed class BreakGlassService : IDisposable
 
             var (proof, reauthFailure, cancelled) = await TryReauthenticateAsync(
                 BreakGlassReauthPurposes.OfflineActivation, ct).ConfigureAwait(false);
+            EnsureEpochCurrent(epoch);
             if (proof == null)
             {
                 return await RecordActivationFailureAsync(
@@ -665,6 +693,7 @@ public sealed class BreakGlassService : IDisposable
                 }
 
                 var updated = record! with { LastReauthAt = proof.AuthenticatedAt };
+                EnsureEpochCurrent(epoch);
                 try
                 {
                     SaveAndSwap(updated, epoch);
@@ -679,6 +708,7 @@ public sealed class BreakGlassService : IDisposable
                         eventTime, "persist_failed").ConfigureAwait(false);
                 }
 
+                EnsureEpochCurrent(epoch);
                 BreakGlassInstalledIdentity? installed = null;
                 try
                 {
@@ -706,6 +736,7 @@ public sealed class BreakGlassService : IDisposable
                         eventTime, "install_failed").ConfigureAwait(false);
                 }
 
+                EnsureEpochCurrent(epoch);
                 var recordedAt = _time.GetUtcNow().ToUniversalTime();
                 if (recordedAt < eventTime)
                 {
@@ -718,7 +749,7 @@ public sealed class BreakGlassService : IDisposable
                     record.TtlSeconds,
                     record.EntitlementId!,
                     record.CachedCertificateSerial!,
-                    record.CertificateFingerprintSha256!,
+                    record.PublicKeyFingerprintSha256!,
                     reason,
                     proof.Method,
                     eventTime,
@@ -746,7 +777,10 @@ public sealed class BreakGlassService : IDisposable
                 FlushAuditSoon();
                 lock (_stateLock)
                 {
-                    _suspended = false;
+                    if (_pauseGeneration == pauseGeneration)
+                    {
+                        _suspended = false;
+                    }
                     _lastError = null;
                 }
                 RaiseChanged();
@@ -775,11 +809,23 @@ public sealed class BreakGlassService : IDisposable
         }
     }
 
-    /// <summary>Manual clear: wipes the emergency key, cache metadata/file and installed agent entry.</summary>
-    public void Clear() => ClearInternal("manual_clear");
+    /// <summary>
+    /// Manual clear: awaits the async operation gate (cancellable, bounded by ClearWaitTimeout),
+    /// serializes with request/renew/activation save+install, bumps the clear epoch and removes the
+    /// emergency key, cache metadata/file and installed agent entry while holding the gate.
+    /// </summary>
+    public async Task<BreakGlassStatus> ClearAsync(CancellationToken ct = default) =>
+        await ClearCoreAsync("manual_clear", ct).ConfigureAwait(false);
 
-    /// <summary>Device revocation / clear_break_glass_cache path: same full clear.</summary>
-    public void OnDeviceRevoked() => ClearInternal("device_revoked");
+    /// <summary>Device revocation / clear_break_glass_cache path: same serialized async clear.</summary>
+    public async Task<BreakGlassStatus> OnDeviceRevokedAsync(CancellationToken ct = default) =>
+        await ClearCoreAsync("device_revoked", ct).ConfigureAwait(false);
+
+    /// <summary>Synchronous compatibility wrapper for non-UI callers; UI paths must await ClearAsync.</summary>
+    public void Clear() => ClearAsync(CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <summary>Synchronous compatibility wrapper for non-UI callers; async paths must await OnDeviceRevokedAsync.</summary>
+    public void OnDeviceRevoked() => OnDeviceRevokedAsync(CancellationToken.None).GetAwaiter().GetResult();
 
     /// <summary>Lock/logout/suspend: clear in-memory auth state and pause renewal, keep protected cache.</summary>
     public void OnLocked() => Pause("lock");
@@ -809,46 +855,103 @@ public sealed class BreakGlassService : IDisposable
     {
         lock (_stateLock)
         {
+            _pauseGeneration++;
             _suspended = true;
             _lastClearReason = reason;
         }
         RaiseChanged();
     }
 
-    private void ClearInternal(string reason)
+    private async Task<BreakGlassStatus> ClearCoreAsync(string reason, CancellationToken ct)
     {
-        Exception? failure = null;
-        lock (_stateLock)
-        {
-            _clearEpoch++;
-            _record = null;
-            _lastError = null;
-            _suspended = false;
-            _lastClearReason = reason;
-        }
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(ClearWaitTimeout);
         try
         {
-            _store.Clear();
+            await _operationGate.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
-        {
-            failure = ex;
-            _diagnostics?.Invoke("BreakGlass cache clear failed (" + ex.GetType().Name + ").");
-        }
-        try
-        {
-            _agentSink?.ClearBreakGlassIdentity();
-        }
-        catch (Exception ex) when (ex is CaException or InvalidOperationException or ObjectDisposedException)
-        {
-            failure ??= ex;
-            _diagnostics?.Invoke("BreakGlass agent clear failed (" + ex.GetType().Name + ").");
-        }
-        RaiseChanged();
-        if (failure != null)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             throw CaBreakGlassErrors.Invalid(
-                "The BreakGlass cache could not be cleared completely.", "clear_failed");
+                "Timed out waiting to clear the BreakGlass cache.", "clear_timeout");
+        }
+        try
+        {
+            ThrowIfDisposed();
+            Exception? failure = null;
+            lock (_stateLock)
+            {
+                _clearEpoch++;
+                _record = null;
+                _lastError = null;
+                _suspended = false;
+                _lastClearReason = reason;
+            }
+            try
+            {
+                _store.Clear();
+            }
+            catch (Exception ex) when (ex is CaException or IOException or UnauthorizedAccessException)
+            {
+                failure = ex;
+                _diagnostics?.Invoke("BreakGlass cache clear failed (" + ex.GetType().Name + ").");
+            }
+            try
+            {
+                _agentSink?.ClearBreakGlassIdentity();
+            }
+            catch (Exception ex) when (ex is CaException or InvalidOperationException or ObjectDisposedException)
+            {
+                failure ??= ex;
+                _diagnostics?.Invoke("BreakGlass agent clear failed (" + ex.GetType().Name + ").");
+            }
+            RaiseChanged();
+            if (failure != null)
+            {
+                throw CaBreakGlassErrors.Invalid(
+                    "The BreakGlass cache could not be cleared completely.", "clear_failed");
+            }
+            return BuildStatus();
+        }
+        finally
+        {
+            _operationGate.Release();
+        }
+    }
+
+    private int CaptureEpochBeforeWait()
+    {
+        lock (_stateLock)
+        {
+            ThrowIfDisposedLocked();
+            return _clearEpoch;
+        }
+    }
+
+    private int VerifyWaitEpoch(int waitEpoch)
+    {
+        lock (_stateLock)
+        {
+            ThrowIfDisposedLocked();
+            if (_clearEpoch != waitEpoch)
+            {
+                throw new CaBreakGlassException(
+                    "BreakGlass state changed while the operation was in progress.", "state_changed");
+            }
+            return _clearEpoch;
+        }
+    }
+
+    private void EnsureEpochCurrent(int epoch)
+    {
+        lock (_stateLock)
+        {
+            ThrowIfDisposedLocked();
+            if (_clearEpoch != epoch)
+            {
+                throw new CaBreakGlassException(
+                    "BreakGlass state changed while the operation was in progress.", "state_changed");
+            }
         }
     }
 
@@ -947,6 +1050,10 @@ public sealed class BreakGlassService : IDisposable
         try
         {
             proof = await _reauthGate.ReauthenticateForBreakGlassAsync(purpose, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch (OperationCanceledException)
         {
@@ -1457,10 +1564,12 @@ public sealed class BreakGlassService : IDisposable
         record.Principals is { Count: > 0 } &&
         !string.IsNullOrEmpty(record.RequestId) &&
         !string.IsNullOrEmpty(record.CertificateFingerprintSha256) &&
+        !string.IsNullOrEmpty(record.PublicKeyFingerprintSha256) &&
         CaAuditEventRules.IsUuid(record.RequestId) &&
         CaBreakGlassValidation.IsEntitlementId(record.EntitlementId) &&
         CaAuditEventRules.IsCertificateSerial(record.CachedCertificateSerial) &&
-        CaAuditEventRules.IsFingerprint(record.CertificateFingerprintSha256);
+        CaAuditEventRules.IsFingerprint(record.CertificateFingerprintSha256) &&
+        CaAuditEventRules.IsFingerprint(record.PublicKeyFingerprintSha256);
 
     private async Task<BreakGlassActivationResult> RecordActivationFailureAsync(
         BreakGlassCacheRecord record,
@@ -1488,7 +1597,7 @@ public sealed class BreakGlassService : IDisposable
                 record.TtlSeconds,
                 record.EntitlementId!,
                 record.CachedCertificateSerial!,
-                record.CertificateFingerprintSha256!,
+                record.PublicKeyFingerprintSha256!,
                 reason,
                 reauthenticated,
                 explicitConfirmed,
@@ -1711,15 +1820,26 @@ public sealed class BreakGlassService : IDisposable
         {
             return fallback;
         }
-        var chars = value.Select(c => c is '\x00' or '\r' or '\n' ? ' ' : c).ToArray();
-        var sanitized = new string(chars).Trim();
-        if (sanitized.Length == 0)
+        var builder = new System.Text.StringBuilder(Math.Min(value.Length, 1024));
+        var codePoints = 0;
+        foreach (var rune in value.EnumerateRunes())
         {
-            return fallback;
+            if (codePoints >= CaBreakGlassValidation.MaxReasonLength)
+            {
+                break;
+            }
+            if (rune.Value is '\x00' or '\r' or '\n')
+            {
+                builder.Append(' ');
+            }
+            else
+            {
+                builder.Append(rune.ToString());
+            }
+            codePoints++;
         }
-        return sanitized.Length <= CaBreakGlassValidation.MaxReasonLength
-            ? sanitized
-            : sanitized[..CaBreakGlassValidation.MaxReasonLength];
+        var sanitized = builder.ToString().Trim();
+        return sanitized.Length == 0 ? fallback : sanitized;
     }
 
     private void RaiseChanged() => Changed?.Invoke();

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace BwSshAgent.Core.Ca;
@@ -270,7 +271,10 @@ public static class CaAuditEventValidator
         {
             foreach (var reason in e.PolicyReasons)
             {
-                if (reason.Length > 256) throw Invalid("A Policy_Reasons entry is longer than 256 characters");
+                if (CaBreakGlassValidation.CodePointCount(reason) > 256)
+                {
+                    throw Invalid("A Policy_Reasons entry is longer than 256 characters");
+                }
             }
         }
         if (e.ApprovalMethod != null && !ApprovalMethods.Contains(e.ApprovalMethod))
@@ -434,12 +438,18 @@ public static class CaAuditEventValidator
     private static void RequiredText(string field, string? value, int max)
     {
         if (string.IsNullOrWhiteSpace(value)) throw Invalid($"{field} is required");
-        if (value.Length > max) throw Invalid($"{field} is longer than {max} characters");
+        if (CaBreakGlassValidation.CodePointCount(value) > max)
+        {
+            throw Invalid($"{field} is longer than {max} characters");
+        }
     }
 
     private static void OptionalText(string field, string? value, int max)
     {
-        if (value != null && value.Length > max) throw Invalid($"{field} is longer than {max} characters");
+        if (value != null && CaBreakGlassValidation.CodePointCount(value) > max)
+        {
+            throw Invalid($"{field} is longer than {max} characters");
+        }
     }
 
     private static void RequiredHostname(string field, string? value)
@@ -750,8 +760,21 @@ public static class CaAuditEventFactory
             return null;
         }
         var redacted = CaRedaction.Redact(reason);
-        return redacted.Length <= CaAuditEventRules.MaxDecisionReason
-            ? redacted
-            : redacted[..CaAuditEventRules.MaxDecisionReason];
+        if (CaBreakGlassValidation.CodePointCount(redacted) <= CaAuditEventRules.MaxDecisionReason)
+        {
+            return redacted;
+        }
+        var builder = new StringBuilder(CaAuditEventRules.MaxDecisionReason);
+        var count = 0;
+        foreach (var rune in redacted.EnumerateRunes())
+        {
+            if (count >= CaAuditEventRules.MaxDecisionReason)
+            {
+                break;
+            }
+            builder.Append(rune.ToString());
+            count++;
+        }
+        return builder.ToString();
     }
 }

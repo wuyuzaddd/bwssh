@@ -17,6 +17,7 @@ public sealed class WindowsHelloApprovalGate : IApprovalLocalGate, ILocalGrantRe
 {
     private const string CredentialName = "BwSshAgent.Approval";
     private const string LocalGrantCredentialName = "BwSshAgent.LocalGrant";
+    private const string BreakGlassCredentialName = "BwSshAgent.BreakGlass";
 
     public async Task<DateTimeOffset> AuthenticateAsync(
         string requestId,
@@ -25,66 +26,16 @@ public sealed class WindowsHelloApprovalGate : IApprovalLocalGate, ILocalGrantRe
         CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        if (!await HelloProtector.IsSupportedAsync())
-        {
-            throw new CaApprovalGateException(
-                L.T("此设备未设置 Windows Hello，无法批准。", "Windows Hello is not set up on this device."));
-        }
-        using var focus = new CancellationTokenSource();
-        WindowFocus.FocusSecurityPromptWhile(focus.Token);
-        try
-        {
-            var opened = await KeyCredentialManager.OpenAsync(CredentialName);
-            KeyCredential credential;
-            if (opened.Status == KeyCredentialStatus.Success)
-            {
-                credential = opened.Credential;
-            }
-            else if (opened.Status == KeyCredentialStatus.NotFound)
-            {
-                var created = await KeyCredentialManager.RequestCreateAsync(
-                    CredentialName, KeyCredentialCreationOption.FailIfExists);
-                if (created.Status != KeyCredentialStatus.Success)
-                {
-                    throw new CaApprovalGateException(StatusMessage(created.Status));
-                }
-                credential = created.Credential;
-            }
-            else
-            {
-                throw new CaApprovalGateException(StatusMessage(opened.Status));
-            }
-
-            var challengePayload = Encoding.UTF8.GetBytes(
-                "approval\n" + requestId + "\n" + expectedRevision.ToString(
-                    System.Globalization.CultureInfo.InvariantCulture) + "\n" + decision);
-            var challenge = SHA256.HashData(challengePayload);
-            var result = await credential.RequestSignAsync(challenge.AsBuffer());
-            if (result.Status != KeyCredentialStatus.Success)
-            {
-                throw new CaApprovalGateException(StatusMessage(result.Status));
-            }
-            return DateTimeOffset.UtcNow;
-        }
-        catch (CaApprovalGateException)
-        {
-            throw;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new CaApprovalGateException(
-                L.T("Windows Hello 验证失败：", "Windows Hello verification failed: ") + ex.Message, ex);
-        }
-        finally
-        {
-            await focus.CancelAsync();
-        }
+        var challengePayload = Encoding.UTF8.GetBytes(
+            "approval\n" + requestId + "\n" + expectedRevision.ToString(
+                System.Globalization.CultureInfo.InvariantCulture) + "\n" + decision);
+        var challenge = SHA256.HashData(challengePayload);
+        return await ProveWithHelloAsync(
+            CredentialName,
+            challenge,
+            L.T("此设备未设置 Windows Hello，无法批准。", "Windows Hello is not set up on this device."),
+            ct).ConfigureAwait(false);
     }
-
 
     /// <summary>
     /// Fresh Windows Hello proof for enabling/re-authenticating LocalGrant auto-sign. The signed
@@ -97,62 +48,13 @@ public sealed class WindowsHelloApprovalGate : IApprovalLocalGate, ILocalGrantRe
         {
             throw new CaApprovalGateException("LocalGrant re-authentication purpose is invalid.");
         }
-        if (!await HelloProtector.IsSupportedAsync())
-        {
-            throw new CaApprovalGateException(
-                L.T("此设备未设置 Windows Hello，无法启用自动签发。",
-                    "Windows Hello is not set up on this device; auto-sign cannot be enabled."));
-        }
-        using var focus = new CancellationTokenSource();
-        WindowFocus.FocusSecurityPromptWhile(focus.Token);
-        try
-        {
-            var opened = await KeyCredentialManager.OpenAsync(LocalGrantCredentialName);
-            KeyCredential credential;
-            if (opened.Status == KeyCredentialStatus.Success)
-            {
-                credential = opened.Credential;
-            }
-            else if (opened.Status == KeyCredentialStatus.NotFound)
-            {
-                var created = await KeyCredentialManager.RequestCreateAsync(
-                    LocalGrantCredentialName, KeyCredentialCreationOption.FailIfExists);
-                if (created.Status != KeyCredentialStatus.Success)
-                {
-                    throw new CaApprovalGateException(StatusMessage(created.Status));
-                }
-                credential = created.Credential;
-            }
-            else
-            {
-                throw new CaApprovalGateException(StatusMessage(opened.Status));
-            }
-
-            var challenge = SHA256.HashData(Encoding.UTF8.GetBytes("local_grant\n" + purpose));
-            var result = await credential.RequestSignAsync(challenge.AsBuffer());
-            if (result.Status != KeyCredentialStatus.Success)
-            {
-                throw new CaApprovalGateException(StatusMessage(result.Status));
-            }
-            return DateTimeOffset.UtcNow;
-        }
-        catch (CaApprovalGateException)
-        {
-            throw;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            throw new CaApprovalGateException(
-                L.T("Windows Hello 验证失败：", "Windows Hello verification failed: ") + ex.Message, ex);
-        }
-        finally
-        {
-            await focus.CancelAsync();
-        }
+        var challenge = SHA256.HashData(Encoding.UTF8.GetBytes("local_grant\n" + purpose));
+        return await ProveWithHelloAsync(
+            LocalGrantCredentialName,
+            challenge,
+            L.T("此设备未设置 Windows Hello，无法启用自动签发。",
+                "Windows Hello is not set up on this device; auto-sign cannot be enabled."),
+            ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -168,17 +70,36 @@ public sealed class WindowsHelloApprovalGate : IApprovalLocalGate, ILocalGrantRe
         {
             throw new CaApprovalGateException("BreakGlass re-authentication purpose is invalid.");
         }
+        var challenge = SHA256.HashData(Encoding.UTF8.GetBytes("break_glass\n" + purpose));
+        var authenticatedAt = await ProveWithHelloAsync(
+            BreakGlassCredentialName,
+            challenge,
+            L.T("此设备未设置 Windows Hello，无法执行 BreakGlass 操作。",
+                "Windows Hello is not set up on this device; the BreakGlass operation cannot continue."),
+            ct).ConfigureAwait(false);
+        return new BreakGlassReauthProof(
+            authenticatedAt, CaBreakGlassConstants.ReauthMethodWindowsHello);
+    }
+
+    /// <summary>
+    /// Shared Windows Hello proof helper: focuses the security prompt, opens or creates the named
+    /// per-purpose credential, signs the supplied SHA-256 challenge and returns the proof timestamp.
+    /// </summary>
+    private static async Task<DateTimeOffset> ProveWithHelloAsync(
+        string credentialName,
+        byte[] challenge,
+        string unsupportedMessage,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
         if (!await HelloProtector.IsSupportedAsync())
         {
-            throw new CaApprovalGateException(
-                L.T("此设备未设置 Windows Hello，无法执行 BreakGlass 操作。",
-                    "Windows Hello is not set up on this device; the BreakGlass operation cannot continue."));
+            throw new CaApprovalGateException(unsupportedMessage);
         }
         using var focus = new CancellationTokenSource();
         WindowFocus.FocusSecurityPromptWhile(focus.Token);
         try
         {
-            const string credentialName = "BwSshAgent.BreakGlass";
             var opened = await KeyCredentialManager.OpenAsync(credentialName);
             KeyCredential credential;
             if (opened.Status == KeyCredentialStatus.Success)
@@ -200,14 +121,12 @@ public sealed class WindowsHelloApprovalGate : IApprovalLocalGate, ILocalGrantRe
                 throw new CaApprovalGateException(StatusMessage(opened.Status));
             }
 
-            var challenge = SHA256.HashData(Encoding.UTF8.GetBytes("break_glass\n" + purpose));
             var result = await credential.RequestSignAsync(challenge.AsBuffer());
             if (result.Status != KeyCredentialStatus.Success)
             {
                 throw new CaApprovalGateException(StatusMessage(result.Status));
             }
-            return new BreakGlassReauthProof(
-                DateTimeOffset.UtcNow, CaBreakGlassConstants.ReauthMethodWindowsHello);
+            return DateTimeOffset.UtcNow;
         }
         catch (CaApprovalGateException)
         {

@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using BwSshAgent.Core.Security;
@@ -111,9 +112,38 @@ public static partial class CaBreakGlassValidation
     public static bool IsEntitlementId(string? value) =>
         value != null && value.Length is >= 1 and <= MaxEntitlementIdLength && EntitlementIdPattern().IsMatch(value);
 
-    public static bool IsSafeReason(string? value) =>
-        value != null && value.Length is >= 1 and <= MaxReasonLength &&
-        value.IndexOfAny(['\x00', '\r', '\n']) < 0;
+    public static bool IsSafeReason(string? value)
+    {
+        if (value == null || value.Length == 0 ||
+            value.IndexOfAny(['\x00', '\r', '\n']) >= 0)
+        {
+            return false;
+        }
+        var codePoints = 0;
+        foreach (var _ in value.EnumerateRunes())
+        {
+            codePoints++;
+            if (codePoints > MaxReasonLength)
+            {
+                return false;
+            }
+        }
+        return codePoints is >= 1 and <= MaxReasonLength;
+    }
+
+    public static int CodePointCount(string? value)
+    {
+        if (value == null)
+        {
+            return 0;
+        }
+        var count = 0;
+        foreach (var _ in value.EnumerateRunes())
+        {
+            count++;
+        }
+        return count;
+    }
 
     public static bool IsAllowedReauthMethod(string? method) =>
         method != null && AuthMethods.Contains(method) && method != "LOCAL_GRANT";
@@ -157,7 +187,7 @@ public static partial class CaBreakGlassValidation
         {
             throw new CaProtocolException("BreakGlass entitlement window is invalid.");
         }
-        if (string.IsNullOrEmpty(entitlement.ApprovedBy) || entitlement.ApprovedBy.Length > 256 ||
+        if (string.IsNullOrEmpty(entitlement.ApprovedBy) || CodePointCount(entitlement.ApprovedBy) > 256 ||
             !IsSafeReason(entitlement.ApprovedBy))
         {
             throw new CaProtocolException("BreakGlass entitlement approved_by is invalid.");
@@ -353,6 +383,33 @@ public static class CaBreakGlassErrors
             "protocol_error", inner: protocol),
         _ => new CaBreakGlassException(ex.Message, "break_glass_failed", inner: ex),
     };
+}
+
+/// <summary>Testable BreakGlass service surface used by UI presenters and host wiring.</summary>
+public interface IBreakGlassService
+{
+    BreakGlassStatus Status { get; }
+    bool RequiresReauth { get; }
+    bool IsSuspended { get; }
+    string? LastError { get; }
+    string? LastClearReason { get; }
+    event Action? Changed;
+
+    Task<BreakGlassStatus> RequestCacheAsync(
+        BreakGlassCacheRequest request, bool confirmed, CancellationToken ct = default);
+    Task<DateTimeOffset> ReauthenticateAsync(CancellationToken ct = default);
+    Task<BreakGlassRenewalResult> RenewIfDueAsync(CancellationToken ct = default);
+    Task<BreakGlassStatus> RefreshEntitlementAsync(CancellationToken ct = default);
+    Task<BreakGlassActivationResult> ActivateOfflineAsync(
+        string reason, bool confirmed, CancellationToken ct = default);
+    Task<BreakGlassStatus> ClearAsync(CancellationToken ct = default);
+    Task<BreakGlassStatus> OnDeviceRevokedAsync(CancellationToken ct = default);
+
+    void OnLocked();
+    void OnLoggedOut();
+    void OnSuspended();
+    void OnUnlocked();
+    void OnResumed();
 }
 
 /// <summary>Windows Hello (or test double) re-authentication for BreakGlass operations.</summary>

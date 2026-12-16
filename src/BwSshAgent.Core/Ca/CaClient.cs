@@ -162,7 +162,8 @@ public sealed class CaClient : IDisposable
         foreach (var rejected in receipt.Rejected)
         {
             if (!ids.Contains(rejected.EventId) || string.IsNullOrEmpty(rejected.Code) ||
-                rejected.Message is null || rejected.Message.Length > CaAuditEventRules.MaxRejectionMessage)
+                rejected.Message is null ||
+                CaBreakGlassValidation.CodePointCount(rejected.Message) > CaAuditEventRules.MaxRejectionMessage)
             {
                 throw new CaProtocolException("Audit batch receipt contains an invalid rejection.");
             }

@@ -221,22 +221,20 @@ public sealed class CaCredentialProvider : ICredentialProvider, IBreakGlassAgent
     {
         get
         {
-            if (State != CredentialState.Unlocked)
-            {
-                return [];
-            }
-            var now = _time.GetUtcNow();
-            BreakGlassInstalledIdentity? breakGlass;
             lock (_gate)
             {
-                breakGlass = _breakGlass;
+                if (_disposed || _locked || EnrollmentRequired)
+                {
+                    return [];
+                }
+                var now = _time.GetUtcNow();
+                var keys = _broker.Active().Select(Describe).ToList();
+                if (_breakGlass is { } breakGlass && !breakGlass.IsExpired(now))
+                {
+                    keys.Add(breakGlass.ToPublicKeyEntry());
+                }
+                return keys;
             }
-            var keys = _broker.Active().Select(Describe).ToList();
-            if (breakGlass != null && !breakGlass.IsExpired(now))
-            {
-                keys.Add(breakGlass.ToPublicKeyEntry());
-            }
-            return keys;
         }
     }
 

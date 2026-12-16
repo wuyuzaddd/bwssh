@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 
 namespace BwSshAgent.Core.Ca;
 
-/// <summary>Contract v1.4.0 approval decisions. LOCAL_GRANT is CA-only and is never accepted here.</summary>
+/// <summary>Contract v1.5.0 approval decisions. LOCAL_GRANT is CA-only and is never accepted here.</summary>
 public static class CaApprovalDecisions
 {
     public const string Approve = "APPROVE";

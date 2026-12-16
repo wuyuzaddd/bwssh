@@ -39,10 +39,11 @@ refreshes, APPROVE/DENY PAM challenge/cancel/failure/timeout, remembered
 authorization, routing/fallback and single-device/two-person 403/409
 classification, LocalGrant list/get/status/enable/reenable/reauth/clear and
 confirmation/TTL validation, BreakGlass status/request/renew/reauth/activate/
-clear RPC parameters and stable error-code mapping (`-32031`..`-32034`),
-offline activation reason/confirmation/PAM challenge/cancel/failure and
-`breakglass.activation_result` polling, device-revoked/entitlement-expired/
-revoked disabled states, device lifecycle history/empty state/server
+clear RPC parameters and stable error-code mapping (`-32031`..`-32034`), full
+pre-PAM field-format validation, offline activation reason/confirmation/PAM
+challenge/cancel/failure and bounded backoff `breakglass.activation_result`
+polling (slow success/failure and explicit timeout), confirmation-reset flows,
+device-revoked/entitlement-expired/revoked/not-yet-valid disabled states, device lifecycle history/empty state/server
 thresholds, nullable `approval_enabled` gating, notifications, UI dispatcher
 marshaling/recording-dispatcher guards, action-gate concurrency/reentrancy,
 poller lifecycle/auto-refresh/backoff (lock/clear/expiry/revocation without
@@ -290,41 +291,53 @@ creates BreakGlass activation audit events itself.
   certificate lines never cross RPC or appear in the UI/logs/notifications.
 - **Disabled/alert states**: device revocation (from `device.status`) disables
   request, renewal, re-auth and activation and shows an alert with the reason;
-  entitlement `REVOKED`/`EXPIRED`/`SCHEDULED` or an expired cached certificate
-  disables renewal and activation with an explanatory alert. `Clear` remains
+  entitlement `REVOKED`/`EXPIRED`/`SCHEDULED` or an expired/not-yet-valid
+  cached certificate disables renewal and activation with an explanatory alert.
+  Normal activation is enabled only for an effective ACTIVE entitlement plus an
+  executable, unexpired cached certificate; the daemon/service layer still
+  records contract failure events when called directly. `Clear` remains
   available as the local recovery action. Daemon unavailable/transport errors
   and `-32031`..`-32034` are classified with safe messages.
-- **Request**: the form takes `entitlement_id`, target UUID/hostname/IP,
-  `principal`, optional TTL (default `86400`, validated `300..604800`) and an
-  explicit confirmation checkbox. Unchecked confirmation or invalid
-  fields/TTL is rejected before any PAM prompt or RPC. The GUI runs the existing
-  PAM `auth.start`/`auth.respond`/`auth.cancel` flow, then calls
-  `breakglass.request` with `confirmed=true` and exact parameters, applies the
-  returned status and refreshes.
+- **Request**: the form takes `entitlement_id` (1–128 chars matching
+  `^[A-Za-z0-9._:-]+$`), canonical target UUID, target hostname (1–253),
+  target IPv4/IPv6, SSH principal (not a UUID), optional TTL (default `86400`,
+  validated `300..604800`) and an explicit confirmation checkbox. Unchecked
+  confirmation or any invalid field/TTL is rejected before any PAM prompt or
+  RPC. The GUI runs the existing PAM `auth.start`/`auth.respond`/`auth.cancel`
+  flow, then calls `breakglass.request` with `confirmed=true` and exact
+  parameters, applies the returned status and refreshes.
 - **Renew**: requires explicit confirmation plus fresh PAM re-authentication
   before calling `breakglass.renew{confirmed:true}`. Automatic 6-hour renewal
   runs inside the daemon; the UI only displays `next_renewal_at` and
   `reauth_required` (paused when local re-auth is older than 24h or
   locked/suspended). `breakglass.reauth` refreshes local re-auth metadata after
   PAM without contacting the CA; lock/idle is handled by the daemon and shown
-  via `reauth_required`.
+  via `reauth_required`. Request, renewal and activation attempts reset both
+  confirmation flags/checkboxes after success, failure or cancellation.
 - **Offline activation**: the reason must be 1–1024 Unicode characters with no
   NUL/CR/LF; invalid reasons are rejected client-side before PAM/RPC. The
   activation checkbox is passed as `confirmed`; declining confirmation with a
-  valid reason still calls `breakglass.activate{reason, confirmed:false}` so the
-  daemon can record a FAILED `BREAK_GLASS_ACTIVATION` audit event when cache
-  metadata exists (no cache returns `-32034` with no event, and no PAM prompt is
-  started). With confirmation accepted, `breakglass.activate` returns either a
-  final result or a daemon-orchestrated PENDING PAM challenge (`activation_id`,
-  `auth_id`, `challenge`); the GUI reuses the no-echo PAM dialog and drives
-  `auth.respond`/`auth.cancel`, then polls `breakglass.activation_result` for
-  `SUCCEEDED`/`FAILED`. Success displays the agent socket, certificate file,
-  serial, validity and fingerprint for SSH; failure/cancel displays the
-  daemon-reported reason and refreshes status. The GUI never self-reports
-  `Reauthenticated=true` and never writes activation events.
+  valid reason and eligible cache still calls
+  `breakglass.activate{reason, confirmed:false}` so the daemon can record a
+  FAILED `BREAK_GLASS_ACTIVATION` audit event when cache metadata exists (no
+  cache returns `-32034` with no event, and no PAM prompt is started). With
+  confirmation accepted, `breakglass.activate` returns either a final result or
+  a daemon-orchestrated PENDING PAM challenge (`activation_id`, `auth_id`,
+  `challenge`); the GUI reuses the no-echo PAM dialog and drives
+  `auth.respond`/`auth.cancel`, then polls `breakglass.activation_result` until
+  a final `SUCCEEDED`/`FAILED` result or an explicit bounded deadline. Polling
+  uses configurable/testable exponential backoff rather than a fixed ~500 ms
+  cap, so a slow daemon that is still `PENDING` is never misreported as
+  `FAILED`; an exceeded deadline is displayed as an explicit `TIMEOUT` while
+  the daemon retains ownership of the activation outcome. Success displays the
+  agent socket, certificate file, serial, validity and fingerprint for SSH;
+  failure/cancel/timeout displays the safe daemon-reported reason and refreshes
+  status. The GUI never self-reports `Reauthenticated=true` and never writes
+  activation events.
 - **Clear**: confirmed in the UI, calls `breakglass.clear`, removes the
   emergency key/cache/agent entry through the daemon and refreshes to
-  `initialized=false`/`cached=false`.
+  `initialized=false`/`cached=false`; all mutating actions are gated by the
+  action-busy state.
 - **Polling/notifications**: the main open-window poller also polls
   `breakglass.status` every 5s (with backoff) and action completions trigger an
   immediate refresh; toasts report request/renew/reauth/activation/clear

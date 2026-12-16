@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace BwSshAgent.Core.Ca;
 
-/// <summary>Contract v1.4.0 DeviceStatus returned by GET /v1/devices/{device_uuid}.</summary>
+/// <summary>Contract v1.5.0 DeviceStatus returned by GET /v1/devices/{device_uuid}.</summary>
 public sealed record CaDeviceStatus
 {
     [JsonPropertyName("device_uuid")]
@@ -63,7 +63,7 @@ public sealed record CaDeviceStatus
     public TimeSpan ActivityIdleThreshold => TimeSpan.FromSeconds(HeartbeatIdleRevokeAfterSeconds);
 }
 
-/// <summary>Contract v1.4.0 DeviceLifecycleEvent (separate stream from certificate AuditEvent).</summary>
+/// <summary>Contract v1.5.0 DeviceLifecycleEvent (separate stream from certificate AuditEvent).</summary>
 public sealed record CaDeviceLifecycleEvent
 {
     [JsonPropertyName("SchemaVersion")]

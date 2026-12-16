@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 namespace BwSshAgent.Core.Ca;
 
 /// <summary>
-/// Contract v1.4.0 <c>CertificateRequest.local_grant</c>. A grant is remembered by this GUI client for
+/// Contract v1.5.0 <c>CertificateRequest.local_grant</c>. A grant is remembered by this GUI client for
 /// exactly one (device, process instance, target, principal, public-key fingerprint) scope and never
 /// changes the certificate TTL or permits offline issuance.
 /// </summary>

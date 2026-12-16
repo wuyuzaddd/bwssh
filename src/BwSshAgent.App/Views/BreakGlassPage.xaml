@@ -34,6 +34,7 @@
                         <TextBlock x:Name="CacheText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                         <TextBlock x:Name="TimesText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
                         <TextBlock x:Name="ErrorText" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        <TextBlock x:Name="ActivationGateText" TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCautionBrush}" />
                         <TextBlock TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                    Text="{l:T Zh='BreakGlass 使用预签发的缓存证书和专用应急 Ed25519 密钥，仅在 CA 不可达时离线激活；不会离线签发新证书，也不能越过证书/授权过期窗口。Emergency CA 不在 v1.5/v1 范围内，没有独立续期端点。', En='BreakGlass uses a pre-issued cached certificate and a dedicated emergency Ed25519 key, activated offline only when the CA is unreachable. It never issues a new certificate offline and never bypasses certificate or entitlement expiry; Emergency CA is not part of v1.5/v1 and there is no separate renewal endpoint.'}" />
                         <StackPanel Orientation="Horizontal" Spacing="8">
