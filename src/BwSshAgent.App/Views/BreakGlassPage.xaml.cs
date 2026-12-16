@@ -68,22 +68,21 @@ public sealed partial class BreakGlassPage : Page, IRefreshable
             return;
         }
         var status = service.Status;
+        var revokedTime = status.EntitlementRevokedAt is { } revokedTimestamp
+            ? FormatTime(revokedTimestamp)
+            : null;
         StatusText.Text = !status.HasCache
             ? L.T("尚未签发 BreakGlass 应急缓存证书。", "No BreakGlass emergency cache certificate has been issued.")
             : L.T(
                 $"Entitlement：{status.EntitlementId} · 状态 {status.EntitlementStatus} · 窗口 " +
                 $"{FormatTime(status.EntitlementNotBefore)} – {FormatTime(status.EntitlementNotAfter)}" +
-                (status.EntitlementRevokedAt is { } revoked
-                    ? $" · 撤销于 {FormatTime(revoked)}"
-                    : "") +
+                (revokedTime != null ? $" · 撤销于 {revokedTime}" : "") +
                 (string.IsNullOrWhiteSpace(status.EntitlementRevocationReason)
                     ? ""
                     : $"（{status.EntitlementRevocationReason}）"),
                 $"Entitlement: {status.EntitlementId} · status {status.EntitlementStatus} · window " +
                 $"{FormatTime(status.EntitlementNotBefore)} - {FormatTime(status.EntitlementNotAfter)}" +
-                (status.EntitlementRevokedAt is { } revoked
-                    ? $" · revoked {FormatTime(revoked)}"
-                    : "") +
+                (revokedTime != null ? $" · revoked {revokedTime}" : "") +
                 (string.IsNullOrWhiteSpace(status.EntitlementRevocationReason)
                     ? ""
                     : $" ({status.EntitlementRevocationReason})"));
