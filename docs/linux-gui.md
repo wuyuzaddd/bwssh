@@ -30,7 +30,7 @@ dotnet test --project tests/BwSshAgent.Linux.Tests/BwSshAgent.Linux.Tests.csproj
 ```
 
 The tests are headless and require no display. Windows Core tests also include
-the contract-v1.4.0 audit consistency/golden-fixture suite; Linux tests start a
+the contract-v1.5.0 audit consistency/golden-fixture suite; Linux tests start a
 fake daemon on a real Unix domain socket and exercise the production JSON-RPC
 client, PAM flow, notification sink and view models: status/trust/device
 errors, approval
@@ -354,7 +354,7 @@ and never trigger or repeat approval/grant/BreakGlass audit writes.
   state.
 - Windows and Linux audit field consistency is checked in
   `tests/BwSshAgent.Core.Tests/AuditContractConsistencyTests.cs`: actual
-  client-emitted `AuditEvent`s validate against the copied contract-v1.4.0
+  client-emitted `AuditEvent`s validate against the copied contract-v1.5.0
   schemas and golden examples, and against the shared
   `golden/client-audit-fields.json` field fixture. Clients emit only
   request/issuance/terminal events with no `APPROVAL_*` event types and no

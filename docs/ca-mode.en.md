@@ -388,6 +388,19 @@ On a test server (performed by a CA administrator):
 
 Revocation, approval and policy live on the CA. bwssh does not cache long-lived certificates or implement a local revocation list.
 
+## 12. BreakGlass real-CA manual acceptance gate
+
+Automated S12 tests cover CA HTTP/Postgres/mTLS integration tests and the Linux/Windows clients against a mock CA validating the frozen contract-v1.5.0 schemas; the full **real CA + Linux/Windows client + mTLS + offline activation** run is a manual acceptance gate (not run in CI and not claimed green). Record date/operator/commit/tag and evidence in the S12 handoff when executed:
+
+1. Start the real `ssh-cert-authority` (Postgres + mTLS + file/KMS signer); prepare CA bundle and admin token.
+2. Enroll the Windows device (mTLS certificate + device token).
+3. As CA admin create an ACTIVE `BreakGlassEntitlement` for the device Subject (target UUID, TTL 86400, window ≤15 days) and confirm the client `GET` reports `ACTIVE`.
+4. Online first issuance from the Windows BreakGlass page (entitlement/target/principal, explicit confirmation, Windows Hello/local re-auth): confirm the certificate carries `break_glass_entitlement_id` and `break_glass_cache` is populated; trigger or wait for 6h/manual renewal and confirm success.
+5. Disconnect the CA network; enter reason, explicit confirmation and local re-auth to activate offline; confirm the cached certificate works for real SSH and exactly one schema-valid `BREAK_GLASS_ACTIVATION` SUCCEEDED event is buffered.
+6. Restore connectivity and upload audit batches; confirm CA returns 202 with no rejection and WORM export retains the activation event; exercise a failed activation and confirm the FAILED event fields/reason.
+7. Revoke the entitlement as CA admin; confirm `revoked_cache_certificates` count, the next KRL contains the cached serial, client online refresh stops renewal and clears executable cache; verify device revocation `clear_break_glass_cache` clears local key/cache/agent.
+8. Record known limitations (optional TPM/OS-keystore enhancement, real target-host sshd acceptance, macOS deferred, no Emergency CA endpoints) in the handoff.
+
 ## 11. Non-CA mode
 
 Bitwarden remains the default. Key management, approvals, audit and all existing behaviour are unchanged; the local desktop audit log remains 30 days and does not use the CA outbox. CA code is only constructed when `Mode=CA`. Switching modes does not migrate vault data. Non-CA regressions are covered by the full suite (`CredentialBackendTests`, `BitwardenCredentialProviderTests`, `CredentialProviderTests` plus the existing Vault/Agent tests).
