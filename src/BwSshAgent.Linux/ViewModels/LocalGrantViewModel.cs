@@ -536,7 +536,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
             _activeLoads++;
             if (_activeLoads == 1)
             {
-                Ui.Invoke(() => IsLoading = true);
+                Ui.Post(() => IsLoading = true);
             }
         }
         return token;
@@ -553,7 +553,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
             _activeLoads--;
             if (_activeLoads == 0)
             {
-                Ui.Invoke(() => IsLoading = false);
+                Ui.Post(() => IsLoading = false);
             }
         }
     }
@@ -696,6 +696,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                         new LocalGrantEnableParams { Confirmed = true, TtlMinutes = ttlMinutes },
                         cancellationToken)
                     .ConfigureAwait(false);
+                BumpMutationVersion();
                 await Ui.InvokeAsync(() =>
                 {
                     ApplyStatus(result.Status);
@@ -712,6 +713,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
             catch (DaemonRpcException ex)
             {
                 var message = DescribeLocalGrantError(reenable ? "LocalGrant reenable" : "LocalGrant enable", ex);
+                BumpMutationVersion();
                 await Ui.InvokeAsync(() =>
                 {
                     ErrorText = message;
@@ -722,13 +724,10 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 Notify("LocalGrant auto-sign failed", ErrorText, NotificationSeverity.Error);
                 return false;
             }
-            finally
-            {
-                BumpMutationVersion();
-            }
         }
         catch (OperationCanceledException)
         {
+            BumpMutationVersion();
             await Ui.InvokeAsync(() =>
             {
                 ErrorText = "LocalGrant auto-sign operation was cancelled.";
@@ -795,6 +794,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                         new LocalGrantReauthParams { Purpose = selectedPurpose },
                         cancellationToken)
                     .ConfigureAwait(false);
+                BumpMutationVersion();
                 await Ui.InvokeAsync(() =>
                 {
                     ApplyStatus(result.Status);
@@ -809,6 +809,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
             catch (DaemonRpcException ex)
             {
                 var message = DescribeLocalGrantError("LocalGrant reauth", ex);
+                BumpMutationVersion();
                 await Ui.InvokeAsync(() =>
                 {
                     ErrorText = message;
@@ -817,13 +818,10 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 Notify("LocalGrant re-authentication failed", ErrorText, NotificationSeverity.Error);
                 return false;
             }
-            finally
-            {
-                BumpMutationVersion();
-            }
         }
         catch (OperationCanceledException)
         {
+            BumpMutationVersion();
             await Ui.InvokeAsync(() =>
             {
                 ErrorText = "LocalGrant re-authentication was cancelled.";
@@ -866,6 +864,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
                         new LocalGrantClearParams { DisableAutoSign = disableAutoSign },
                         cancellationToken)
                     .ConfigureAwait(false);
+                BumpMutationVersion();
                 await Ui.InvokeAsync(() =>
                 {
                     Grants.Clear();
@@ -883,6 +882,7 @@ public sealed class LocalGrantViewModel : ViewModelBase
             catch (DaemonRpcException ex)
             {
                 var message = DescribeLocalGrantError("LocalGrant clear", ex);
+                BumpMutationVersion();
                 await Ui.InvokeAsync(() =>
                 {
                     ErrorText = message;
@@ -891,10 +891,16 @@ public sealed class LocalGrantViewModel : ViewModelBase
                 Notify("LocalGrant clear failed", ErrorText, NotificationSeverity.Error);
                 return false;
             }
-            finally
+        }
+        catch (OperationCanceledException)
+        {
+            BumpMutationVersion();
+            await Ui.InvokeAsync(() =>
             {
-                BumpMutationVersion();
-            }
+                ErrorText = "LocalGrant clear was cancelled.";
+                StatusMessageText = "LocalGrant clear did not complete.";
+            }).ConfigureAwait(false);
+            return false;
         }
         finally
         {
