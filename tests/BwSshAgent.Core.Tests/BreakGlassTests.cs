@@ -224,12 +224,13 @@ public class BreakGlassTests
         Assert.Equal(86400, body["ttl_seconds"]!.GetValue<int>());
         Assert.Null(body["local_grant"]);
         Assert.Null(body["replaces_request_id"]);
-        Assert.Equal(1, body["principals"]!.AsArray().Count);
-        Assert.Equal("deploy", body["principals"]![0]!.GetValue<string>());
+        var principalsNode = body["principals"]!.AsArray();
+        Assert.Single(principalsNode);
+        Assert.Equal("deploy", principalsNode[0]!.GetValue<string>());
         Assert.Equal("bwssh", body["client"]!["component"]!.GetValue<string>());
-        Assert.Equal(false, body["certificate_options"]!["permit_port_forwarding"]!.GetValue<bool>());
-        Assert.Equal(false, body["certificate_options"]!["permit_agent_forwarding"]!.GetValue<bool>());
-        Assert.Equal(false, body["certificate_options"]!["permit_x11_forwarding"]!.GetValue<bool>());
+        Assert.False(body["certificate_options"]!["permit_port_forwarding"]!.GetValue<bool>());
+        Assert.False(body["certificate_options"]!["permit_agent_forwarding"]!.GetValue<bool>());
+        Assert.False(body["certificate_options"]!["permit_x11_forwarding"]!.GetValue<bool>());
         var audit = body["audit"]!;
         Assert.Equal(CaTestData.SubjectUuid, audit["Subject_UUID"]!.GetValue<string>());
         Assert.Equal(fixture.Identity.DeviceUuid, audit["Initiator_UUID"]!.GetValue<string>());
@@ -533,8 +534,7 @@ public class BreakGlassTests
         var batch = Assert.Single(fixture.Ca.AuditBatches);
         AuditSchema.ValidateBatch(batch);
         Assert.True(fixture.Ca.AuditSignatureValid);
-        Assert.Equal(1, batch.Events.Count);
-        var uploaded = batch.Events[0];
+        var uploaded = Assert.Single(batch.Events);
         Assert.Equal(evt.EventTime, uploaded.EventTime);
         Assert.Equal(evt.RecordedAt, uploaded.RecordedAt);
         Assert.True(uploaded.EventTime <= uploaded.RecordedAt);
@@ -889,9 +889,38 @@ public class BreakGlassTests
             IssuedAt = now,
         };
         Assert.Throws<CaProtocolException>(() => CaBreakGlassValidation.ValidateIssuedCertificate(issued));
-        CaBreakGlassValidation.ValidateIssuedCertificate(issued with { BreakGlassEntitlementId = EntitlementId });
-        Assert.Throws<CaProtocolException>(() => CaBreakGlassValidation.ValidateIssuedCertificate(
-            issued with { CertificatePurpose = CaPolicy.StandardPurpose, BreakGlassEntitlementId = EntitlementId }));
+        var breakGlassIssued = new CaIssuedCertificate
+        {
+            Certificate = issued.Certificate,
+            CaKeyId = issued.CaKeyId,
+            Serial = issued.Serial,
+            KeyId = issued.KeyId,
+            Principals = issued.Principals,
+            ValidAfter = issued.ValidAfter,
+            ValidBefore = issued.ValidBefore,
+            FingerprintSha256 = issued.FingerprintSha256,
+            CertificateType = issued.CertificateType,
+            CertificatePurpose = CaPolicy.BreakGlassCachePurpose,
+            BreakGlassEntitlementId = EntitlementId,
+            IssuedAt = issued.IssuedAt,
+        };
+        CaBreakGlassValidation.ValidateIssuedCertificate(breakGlassIssued);
+        var invalidStandard = new CaIssuedCertificate
+        {
+            Certificate = issued.Certificate,
+            CaKeyId = issued.CaKeyId,
+            Serial = issued.Serial,
+            KeyId = issued.KeyId,
+            Principals = issued.Principals,
+            ValidAfter = issued.ValidAfter,
+            ValidBefore = issued.ValidBefore,
+            FingerprintSha256 = issued.FingerprintSha256,
+            CertificateType = issued.CertificateType,
+            CertificatePurpose = CaPolicy.StandardPurpose,
+            BreakGlassEntitlementId = EntitlementId,
+            IssuedAt = issued.IssuedAt,
+        };
+        Assert.Throws<CaProtocolException>(() => CaBreakGlassValidation.ValidateIssuedCertificate(invalidStandard));
     }
 
     private sealed class StaticHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
