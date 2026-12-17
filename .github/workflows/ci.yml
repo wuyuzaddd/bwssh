@@ -69,6 +69,41 @@ jobs:
         shell: pwsh
         run: ./build.ps1 -Version 0.0.0 -Architecture "${{ matrix.arch }}" -Configuration Release -SkipInstaller
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Release installer
+        shell: pwsh
+        run: ./build.ps1 -Version 0.0.0 -Architecture "${{ matrix.arch }}" -Configuration Release
+
+      - name: Verify installer artifact and silent install/uninstall
+        shell: pwsh
+        run: |
+          $exe = "artifacts/installer/bwssh-setup-0.0.0-${{ matrix.arch }}.exe"
+          if (-not (Test-Path $exe)) { throw "missing installer $exe" }
+          if ((Get-Item $exe).Length -le 0) { throw "empty installer $exe" }
+          $target = Join-Path $env:RUNNER_TEMP "bwssh-install-${{ matrix.arch }}"
+          $installArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$target`"")
+          $install = Start-Process -FilePath $exe -ArgumentList $installArgs -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "installer failed with exit code $($install.ExitCode)" }
+          if (-not (Test-Path (Join-Path $target "bwssh.exe"))) { throw "installed bwssh.exe missing" }
+          $uninstaller = Join-Path $target "unins000.exe"
+          if (-not (Test-Path $uninstaller)) { throw "uninstaller unins000.exe missing" }
+          $uninstall = Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "uninstaller failed with exit code $($uninstall.ExitCode)" }
+
+      - name: Upload Release installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: bwssh-win-${{ matrix.arch }}-installer
+          path: artifacts/installer/bwssh-setup-0.0.0-${{ matrix.arch }}.exe
+          if-no-files-found: error
+          retention-days: 14
+
   linux:
     name: Linux (x64)
     runs-on: ubuntu-latest
@@ -85,6 +120,9 @@ jobs:
 
       - name: Check contract copies and golden fields
         run: python3 scripts/check_contract_sync.py --contract-dir sshCA-center
+
+      - name: Check release deployment docs, samples and installer CI coverage
+        run: python3 scripts/check_release_docs.py
 
       - uses: actions/setup-dotnet@v6
         with:

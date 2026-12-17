@@ -1,5 +1,7 @@
 # CA mode configuration and operations (Windows)
 
+> Windows installer, upgrade/rollback and samples: see [ca-mode-deployment.en.md](ca-mode-deployment.en.md).
+
 [中文](ca-mode.md)
 
 In CA mode bwssh stops reading long-lived private keys from Bitwarden. Instead it:

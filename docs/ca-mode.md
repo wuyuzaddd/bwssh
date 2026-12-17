@@ -1,5 +1,7 @@
 # CA 模式配置与运维（Windows）
 
+> Windows 安装包、升级/回滚与配置样例：见 [ca-mode-deployment.md](ca-mode-deployment.md)。
+
 [English](ca-mode.en.md)
 
 CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
