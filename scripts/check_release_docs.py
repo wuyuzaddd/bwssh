@@ -61,6 +61,8 @@ def check_docs(failures: list[str]) -> None:
                 "Windows Hello", "macOS", "deferred", "未执行", "真实目标机 sshd",
                 "BreakGlass", "离线激活", "uninstall-cleanup", "--purge",
                 "SmartScreen", "bwssh.iss", "PrivilegesRequired", "AppMutex",
+                "%LOCALAPPDATA%\\BwSshAgent", "unins000.exe", "run_macos",
+                "platform=all|macos",
             ],
         )
     if en_path.is_file():
@@ -76,6 +78,8 @@ def check_docs(failures: list[str]) -> None:
                 "real target-host sshd", "BreakGlass", "offline activation",
                 "uninstall-cleanup", "--purge", "SmartScreen", "bwssh.iss",
                 "PrivilegesRequired", "AppMutex",
+                "%LOCALAPPDATA%\\BwSshAgent", "unins000.exe", "run_macos",
+                "platform=all|macos",
             ],
         )
 
@@ -205,6 +209,10 @@ def check_ci_and_installer(failures: list[str]) -> None:
             "bwssh-setup-0.0.0",
             "Start-Process",
             "unins000.exe",
+            "ci-silent-uninstall-sentinel.txt",
+            "preserve-across-uninstall",
+            "silent uninstall deleted %LOCALAPPDATA%",
+            "silent uninstall left bwssh.exe behind",
             "bwssh-win-${{ matrix.arch }}-installer",
             "actions/upload-artifact",
         ):

@@ -5,8 +5,10 @@
 审批/设备生命周期/LocalGrant/BreakGlass/审计语义的权威说明仍是
 [CA 模式配置与运维](ca-mode.md)（仓库路径 `docs/ca-mode.md`；英文：[ca-mode.en.md](ca-mode.en.md)）；
 非密钥样例位于 [`ca-mode-samples/`](ca-mode-samples/README.md)。
-macOS 客户端仍为 **deferred/manual**（CI 仅手动触发），本发布不声称
-macOS 绿，也不声称 macOS 支持 CA 模式。
+macOS 客户端仍为 **deferred/manual**（push/PR CI 不运行；`ci.yml` 仅手动
+`run_macos=true` 触发，`release.yml` 在 release published 或手动
+`platform=all|macos` 时包含 macOS job），本发布不声称 macOS 绿，也不声称
+macOS 支持 CA 模式。
 
 ## 1. 安装包与 CI 产物
 
@@ -14,12 +16,20 @@ macOS 绿，也不声称 macOS 支持 CA 模式。
   - CI（`.github/workflows/ci.yml`）在 `windows` x64 与 arm64 两个原生
     runner 上运行测试、发布应用、安装 Inno Setup 6、运行
     `./build.ps1 -Version 0.0.0 -Architecture <arch> -Configuration Release`
-    生成安装包，并对安装包做静默安装/卸载 smoke（检查 `bwssh.exe` 与
-    `unins000.exe`）；产物以 `bwssh-win-<arch>-installer` 上传。
+    生成安装包，并对安装包做静默安装/卸载 smoke：安装后检查
+    `bwssh.exe`/`unins000.exe`，静默卸载后断言应用文件与 `unins000.exe`
+    已移除，同时预置的 `%LOCALAPPDATA%\BwSshAgent` 数据文件保持原样；
+    产物以 `bwssh-win-<arch>-installer` 上传。静默卸载默认不清除数据；
+    `--purge` 只在交互确认或显式 `bwssh.exe --uninstall-cleanup --purge`
+    时执行，不由该静默 smoke 触发。
   - Release（`.github/workflows/release.yml`）构建并附加
-    `bwssh-setup-<version>-x64.exe` / `bwssh-setup-<version>-arm64.exe`。
+    `bwssh-setup-<version>-x64.exe` / `bwssh-setup-<version>-arm64.exe`；
+    该 workflow 的 macOS job 在 release published 或手动
+    `platform=all|macos` 时运行（不表示 macOS 已被验证为绿）。
   - Linux CI 运行 Linux 解决方案/测试并执行 `scripts/check_release_docs.py`
-    校验本文档、样例、安装包/CI 配置和契约同步。
+    校验本文档、样例、安装包/CI 配置和契约同步。push/PR 的 CI 不运行
+    macOS job；`.github/workflows/ci.yml` 的 macOS job 仅在手动
+    `workflow_dispatch` 设置 `run_macos=true` 时运行。
 - 安装包由 `installer/bwssh.iss` 定义：`PrivilegesRequired=lowest`（按当前
   用户安装到 `%LOCALAPPDATA%\Programs\bwssh`，不需要管理员权限）、
   `AppMutex=BwSshAgent-AppMutex`（安装/升级时关闭占用进程）、可选开机自启。
@@ -175,14 +185,17 @@ ssh-add -L
 ## 7. 验收证据、边界与已知缺口
 
 - **自动化**：Windows x64/arm64 CI 运行 `.NET` 测试并构建/静默安装验证
-  Inno Setup 安装包（`bwssh-setup-0.0.0-<arch>.exe`）；Linux CI 运行
-  Linux 解决方案/测试、`check_contract_sync.py` 和
-  `scripts/check_release_docs.py`；安装包实际产物由 CI artifact/Release
-  提供，仓库不提交二进制。
+  Inno Setup 安装包（`bwssh-setup-0.0.0-<arch>.exe`），卸载后断言应用文件/
+  `unins000.exe` 已移除且 `%LOCALAPPDATA%\BwSshAgent` 数据保留（静默卸载
+  不触发 `--purge`）；Linux CI 运行 Linux 解决方案/测试、
+  `check_contract_sync.py` 和 `scripts/check_release_docs.py`；安装包实际
+  产物由 CI artifact/Release 提供，仓库不提交二进制。
 - **契约同步**：契约 pin/副本/golden 仍为 `contract-v1.5.1`（wire
   `contract-v1.5.0` 冻结），无 wire/API/schema 变化。
-- **macOS**：继续 deferred/manual（CI 仅在 `run_macos=true` 手动触发），
-  本发布不声称 macOS 绿，也不声称 macOS 支持 CA 模式；macOS 仍是非 CA
+- **macOS**：继续 deferred/manual：push/PR CI 不运行 macOS；`ci.yml` 仅手动
+  `run_macos=true` 触发，`release.yml` 在 release published 或
+  `platform=all|macos` 时包含 macOS job。本发布不声称 macOS 绿，也不声称
+  macOS 支持 CA 模式；macOS 仍是非 CA
   Bitwarden 客户端。
 - **人工验收门禁**：真实目标机 sshd 人工端到端验收、真实 CA + 客户端
   BreakGlass 离线激活人工验收均**未执行**（`not executed`）；执行后需在

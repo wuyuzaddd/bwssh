@@ -86,6 +86,10 @@ jobs:
           $exe = "artifacts/installer/bwssh-setup-0.0.0-${{ matrix.arch }}.exe"
           if (-not (Test-Path $exe)) { throw "missing installer $exe" }
           if ((Get-Item $exe).Length -le 0) { throw "empty installer $exe" }
+          $dataRoot = Join-Path $env:LOCALAPPDATA "BwSshAgent"
+          $sentinel = Join-Path $dataRoot "ci-silent-uninstall-sentinel.txt"
+          New-Item -ItemType Directory -Force -Path (Split-Path $sentinel) | Out-Null
+          Set-Content -Path $sentinel -Value "preserve-across-uninstall" -Encoding ASCII
           $target = Join-Path $env:RUNNER_TEMP "bwssh-install-${{ matrix.arch }}"
           $installArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$target`"")
           $install = Start-Process -FilePath $exe -ArgumentList $installArgs -Wait -PassThru
@@ -95,6 +99,27 @@ jobs:
           if (-not (Test-Path $uninstaller)) { throw "uninstaller unins000.exe missing" }
           $uninstall = Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) { throw "uninstaller failed with exit code $($uninstall.ExitCode)" }
+          # Uninstall must remove installed app files and the uninstaller while
+          # preserving %LOCALAPPDATA%\BwSshAgent data for silent uninstall/reinstall.
+          $deadline = (Get-Date).AddSeconds(30)
+          do {
+            Start-Sleep -Milliseconds 500
+            $appExeExists = Test-Path (Join-Path $target "bwssh.exe")
+            $uninstallerExists = Test-Path $uninstaller
+          } while (($appExeExists -or $uninstallerExists) -and (Get-Date) -lt $deadline)
+          if ($appExeExists) { throw "silent uninstall left bwssh.exe behind in $target" }
+          if ($uninstallerExists) { throw "silent uninstall left unins000.exe behind in $target" }
+          if (Test-Path $target) {
+            $leftovers = @(Get-ChildItem -Force -Recurse $target | Where-Object { -not $_.PSIsContainer })
+            if ($leftovers.Count -gt 0) {
+              throw "silent uninstall left app files behind: $($leftovers.FullName -join ', ')"
+            }
+          }
+          if (-not (Test-Path $sentinel)) { throw "silent uninstall deleted %LOCALAPPDATA%\BwSshAgent data" }
+          if ((Get-Content -Raw $sentinel).Trim() -ne "preserve-across-uninstall") {
+            throw "silent uninstall modified %LOCALAPPDATA%\BwSshAgent data"
+          }
+          Remove-Item -Recurse -Force $dataRoot
 
       - name: Upload Release installer
         uses: actions/upload-artifact@v7

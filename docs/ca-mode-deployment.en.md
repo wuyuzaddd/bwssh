@@ -7,9 +7,11 @@ BreakGlass and audit semantics remain authoritative in
 [CA mode configuration and operations](ca-mode.en.md) (repository path
 `docs/ca-mode.en.md`); non-secret samples live in
 [`ca-mode-samples/`](ca-mode-samples/README.md). macOS remains
-**deferred/manual** (CI runs only when manually dispatched with
-`run_macos=true`); this release does not claim macOS green and does not claim
-CA mode on macOS.
+**deferred/manual** (push/PR CI does not run it; `ci.yml` only runs the
+macOS job when manually dispatched with `run_macos=true`, and `release.yml`
+includes the macOS job on a published release or manual `platform=all|macos`
+dispatch); this release does not claim macOS green and does not claim CA mode
+on macOS.
 
 ## 1. Installer and CI artifacts
 
@@ -18,14 +20,23 @@ CA mode on macOS.
     arm64 runners, publishes the app, installs Inno Setup 6, runs
     `./build.ps1 -Version 0.0.0 -Architecture <arch> -Configuration Release`
     to build `bwssh-setup-0.0.0-<arch>.exe`, performs a silent
-    install/uninstall smoke test (checking `bwssh.exe` and `unins000.exe`),
-    and uploads the artifact as `bwssh-win-<arch>-installer`.
+    install/uninstall smoke test (after install checks `bwssh.exe` and
+    `unins000.exe`; after silent uninstall asserts app files and
+    `unins000.exe` are removed while pre-created
+    `%LOCALAPPDATA%\BwSshAgent` data is preserved), and uploads the artifact
+    as `bwssh-win-<arch>-installer`. Silent uninstall does not purge data;
+    `--purge` only runs on interactive confirmation or explicit
+    `bwssh.exe --uninstall-cleanup --purge`, which this smoke does not trigger.
   - Release (`.github/workflows/release.yml`) builds and attaches
-    `bwssh-setup-<version>-x64.exe` / `bwssh-setup-<version>-arm64.exe`.
+    `bwssh-setup-<version>-x64.exe` / `bwssh-setup-<version>-arm64.exe`; its
+    macOS job runs on a published release or manual `platform=all|macos`
+    dispatch (not a claim that macOS is verified green).
   - Linux CI runs the Linux solution/tests, `python3
     scripts/check_contract_sync.py`, and `python3
     scripts/check_release_docs.py` validating these docs, samples,
-    installer/CI coverage and deployment honesty.
+    installer/CI coverage and deployment honesty. Push/PR CI does not run the
+    macOS job; `ci.yml` runs macOS only on manual `workflow_dispatch` with
+    `run_macos=true`.
 - `installer/bwssh.iss` defines the package:
   `PrivilegesRequired=lowest` (per-user install into
   `%LOCALAPPDATA%\Programs\bwssh`, no administrator rights),
@@ -209,14 +220,19 @@ ssh-add -L
 
 - **Automation**: Windows x64/arm64 CI runs `.NET` tests and builds plus
   silent-install smoke-verifies the Inno Setup installer
-  (`bwssh-setup-0.0.0-<arch>.exe`); Linux CI runs the Linux solution/tests,
-  `check_contract_sync.py` and `scripts/check_release_docs.py`. Installer
-  artifacts come from CI/Release; binaries are never committed.
+  (`bwssh-setup-0.0.0-<arch>.exe`); after silent uninstall it asserts app
+  files/`unins000.exe` are removed and `%LOCALAPPDATA%\BwSshAgent` data is
+  preserved (silent uninstall does not pass `--purge`). Linux CI runs the Linux
+  solution/tests, `check_contract_sync.py` and
+  `scripts/check_release_docs.py`. Installer artifacts come from
+  CI/Release; binaries are never committed.
 - **Contract sync**: contract pin/copies/golden remain `contract-v1.5.1`
   (wire `contract-v1.5.0` frozen) with no wire/API/schema changes.
-- **macOS**: remains **deferred/manual** (CI only runs with
-  `run_macos=true`); this release does not claim macOS green and does not
-  claim CA mode on macOS. macOS remains the non-CA Bitwarden client.
+- **macOS**: remains **deferred/manual**: push/PR CI does not run macOS;
+  `ci.yml` only runs it manually with `run_macos=true`, while `release.yml`
+  includes the macOS job on a published release or `platform=all|macos`
+  dispatch. This release does not claim macOS green and does not claim CA mode
+  on macOS. macOS remains the non-CA Bitwarden client.
 - **Manual acceptance gates**: real target-host sshd manual end-to-end
   acceptance and real CA + client BreakGlass offline activation manual
   acceptance are **not executed** (`not executed`). Once performed, record
