@@ -204,6 +204,7 @@ ssh-add -L
 - **跨组件发布诚实状态**：性能基线仍未达到；`contract-v1.5.2` 定义分阶段
   验收 S0 5k → S1 20k → S2 50k（当前目标；S3 100k 有条件、S4 200k 为非阻断
   legacy stretch），使用本地 ZFS `/data` 证据（不用 NAS）。历史 T154 200k
-  CI/full 失败，CA 阶段 profile 对齐待 T160、阶段验收待 T164；生产 KMS/HSM
+  CI-scale 失败，无阶段/全量容量通过；CA 阶段 profile 对齐待 T160、阶段验收
+  待 T164；生产 KMS/HSM
   自动换钥仍是 operator follow-up；本发布不声称全部验收已通过，最终以
   T164/T156 验收与两轴审查为准。
