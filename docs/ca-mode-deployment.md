@@ -201,7 +201,9 @@ ssh-add -L
   BreakGlass 离线激活人工验收均**未执行**（`not executed`）；执行后需在
   S13 handoff/发布记录中填写日期、操作者、commit/tag、环境、证据路径与
   偏差，不能用 CI 或 compose mock 结果替代。
-- **跨组件发布诚实状态**：性能基线仍未达到（T154 CI-scale 失败、T151 后
-  签发热路径变化、全量 profile 待 T156）；生产 KMS/HSM 自动换钥仍是
-  operator follow-up；本发布不声称全部验收已通过，最终以 T156 验收/两轴
-  审查为准。
+- **跨组件发布诚实状态**：性能基线仍未达到；`contract-v1.5.2` 定义分阶段
+  验收 S0 5k → S1 20k → S2 50k（当前目标；S3 100k 有条件、S4 200k 为非阻断
+  legacy stretch），使用本地 ZFS `/data` 证据（不用 NAS）。历史 T154 200k
+  CI/full 失败，CA 阶段 profile 对齐待 T160、阶段验收待 T164；生产 KMS/HSM
+  自动换钥仍是 operator follow-up；本发布不声称全部验收已通过，最终以
+  T164/T156 验收与两轴审查为准。

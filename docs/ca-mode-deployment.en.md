@@ -238,8 +238,11 @@ ssh-add -L
   acceptance are **not executed** (`not executed`). Once performed, record
   date/operator/commit/tag/environment/evidence path/deviations in the S13
   handoff/release record; CI or compose mock results do not replace them.
-- **Cross-component honest status**: performance baseline is still NOT met
-  (T154 CI-scale failed, T151 changed the issuance hot path, full profile
-  pending T156); production KMS/HSM auto key swap remains an operator
-  follow-up. This release does not claim all acceptance passed; final status
-  is subject to T156 verification and two-axis review.
+- **Cross-component honest status**: the performance baseline is NOT met;
+  `contract-v1.5.2` defines staged acceptance S0 5k → S1 20k → S2 50k (current
+  target; S3 100k conditional and S4 200k legacy non-blocking stretch) using
+  local ZFS `/data` evidence (no NAS). Historical T154 200k CI/full runs failed;
+  CA staged profile alignment is pending T160 and staged acceptance T164.
+  Production KMS/HSM auto key swap remains an operator follow-up. This release
+  does not claim all acceptance passed; final status is subject to T164/T156
+  verification and two-axis review.

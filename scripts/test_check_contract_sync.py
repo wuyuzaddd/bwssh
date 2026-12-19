@@ -148,6 +148,12 @@ class CheckContractSyncTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("golden break_glass_activation_succeeded_fields has fields absent from AuditEvent schema: ['gamma']", result.stderr)
 
+    def test_missing_golden_fails(self) -> None:
+        (self.golden_dir / "client-audit-fields.json").unlink()
+        result = self.run_checker()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("golden missing at", result.stderr)
+
     def test_readme_missing_baseline_tag_fails(self) -> None:
         self.write_readme("contract-v1.5.1")
         result = self.run_checker()
