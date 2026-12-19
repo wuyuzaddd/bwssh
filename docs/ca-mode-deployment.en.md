@@ -72,7 +72,7 @@ on macOS.
 - A reachable CA service (see the cross-component guide
   [zero-to-deploy.md](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/zero-to-deploy.md)
   and CA repository docs). The wire contract is frozen at
-  `contract-v1.5.0` (docs-only tag `contract-v1.5.1`, no field changes).
+  `contract-v1.5.0` (docs-only tag `contract-v1.5.2`, no field changes).
 - MDM/CMDB provisions restricted files (for example under an admin/SYSTEM
   managed `C:\ProgramData\bwssh\`):
   - `manifest.json`: `ca_base_url` (must be https), pinned TLS trust bundle
@@ -226,7 +226,7 @@ ssh-add -L
   solution/tests, `check_contract_sync.py` and
   `scripts/check_release_docs.py`. Installer artifacts come from
   CI/Release; binaries are never committed.
-- **Contract sync**: contract pin/copies/golden remain `contract-v1.5.1`
+- **Contract sync**: contract pin/copies/golden remain `contract-v1.5.2`
   (wire `contract-v1.5.0` frozen) with no wire/API/schema changes.
 - **macOS**: remains **deferred/manual**: push/PR CI does not run macOS;
   `ci.yml` only runs it manually with `run_macos=true`, while `release.yml`

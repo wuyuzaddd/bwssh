@@ -58,7 +58,7 @@ macOS 支持 CA 模式。
 
 - 已部署可访问的 CA 服务（参见跨组件指南
   [zero-to-deploy.md](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/zero-to-deploy.md)
-  和 CA 仓库文档），wire 契约基线为 `contract-v1.5.0`（contract-v1.5.1
+  和 CA 仓库文档），wire 契约基线为 `contract-v1.5.0`（contract-v1.5.2
   docs-only tag，无字段变化）。
 - MDM/CMDB 准备并下发到本机受限目录（例如管理员/SYSTEM 管理的
   `C:\ProgramData\bwssh\`）：
@@ -190,7 +190,7 @@ ssh-add -L
   不触发 `--purge`）；Linux CI 运行 Linux 解决方案/测试、
   `check_contract_sync.py` 和 `scripts/check_release_docs.py`；安装包实际
   产物由 CI artifact/Release 提供，仓库不提交二进制。
-- **契约同步**：契约 pin/副本/golden 仍为 `contract-v1.5.1`（wire
+- **契约同步**：契约 pin/副本/golden 仍为 `contract-v1.5.2`（wire
   `contract-v1.5.0` 冻结），无 wire/API/schema 变化。
 - **macOS**：继续 deferred/manual：push/PR CI 不运行 macOS；`ci.yml` 仅手动
   `run_macos=true` 触发，`release.yml` 在 release published 或
