@@ -72,7 +72,7 @@ on macOS.
 - A reachable CA service (see the cross-component guide
   [zero-to-deploy.md](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/zero-to-deploy.md)
   and CA repository docs). The wire contract is frozen at
-  `contract-v1.5.0` (docs-only tag `contract-v1.5.1`, no field changes).
+  `contract-v1.5.0` (docs-only tag `contract-v1.5.2`, no field changes).
 - MDM/CMDB provisions restricted files (for example under an admin/SYSTEM
   managed `C:\ProgramData\bwssh\`):
   - `manifest.json`: `ca_base_url` (must be https), pinned TLS trust bundle
@@ -226,7 +226,7 @@ ssh-add -L
   solution/tests, `check_contract_sync.py` and
   `scripts/check_release_docs.py`. Installer artifacts come from
   CI/Release; binaries are never committed.
-- **Contract sync**: contract pin/copies/golden remain `contract-v1.5.1`
+- **Contract sync**: contract pin/copies/golden remain `contract-v1.5.2`
   (wire `contract-v1.5.0` frozen) with no wire/API/schema changes.
 - **macOS**: remains **deferred/manual**: push/PR CI does not run macOS;
   `ci.yml` only runs it manually with `run_macos=true`, while `release.yml`
@@ -238,8 +238,13 @@ ssh-add -L
   acceptance are **not executed** (`not executed`). Once performed, record
   date/operator/commit/tag/environment/evidence path/deviations in the S13
   handoff/release record; CI or compose mock results do not replace them.
-- **Cross-component honest status**: performance baseline is still NOT met
-  (T154 CI-scale failed, T151 changed the issuance hot path, full profile
-  pending T156); production KMS/HSM auto key swap remains an operator
-  follow-up. This release does not claim all acceptance passed; final status
-  is subject to T156 verification and two-axis review.
+- **Cross-component honest status**: the performance baseline is NOT met;
+  `contract-v1.5.2` defines staged acceptance S0 5k → S1 20k → S2 50k (current
+  target; S3 100k conditional and S4 200k legacy non-blocking stretch) using
+  local ZFS `/data` evidence (no NAS). The historical T154 200k CI-scale run
+  failed thresholds; no staged/full capacity pass exists; CA staged profile
+  alignment is pending T160 and staged acceptance T164 (S4 200k legacy stretch
+  is non-blocking). Production KMS/HSM auto key swap remains an operator
+  follow-up. This release
+  does not claim all acceptance passed; final status is subject to T164/T156
+  verification and two-axis review.
