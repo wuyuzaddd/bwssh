@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "target_uuid": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+      "hostname": "prod-db-01.corp.example.com",
+      "ip": "10.0.30.8",
+      "match": [
+        "prod-db-01",
+        "prod-db-01.corp.example.com",
+        "10.0.30.8"
+      ],
+      "principals": [
+        "deploy"
+      ],
+      "principal_map": {
+        "alice": "deploy"
+      }
+    },
+    {
+      "target_uuid": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6e",
+      "hostname": "bastion-a.corp.example.com",
+      "ip": "10.0.40.5",
+      "match": [
+        "bastion-a",
+        "bastion-a.corp.example.com",
+        "10.0.40.5"
+      ],
+      "principals": [
+        "deploy"
+      ],
+      "transport_hop": {
+        "uuid": "1a2b3c4d-6e5f-4a3b-9c8d-7e6f5a4b3c2d",
+        "hostname": "bastion-a.corp.example.com",
+        "ip": "10.0.40.5",
+        "match": [
+          "bastion-a",
+          "bastion-a.corp.example.com",
+          "10.0.40.5"
+        ]
+      }
+    }
+  ]
+}

@@ -369,8 +369,8 @@ and never trigger or repeat approval/grant/BreakGlass audit writes.
   state.
 - Windows and Linux audit field consistency is checked in
   `tests/BwSshAgent.Core.Tests/AuditContractConsistencyTests.cs`: actual
-  client-emitted `AuditEvent`s validate against the copied contract-v1.5.0
-  schemas and golden examples, and against the shared
+  client-emitted `AuditEvent`s validate against the copied contract-v1.5.3
+  schemas (wire frozen at contract-v1.5.0) and golden examples, and against the shared
   `golden/client-audit-fields.json` field fixture. Clients emit only
   request/issuance/terminal events with no `APPROVAL_*` event types and no
   `Grant_ID`/`Grant_Type`/`Local_Grant_Status`/`Auto_Sign` fields; the CA is

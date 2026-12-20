@@ -183,7 +183,7 @@ bwssh 也可以作为企业 CA 的 SSH 证书客户端：MDM 下发 manifest、�
 - 签发/拒绝/超时等客户端事件写入 CA 审计发件箱（7 天 / 5000 条 / 4 MiB），签名后批量上传 CA；审批/grant 审计只来自 CA。本地桌面审计日志仍保留 30 天，两者用途不同。
 - 默认的 Bitwarden 模式完全不变；CA 模式仅在 Windows 版提供。
 
-配置 manifest、`targets.json`、证书生命周期、审批/LocalGrant、设备生命周期、审计保留、故障排查和验收，见 [CA 模式配置与运维](docs/ca-mode.md)。完整的文档索引见 [docs](docs/README.md)。
+配置 manifest、`targets.json`、证书生命周期、审批/LocalGrant、设备生命周期、审计保留、故障排查和验收，见 [CA 模式配置与运维](docs/ca-mode.md)。Windows 安装包、非 CA 模式保留、CA 模式部署/升级/回滚与配置样例见 [Windows 安装与 CA 模式部署](docs/ca-mode-deployment.md)。完整的文档索引见 [docs](docs/README.md)。
 
 ## 注意事项
 
