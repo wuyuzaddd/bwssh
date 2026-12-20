@@ -58,7 +58,7 @@ macOS 支持 CA 模式。
 
 - 已部署可访问的 CA 服务（参见跨组件指南
   [zero-to-deploy.md](https://github.com/wuyuzaddd/ssh-ca-center/blob/main/docs/zero-to-deploy.md)
-  和 CA 仓库文档），wire 契约基线为 `contract-v1.5.0`（contract-v1.5.2
+  和 CA 仓库文档），wire 契约基线为 `contract-v1.5.0`（contract-v1.5.3
   docs-only tag，无字段变化）。
 - MDM/CMDB 准备并下发到本机受限目录（例如管理员/SYSTEM 管理的
   `C:\ProgramData\bwssh\`）：
@@ -190,7 +190,7 @@ ssh-add -L
   不触发 `--purge`）；Linux CI 运行 Linux 解决方案/测试、
   `check_contract_sync.py` 和 `scripts/check_release_docs.py`；安装包实际
   产物由 CI artifact/Release 提供，仓库不提交二进制。
-- **契约同步**：契约 pin/副本/golden 仍为 `contract-v1.5.2`（wire
+- **契约同步**：契约 pin/副本/golden 仍为 `contract-v1.5.3`（wire
   `contract-v1.5.0` 冻结），无 wire/API/schema 变化。
 - **macOS**：继续 deferred/manual：push/PR CI 不运行 macOS；`ci.yml` 仅手动
   `run_macos=true` 触发，`release.yml` 在 release published 或
@@ -201,7 +201,7 @@ ssh-add -L
   BreakGlass 离线激活人工验收均**未执行**（`not executed`）；执行后需在
   S13 handoff/发布记录中填写日期、操作者、commit/tag、环境、证据路径与
   偏差，不能用 CI 或 compose mock 结果替代。
-- **跨组件发布诚实状态**：性能基线仍未达到；`contract-v1.5.2` 定义分阶段
+- **跨组件发布诚实状态**：性能基线仍未达到；`contract-v1.5.3` 定义分阶段
   验收 S0 5k → S1 20k → S2 50k（当前目标；S3 100k 有条件、S4 200k 为非阻断
   legacy stretch），使用本地 ZFS `/data` 证据（不用 NAS）。历史 T154 200k
   CI-scale 失败，无阶段/全量容量通过；CA 阶段 profile 对齐待 T160、阶段验收
