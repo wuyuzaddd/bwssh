@@ -33,10 +33,10 @@ class CheckContractSyncTest(unittest.TestCase):
         self.examples.mkdir(parents=True)
         self.golden_dir.mkdir(parents=True)
         shutil.copy2(SCRIPT, self.repo / "scripts/check_contract_sync.py")
-        self.write_baseline("contract-v1.5.2")
-        self.write_workflow("contract-v1.5.2")
-        self.write_contract("contract-v1.5.2")
-        self.write_readme("contract-v1.5.2")
+        self.write_baseline("contract-v1.5.3")
+        self.write_workflow("contract-v1.5.3")
+        self.write_contract("contract-v1.5.3")
+        self.write_readme("contract-v1.5.3")
         self.write_copies_and_golden(GOLDEN)
 
     def tearDown(self) -> None:
@@ -111,19 +111,19 @@ class CheckContractSyncTest(unittest.TestCase):
     def test_matching_pin_and_copies_pass(self) -> None:
         result = self.run_checker()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PASS  contract sync checks against contract-v1.5.2", result.stdout)
+        self.assertIn("PASS  contract sync checks against contract-v1.5.3", result.stdout)
 
-    def test_stale_workflow_pin_v151_fails(self) -> None:
-        self.write_workflow("contract-v1.5.1")
+    def test_stale_workflow_pin_v152_fails(self) -> None:
+        self.write_workflow("contract-v1.5.2")
         result = self.run_checker()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("ci.yml: contract ref 'contract-v1.5.1' != AGENTS baseline 'contract-v1.5.2'", result.stderr)
+        self.assertIn("ci.yml: contract ref 'contract-v1.5.2' != AGENTS baseline 'contract-v1.5.3'", result.stderr)
 
-    def test_old_contract_checkout_v151_fails(self) -> None:
-        self.write_contract("contract-v1.5.1")
+    def test_old_contract_checkout_v152_fails(self) -> None:
+        self.write_contract("contract-v1.5.2")
         result = self.run_checker()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("contract checkout tag 'contract-v1.5.1' != AGENTS baseline 'contract-v1.5.2'", result.stderr)
+        self.assertIn("contract checkout tag 'contract-v1.5.2' != AGENTS baseline 'contract-v1.5.3'", result.stderr)
 
     def test_drifted_schema_copy_fails(self) -> None:
         copy = self.schemas / "audit-event.schema.json"
@@ -155,10 +155,10 @@ class CheckContractSyncTest(unittest.TestCase):
         self.assertIn("golden missing at", result.stderr)
 
     def test_readme_missing_baseline_tag_fails(self) -> None:
-        self.write_readme("contract-v1.5.1")
+        self.write_readme("contract-v1.5.2")
         result = self.run_checker()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("contract-schemas/README.md missing or does not mention contract-v1.5.2", result.stderr)
+        self.assertIn("contract-schemas/README.md missing or does not mention contract-v1.5.3", result.stderr)
 
 
 if __name__ == "__main__":
