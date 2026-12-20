@@ -240,11 +240,15 @@ ssh-add -L
   handoff/release record; CI or compose mock results do not replace them.
 - **Cross-component honest status**: the performance baseline is NOT met;
   `contract-v1.5.3` defines staged acceptance S0 5k → S1 20k → S2 50k (current
-  target; S3 100k conditional and S4 200k legacy non-blocking stretch) using
-  local ZFS `/data` evidence (no NAS). The historical T154 200k CI-scale run
-  failed thresholds; no staged/full capacity pass exists; CA staged profile
-  alignment is pending T160 and staged acceptance T164 (S4 200k legacy stretch
-  is non-blocking). Production KMS/HSM auto key swap remains an operator
-  follow-up. This release
+  target; S3 100k conditional and S4 200k legacy non-blocking stretch) and the
+  T167 VMware Linux VM reference environment (16 vCPU/16 GiB/no-swap/local
+  ext4, Postgres 3.5 GiB RSS, staged 6/7 GiB storage budgets; legacy `/data`
+  ZFS is compatibility-only under those budgets). The current CA
+  harness/runbook environment and budgets remain pre-T169 (contract-v1.5.2
+  behavior) until T169 updates them. The historical T154 200k CI-scale run
+  failed thresholds; no staged/full capacity pass exists; CA environment/
+  budget alignment is pending T169 and staged acceptance T164 (S4 200k legacy
+  stretch is non-blocking). Production KMS/HSM auto key swap remains an
+  operator follow-up. This release
   does not claim all acceptance passed; final status is subject to T164/T156
   verification and two-axis review.
