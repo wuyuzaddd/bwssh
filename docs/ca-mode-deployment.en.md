@@ -234,21 +234,49 @@ ssh-add -L
   dispatch. This release does not claim macOS green and does not claim CA mode
   on macOS. macOS remains the non-CA Bitwarden client.
 - **Manual acceptance gates**: real target-host sshd manual end-to-end
-  acceptance and real CA + client BreakGlass offline activation manual
-  acceptance are **not executed** (`not executed`). Once performed, record
+  acceptance and real CA + Linux/Windows client mTLS BreakGlass offline
+  activation manual acceptance are **not executed** (`not executed`; T156
+  confirmed no evidence exists). Once performed, record
   date/operator/commit/tag/environment/evidence path/deviations in the S13
   handoff/release record; CI or compose mock results do not replace them.
-- **Cross-component honest status**: the performance baseline is NOT met;
-  `contract-v1.5.3` defines staged acceptance S0 5k → S1 20k → S2 50k (current
-  target; S3 100k conditional and S4 200k legacy non-blocking stretch) and the
-  T167 VMware Linux VM reference environment (16 vCPU/16 GiB/no-swap/local
-  ext4, Postgres 3.5 GiB RSS, staged 6/7 GiB storage budgets; legacy `/data`
-  ZFS is compatibility-only under those budgets). The current CA
-  harness/runbook environment and budgets remain pre-T169 (contract-v1.5.2
-  behavior) until T169 updates them. The historical T154 200k CI-scale run
-  failed thresholds; no staged/full capacity pass exists; CA environment/
-  budget alignment is pending T169 and staged acceptance T164 (S4 200k legacy
-  stretch is non-blocking). Production KMS/HSM auto key swap remains an
-  operator follow-up. This release
-  does not claim all acceptance passed; final status is subject to T164/T156
-  verification and two-axis review.
+- **Cross-component honest status (2026-12-27 closeout)**: product v1.0.0
+  keeps wire contract `contract-v1.5.0` frozen and unchanged; this
+  documentation-only tag is `contract-v1.5.3` at commit
+  `64c110d713f2c2c538900bc425860a11a4d6ea69`. The CA final `integration/s13`
+  integration point before the T156 documentation closeout is
+  `687b19d242444558b67c9102e59a3b13612ab423`, including T171
+  (`wuyuzaddd/ssh-cert-authority#20`, `bb887e0`) and T172
+  (`wuyuzaddd/ssh-cert-authority#21`, `c4d574e`).
+  - **T164 official staged acceptance PASSED on 2026-12-27** on CA
+    `c4d574ef35032c70848f4f704534f277854a0210` with `contract-v1.5.3` in the
+    quiet VM reference environment (16 vCPU / 16 GiB / no swap / local
+    ext4): **S0 PASS, S1 PASS, S2 PASS (3/3 rounds)**. S2 rounds reached
+    299998/299998/299997 legal requests, 0 failed and 0 5xx,
+    999.993/999.993/999.990 req/s, 5000 audit/s, and 1.8M audit events
+    accepted/exported per round (1,980,000 chain) with zero timeout, loss,
+    duplicate or error and `export_verified=true`; interactive p95/p99 were
+    14.549/24.212, 15.954/26.381 and 13.257/21.483 ms; audit p95/p99 were
+    53.675/72.682, 55.987/88.990 and 48.977/77.460 ms; Postgres RSS stayed
+    ≤3,489,660,928 B (<3,758,096,384 B), Postgres CPU was 2.91/3.27/2.95 of
+    4.0, storage was 6,092,086,485–6,095,846,613 B (<6,442,450,944 B), and
+    ETag/cleanup checks passed. Host compact evidence lives at
+    `/data/sshca-loadtest/evidence/t164-official-stage0-5k-20261227T080211Z/`
+    and sibling stage directories `t164-official-stage1-20k-*` and
+    `t164-official-stage2-50k-*`; S2 report SHA-256 is
+    `757a480d439adfbf0ded07d2ff2d436be9b9cf14ad615677a52b9bf3e52a80b0`
+    and summary SHA-256 is
+    `68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`.
+  - **S3/S4 boundaries**: S3 100k was **not run** and remains pending
+    explicit user confirmation; S4 200k is non-blocking legacy stretch; no
+    S3 or S4 pass is claimed. Earlier failures are historical (fixed by
+    T171/T172); the T154 200k CI-scale run failed thresholds and is not a
+    staged/full capacity pass.
+  - **Remaining deferred/TODO items**: production KMS/HSM automatic key swap
+    remains an operator follow-up; macOS remains deferred/manual and is not
+    claimed green; Android S14 is not started; manual gates above are not
+    executed; Emergency CA remains an optional product v1.1 milestone with
+    no v1.5/v1 contract version or endpoints.
+  - T156 final verification, CI results and PR merge are recorded in the
+    local `.scratch/s13-handoff.md` handoff and issue
+    `https://github.com/wuyuzaddd/ssh-ca-center/issues/175`; this document
+    does not claim future T156 branch CI or PR merge already ran.

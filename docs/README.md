@@ -10,3 +10,28 @@
 | [Demo assets](demo/) | Source files and render script for the README animations |
 
 Product overviews live in [README.md](../README.md) (Chinese) and [README.en.md](../README.en.md) (English).
+
+## S13 / T156 closeout status (2026-12-27)
+
+- Product v1.0.0 keeps wire contract `contract-v1.5.0` frozen and unchanged;
+  the documentation-only tag is `contract-v1.5.3` (commit
+  `64c110d713f2c2c538900bc425860a11a4d6ea69`).
+- T164 official staged acceptance passed on 2026-12-27 on CA
+  `c4d574ef35032c70848f4f704534f277854a0210` with `contract-v1.5.3`:
+  S0 PASS, S1 PASS, S2 PASS (3/3 rounds). Evidence, metrics, hashes and
+  boundaries are recorded in
+  [Windows installer and CA mode deployment](ca-mode-deployment.en.md) §7 and
+  [中文部署文档](ca-mode-deployment.md) §7.
+- S3 100k was not run (pending explicit user confirmation); S4 200k is
+  non-blocking legacy stretch and is not claimed; no S3/S4 pass is claimed.
+- Remaining deferred/TODO items: manual acceptance gates (real target-host
+  sshd end-to-end; real CA + client mTLS BreakGlass offline activation) are
+  not executed; production KMS/HSM automatic key swap is an operator
+  follow-up; macOS remains deferred/manual and is not claimed green; Android
+  S14 is not started; Emergency CA is an optional product v1.1 milestone
+  (not a contract version; no endpoints in v1.5/v1); SIEM/WORM connectors and
+  WORM purge/chain-head gaps remain deferred.
+- T156 final verification, CI results and PR merge are recorded in the local
+  `.scratch/s13-handoff.md` handoff and issue
+  `https://github.com/wuyuzaddd/ssh-ca-center/issues/175`; this page does not
+  claim future T156 branch CI or PR merge already ran.
