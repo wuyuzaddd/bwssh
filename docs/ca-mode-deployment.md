@@ -197,17 +197,46 @@ ssh-add -L
   `platform=all|macos` 时包含 macOS job。本发布不声称 macOS 绿，也不声称
   macOS 支持 CA 模式；macOS 仍是非 CA
   Bitwarden 客户端。
-- **人工验收门禁**：真实目标机 sshd 人工端到端验收、真实 CA + 客户端
-  BreakGlass 离线激活人工验收均**未执行**（`not executed`）；执行后需在
-  S13 handoff/发布记录中填写日期、操作者、commit/tag、环境、证据路径与
-  偏差，不能用 CI 或 compose mock 结果替代。
-- **跨组件发布诚实状态**：性能基线仍未达到；`contract-v1.5.3` 定义分阶段
-  验收 S0 5k → S1 20k → S2 50k（当前目标；S3 100k 有条件、S4 200k 为非阻断
-  legacy stretch），以及 T167 VMware Linux VM 参考环境（16 vCPU/16 GiB/无
-  swap/本地 ext4，Postgres 3.5 GiB RSS，分阶段 6/7 GiB 存储预算；legacy
-  `/data` ZFS 仅作为兼容环境并沿用新预算）。当前 CA harness/runbook 实现与
-  环境/预算仍为 pre-T169（contract-v1.5.2 行为），待 T169 更新。历史 T154
-  200k CI-scale 失败，无阶段/全量容量通过；CA 环境/预算对齐待 T169、阶段
-  验收待 T164；生产 KMS/HSM
-  自动换钥仍是 operator follow-up；本发布不声称全部验收已通过，最终以
-  T164/T156 验收与两轴审查为准。
+- **人工验收门禁**：真实目标机 sshd 人工端到端验收、真实 CA + Linux/
+  Windows 客户端 mTLS BreakGlass 离线激活人工验收均**未执行**
+  （`not executed`；T156 已确认无执行证据）；执行后需在 S13 handoff/
+  发布记录中填写日期、操作者、commit/tag、环境、证据路径与偏差，不能用
+  CI 或 compose mock 结果替代。
+- **跨组件发布诚实状态（2026-12-27 收口）**：产品 v1.0.0 保持 wire
+  契约 `contract-v1.5.0` 冻结不变；本次仅文档 tag 为 `contract-v1.5.3`
+  （commit `64c110d713f2c2c538900bc425860a11a4d6ea69`）。T156 文档收口前
+  CA `integration/s13` 最终集成点为
+  `687b19d242444558b67c9102e59a3b13612ab423`，包含 T171
+  （`wuyuzaddd/ssh-cert-authority#20`，`bb887e0`）与 T172
+  （`wuyuzaddd/ssh-cert-authority#21`，`c4d574e`）。
+  - **T164 官方分阶段验收于 2026-12-27 PASSED**：CA
+    `c4d574ef35032c70848f4f704534f277854a0210` + `contract-v1.5.3`，
+    安静 VM 参考环境（16 vCPU / 16 GiB / 无 swap / 本地 ext4）；
+    **S0 PASS、S1 PASS、S2 PASS（3/3 轮）**。S2 各轮达到
+    299998/299998/299997 合法请求、0 failed/0 5xx、
+    999.993/999.993/999.990 req/s、5000 audit/s，每轮 1.8M 审计事件
+    accepted/exported（链 1,980,000），零 timeout/丢失/重复/错误且
+    `export_verified=true`；交互 p95/p99 为 14.549/24.212、
+    15.954/26.381、13.257/21.483 ms；审计 p95/p99 为 53.675/72.682、
+    55.987/88.990、48.977/77.460 ms；Postgres RSS
+    ≤3,489,660,928 B（<3,758,096,384 B），Postgres CPU 2.91/3.27/2.95
+    （共 4.0），存储 6,092,086,485–6,095,846,613 B
+    （<6,442,450,944 B），ETag/清理检查通过。主机紧凑证据位于
+    `/data/sshca-loadtest/evidence/t164-official-stage0-5k-20261227T080211Z/`
+    及同级 stage 目录 `t164-official-stage1-20k-*`、
+    `t164-official-stage2-50k-*`；S2 报告 SHA-256 为
+    `757a480d439adfbf0ded07d2ff2d436be9b9cf14ad615677a52b9bf3e52a80b0`，
+    summary SHA-256 为
+    `68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`。
+  - **S3/S4 边界**：S3 100k **未运行**，待用户明确确认；S4 200k 为非阻断
+    legacy stretch；不声称 S3 或 S4 通过。更早 stale query-plan 失败证据属于
+    历史并已由 T171/T172 修复；外部 htop/console 干扰为独立环境事件，由安静
+    VM 官方重跑规避；T154 200k CI-scale 曾失败，不构成阶段/全量容量通过。
+  - **剩余 deferred/TODO**：生产 KMS/HSM 自动换钥仍是 operator
+    follow-up；macOS 仍 deferred/manual，不声称绿；Android S14 未开始；
+    上述人工门禁未执行；Emergency CA 仍为 v1.1 可选产品里程碑，在
+    v1.5/v1 契约中无版本、无端点。
+  - T156 最终验证、CI 结果与 PR 合并结果跟踪在本地 `.scratch/s13-handoff.md`
+    与 issue
+    `https://github.com/wuyuzaddd/ssh-ca-center/issues/175`（最终结果在完成时记录）；本文档不声称
+    未来 T156 分支 CI 或 PR 合并已经运行。
