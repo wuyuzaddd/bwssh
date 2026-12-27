@@ -1,5 +1,7 @@
 # CA mode configuration and operations (Windows)
 
+> Windows installer, upgrade/rollback and samples: see [ca-mode-deployment.en.md](ca-mode-deployment.en.md).
+
 [中文](ca-mode.md)
 
 In CA mode bwssh stops reading long-lived private keys from Bitwarden. Instead it:
@@ -273,7 +275,7 @@ In CA mode, a device with `approval_capable=true` shows an Approvals page in the
 
 ### 6.4 BreakGlass emergency cache and offline activation (contract v1.5.0)
 
-The Windows app's “BreakGlass” navigation page provides status, request/manual renewal, entitlement refresh, re-authentication, offline activation and clear actions. BreakGlass uses a **pre-issued cached certificate** as the only v1 offline capability; **it never issues a new certificate offline and never bypasses certificate or entitlement expiry**. v1.5/v1 has no Emergency CA endpoints; Emergency CA is deferred to an optional v1.1 follow-up (separate contract/tag, offline HSM/smart card + Shamir k-of-n + two-person physical authorization, TTL ≤ 15 minutes).
+The Windows app's “BreakGlass” navigation page provides status, request/manual renewal, entitlement refresh, re-authentication, offline activation and clear actions. BreakGlass uses a **pre-issued cached certificate** as the only v1 offline capability; **it never issues a new certificate offline and never bypasses certificate or entitlement expiry**. v1.5/v1 has no Emergency CA endpoints; Emergency CA is only an optional product v1.1 milestone (not a contract version and with no contract version or endpoints in v1.5/v1; offline HSM/smart card + Shamir k-of-n + two-person physical authorization, TTL ≤ 15 minutes) and is not enabled in this release.
 
 - **Dedicated emergency key and protected cache**: an independent Ed25519 emergency key (never reused from device mTLS, daily ephemeral keys or LocalGrant) and the cached certificate/metadata live in one DPAPI (CurrentUser) protected blob at `ca\break-glass.dat`; file/directory permissions are owner-only, private keys and certificate blobs never land on disk in plaintext and never appear in logs, models or UI (UI shows only status/serial/validity/fingerprint metadata). Metadata includes entitlement snapshot/status/window, target/principal, original `request_id`, serial, certificate, fingerprint, `valid_after`/`valid_before`, `last_renewal_at` and `last_reauth_at`. Writes use a protected temp file followed by atomic replace; a failed replace preserves the old cache.
 - **First issuance / manual renewal**: requires explicit confirmation and fresh local re-authentication (Windows Hello proof ≤ 5 minutes old); refreshes `GET /v1/break-glass/entitlements/{id}` (deviceToken + mTLS), then submits `POST /v1/certificates` with `certificate_purpose=BREAK_GLASS_CACHE`, `break_glass_entitlement_id`, the dedicated emergency public key, `ttl_seconds` (client default 86400, 300–604800), real device/Subject/Initiator/Target/App_Context audit context and `client.component=bwssh` (never LocalGrant). It polls `GET /v1/certificates/{request_id}` until `ISSUED`, verifies response `break_glass_entitlement_id`, serial, validity, fingerprint, public key, principals and entitlement window, then replaces the cache atomically. Failure keeps the old cache; success updates `last_reauth_at`/`last_renewal_at`.

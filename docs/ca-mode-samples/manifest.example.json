@@ -1,0 +1,20 @@
+{
+  "ca_base_url": "https://ca.corp.example.com",
+  "tls_ca_bundle": "ca-bundle.pem",
+  "tls_ca_bundle_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "targets": "targets.json",
+  "targets_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "enrollment_token_file": "enroll.token",
+  "approver_token_file": "approver.token",
+  "hostname": "win-alice-01.corp.example.com",
+  "device_uuid": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+  "profile": {
+    "subject_uuid": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+    "subject_account": "alice@corp.example.com",
+    "subject_type": "HUMAN",
+    "initiator_ip": "10.10.20.15",
+    "initiator_account": "CORP\\alice",
+    "approver_device_uuid": "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b",
+    "ttl_seconds": 300
+  }
+}

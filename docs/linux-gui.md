@@ -278,7 +278,8 @@ The LocalGrant card manages remembered authorization without exposing secrets:
 ## BreakGlass emergency cache and offline activation
 
 The BreakGlass card is a thin Avalonia UI over the T136 daemon RPC contract
-(contract v1.5.0). Emergency CA is deferred and not used; the GUI never calls
+(contract v1.5.0). Emergency CA is an optional product v1.1 milestone (not a
+contract version; no endpoints in v1.5/v1) and is not used; the GUI never calls
 CA HTTP endpoints, never reads/writes keys or the encrypted cache, and never
 creates BreakGlass activation audit events itself.
 
@@ -369,8 +370,8 @@ and never trigger or repeat approval/grant/BreakGlass audit writes.
   state.
 - Windows and Linux audit field consistency is checked in
   `tests/BwSshAgent.Core.Tests/AuditContractConsistencyTests.cs`: actual
-  client-emitted `AuditEvent`s validate against the copied contract-v1.5.0
-  schemas and golden examples, and against the shared
+  client-emitted `AuditEvent`s validate against the copied contract-v1.5.3
+  schemas (wire frozen at contract-v1.5.0) and golden examples, and against the shared
   `golden/client-audit-fields.json` field fixture. Clients emit only
   request/issuance/terminal events with no `APPROVAL_*` event types and no
   `Grant_ID`/`Grant_Type`/`Local_Grant_Status`/`Auto_Sign` fields; the CA is
@@ -382,7 +383,8 @@ and never trigger or repeat approval/grant/BreakGlass audit writes.
 - **macOS remains deferred**: S11/S12 do not change or claim the macOS app or
   macOS CI. The macOS CI job stays manual (`run_macos=true`) and is not
   required or claimed green for Linux GUI BreakGlass acceptance; Emergency CA
-  remains deferred and is not used by Linux BreakGlass.
+  remains an optional product v1.1 milestone (not a contract version, no
+  endpoints in v1.5/v1) and is not used by Linux BreakGlass.
 
 ## Troubleshooting
 

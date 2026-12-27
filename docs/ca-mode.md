@@ -1,5 +1,7 @@
 # CA 模式配置与运维（Windows）
 
+> Windows 安装包、升级/回滚与配置样例：见 [ca-mode-deployment.md](ca-mode-deployment.md)。
+
 [English](ca-mode.en.md)
 
 CA 模式让 bwssh 不再从 Bitwarden 读取长期私钥，而是：
@@ -273,7 +275,7 @@ CA 模式下，仅 `approval_capable=true` 的 GUI 设备在导航栏显示“�
 
 ### 6.4 BreakGlass 应急缓存与离线激活（契约 v1.5.0）
 
-Windows 应用导航栏的“BreakGlass 应急”页提供状态、申请/手动续期、授权刷新、再认证、离线激活和清除操作。BreakGlass 使用**预签发缓存证书**作为 v1 唯一的离线能力；**不得离线签发新证书，也不能绕过证书或 entitlement 过期窗口**。v1.5/v1 不包含 Emergency CA（无任何端点），仅作为 v1.1 可选后续（单独契约/tag，离线 HSM/智能卡 + Shamir k-of-n + 双人物理授权、TTL ≤15 分钟），不在本版本启用。
+Windows 应用导航栏的“BreakGlass 应急”页提供状态、申请/手动续期、授权刷新、再认证、离线激活和清除操作。BreakGlass 使用**预签发缓存证书**作为 v1 唯一的离线能力；**不得离线签发新证书，也不能绕过证书或 entitlement 过期窗口**。v1.5/v1 不包含 Emergency CA（无任何端点）；Emergency CA 仅作为可选的 v1.1 产品里程碑（不是契约版本，v1.5/v1 无契约版本或端点；含离线 HSM/智能卡 + Shamir k-of-n + 双人物理授权、TTL ≤15 分钟），不在本版本启用。
 
 - **专用应急密钥与受保护缓存**：使用独立的 Ed25519 应急密钥（不复用设备 mTLS 密钥、每日临时密钥或 LocalGrant 密钥），与缓存证书/元数据一起存放在 `ca\break-glass.dat` 单个 DPAPI（CurrentUser）保护的密文中；文件/目录采用仅当前用户权限，不写明文私钥/证书，不进入日志、模型或 UI（UI 仅展示状态/序列号/有效期/指纹等元数据）。元数据包含 entitlement snapshot/status/窗口、target/principal、原 `request_id`、serial、certificate、fingerprint、`valid_after`/`valid_before`、`last_renewal_at`、`last_reauth_at`。写入使用临时文件 + 加密/权限校验后原子替换；替换失败保留旧缓存。
 - **首次签发 / 手动续期**：必须显式确认并通过新鲜的本地再认证（Windows Hello，证明时间 ≤5 分钟）；对 `GET /v1/break-glass/entitlements/{id}`（deviceToken + mTLS）刷新状态后，调用 `POST /v1/certificates`，请求体携带 `certificate_purpose=BREAK_GLASS_CACHE`、`break_glass_entitlement_id`、专用应急公钥、`ttl_seconds`（客户端默认 86400，300–604800）、真实设备/Subject/Initiator/Target/App_Context 审计上下文和 `client.component=bwssh`（不使用 LocalGrant）。轮询 `GET /v1/certificates/{request_id}` 至 `ISSUED`，校验响应 `break_glass_entitlement_id`、serial、有效期、指纹、公钥、Principal 和 entitlement 窗口后原子保存。失败保留旧缓存；成功更新 `last_reauth_at`/`last_renewal_at`。

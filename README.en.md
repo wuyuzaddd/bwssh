@@ -183,7 +183,7 @@ bwssh can also act as an SSH certificate client for an enterprise CA: MDM provis
 - Client issuance/denial/timeout events go to the CA audit outbox (7 days / 5000 events / 4 MiB) and are signed and uploaded in batches; approval/grant audit comes only from the CA. The local desktop audit log remains 30 days and is a separate store.
 - The default Bitwarden mode is unchanged; CA mode is available in the Windows app.
 
-See [CA mode configuration and operations](docs/ca-mode.en.md) for the manifest, `targets.json`, certificate lifecycle, approval/LocalGrant, device lifecycle, audit retention, troubleshooting and acceptance. The full documentation index is in [docs](docs/README.md).
+See [CA mode configuration and operations](docs/ca-mode.en.md) for the manifest, `targets.json`, certificate lifecycle, approval/LocalGrant, device lifecycle, audit retention, troubleshooting and acceptance. Windows installer, retained Bitwarden non-CA mode, CA mode deployment/upgrade/rollback and samples are in [Windows installer and CA mode deployment](docs/ca-mode-deployment.en.md). The full documentation index is in [docs](docs/README.md).
 
 ## Notes
 
