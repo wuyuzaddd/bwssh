@@ -229,13 +229,14 @@ ssh-add -L
     summary SHA-256 为
     `68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`。
   - **S3/S4 边界**：S3 100k **未运行**，待用户明确确认；S4 200k 为非阻断
-    legacy stretch；不声称 S3 或 S4 通过。更早失败记录属于历史（已由
-    T171/T172 修复）；T154 200k CI-scale 曾失败，不构成阶段/全量容量通过。
+    legacy stretch；不声称 S3 或 S4 通过。更早 stale query-plan 失败证据属于
+    历史并已由 T171/T172 修复；外部 htop/console 干扰为独立环境事件，由安静
+    VM 官方重跑规避；T154 200k CI-scale 曾失败，不构成阶段/全量容量通过。
   - **剩余 deferred/TODO**：生产 KMS/HSM 自动换钥仍是 operator
     follow-up；macOS 仍 deferred/manual，不声称绿；Android S14 未开始；
     上述人工门禁未执行；Emergency CA 仍为 v1.1 可选产品里程碑，在
     v1.5/v1 契约中无版本、无端点。
-  - T156 最终验证、CI 结果与 PR 合并记录见本地 `.scratch/s13-handoff.md`
+  - T156 最终验证、CI 结果与 PR 合并结果跟踪在本地 `.scratch/s13-handoff.md`
     与 issue
-    `https://github.com/wuyuzaddd/ssh-ca-center/issues/175`；本文档不声称
+    `https://github.com/wuyuzaddd/ssh-ca-center/issues/175`（最终结果在完成时记录）；本文档不声称
     未来 T156 分支 CI 或 PR 合并已经运行。

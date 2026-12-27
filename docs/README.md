@@ -31,7 +31,8 @@ Product overviews live in [README.md](../README.md) (Chinese) and [README.en.md]
   S14 is not started; Emergency CA is an optional product v1.1 milestone
   (not a contract version; no endpoints in v1.5/v1); SIEM/WORM connectors and
   WORM purge/chain-head gaps remain deferred.
-- T156 final verification, CI results and PR merge are recorded in the local
-  `.scratch/s13-handoff.md` handoff and issue
-  `https://github.com/wuyuzaddd/ssh-ca-center/issues/175`; this page does not
-  claim future T156 branch CI or PR merge already ran.
+- T156 final verification, CI results and PR merge outcomes are tracked in the
+  local `.scratch/s13-handoff.md` handoff and issue
+  `https://github.com/wuyuzaddd/ssh-ca-center/issues/175` (final results
+  recorded at completion); this page does not claim future T156 branch CI or
+  PR merge already ran.

@@ -268,15 +268,18 @@ ssh-add -L
     `68d5b6aa0f1fe642c690d7524430c20827e20db2c93ad04f75fbf239d2678b03`.
   - **S3/S4 boundaries**: S3 100k was **not run** and remains pending
     explicit user confirmation; S4 200k is non-blocking legacy stretch; no
-    S3 or S4 pass is claimed. Earlier failures are historical (fixed by
-    T171/T172); the T154 200k CI-scale run failed thresholds and is not a
-    staged/full capacity pass.
+    S3 or S4 pass is claimed. Earlier stale query-plan failure evidence is
+    historical and was fixed by T171/T172; external htop/console interference
+    was a separate environment event avoided by the quiet-VM official rerun;
+    the T154 200k CI-scale run failed thresholds and is not a staged/full
+    capacity pass.
   - **Remaining deferred/TODO items**: production KMS/HSM automatic key swap
     remains an operator follow-up; macOS remains deferred/manual and is not
     claimed green; Android S14 is not started; manual gates above are not
     executed; Emergency CA remains an optional product v1.1 milestone with
     no v1.5/v1 contract version or endpoints.
-  - T156 final verification, CI results and PR merge are recorded in the
-    local `.scratch/s13-handoff.md` handoff and issue
-    `https://github.com/wuyuzaddd/ssh-ca-center/issues/175`; this document
-    does not claim future T156 branch CI or PR merge already ran.
+  - T156 final verification, CI results and PR merge outcomes are tracked in
+    the local `.scratch/s13-handoff.md` handoff and issue
+    `https://github.com/wuyuzaddd/ssh-ca-center/issues/175` (final results
+    recorded at completion); this document does not claim future T156 branch
+    CI or PR merge already ran.
